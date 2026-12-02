@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use if_addrs::IfAddr;
@@ -27,6 +30,7 @@ pub struct LanDiscoverer {
     port: u16,
     local_device_id: String,
     peers: HashMap<String, DiscoveredPeer>,
+    paused: Arc<AtomicBool>,
 }
 
 impl LanDiscoverer {
@@ -55,7 +59,29 @@ impl LanDiscoverer {
             port: actual_port,
             local_device_id: local_device_id.into(),
             peers: HashMap::new(),
+            paused: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Attach an external pause atomic flag (e.g., toggled on during Gaming Mode).
+    pub fn with_pause_flag(mut self, paused: Arc<AtomicBool>) -> Self {
+        self.paused = paused;
+        self
+    }
+
+    /// Return a shared handle to this discoverer's pause flag.
+    pub fn pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
+    }
+
+    /// Pause or resume LAN discovery UDP beacon/poll activity.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if LAN discovery activity is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Local UDP port actually bound by this discoverer.
@@ -67,6 +93,9 @@ impl LanDiscoverer {
     /// across all eligible physical IPv4 LAN interfaces (critical on multi-homed Windows hosts
     /// with TUN/WSL/Hyper-V virtual adapters).
     pub fn broadcast_beacon(&self, beacon: &LanBeacon) -> Result<(), CoreError> {
+        if self.is_paused() {
+            return Ok(());
+        }
         let payload = serde_json::to_vec(beacon)?;
         if let Ok(mcast_ip) = LAN_MULTICAST_ADDR_V4.parse::<Ipv4Addr>() {
             let _ = self
@@ -86,6 +115,9 @@ impl LanDiscoverer {
 
     /// Send a beacon directly to a specific target socket (useful for loopback tests or unicast hints).
     pub fn send_beacon_to(&self, beacon: &LanBeacon, target: SocketAddr) -> Result<(), CoreError> {
+        if self.is_paused() {
+            return Ok(());
+        }
         let payload = serde_json::to_vec(beacon)?;
         self.socket.send_to(&payload, target)?;
         Ok(())
@@ -94,6 +126,9 @@ impl LanDiscoverer {
     /// Non-blocking drain of all pending UDP beacons, updating the active peer table.
     /// Returns the number of valid remote beacons processed.
     pub fn poll_incoming(&mut self) -> Result<usize, CoreError> {
+        if self.is_paused() {
+            return Ok(0);
+        }
         let mut buf = [0u8; 4096];
         let mut count = 0;
 
@@ -141,6 +176,65 @@ impl LanDiscoverer {
         list.sort_by(|a, b| a.beacon.device_name.cmp(&b.beacon.device_name));
         list
     }
+}
+
+/// Spawn a background LAN discovery worker thread that polls UDP beacons and broadcasts every 2s.
+///
+/// Delegates to [`start_lan_discovery_with_pause`] with an always-false pause flag.
+pub fn start_lan_discovery<F, G>(
+    discoverer: LanDiscoverer,
+    beacon_provider: F,
+    on_peers: G,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()>
+where
+    F: FnMut() -> Option<LanBeacon> + Send + 'static,
+    G: FnMut(Vec<DiscoveredPeer>) + Send + 'static,
+{
+    start_lan_discovery_with_pause(
+        discoverer,
+        beacon_provider,
+        on_peers,
+        stop,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Spawn a background LAN discovery worker thread with a Gaming Mode pause flag.
+///
+/// When `paused.load(Ordering::Relaxed)` is `true`, all socket I/O, interface enumeration, and
+/// UDP beacon broadcasts are completely suspended to eliminate background wakeups and jitter.
+pub fn start_lan_discovery_with_pause<F, G>(
+    discoverer: LanDiscoverer,
+    mut beacon_provider: F,
+    mut on_peers: G,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+) -> JoinHandle<()>
+where
+    F: FnMut() -> Option<LanBeacon> + Send + 'static,
+    G: FnMut(Vec<DiscoveredPeer>) + Send + 'static,
+{
+    let mut discoverer = discoverer.with_pause_flag(Arc::clone(&paused));
+    thread::spawn(move || {
+        let mut last_broadcast = Instant::now() - Duration::from_secs(10);
+        while !stop.load(Ordering::Relaxed) {
+            if paused.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            let _ = discoverer.poll_incoming();
+            discoverer.prune_expired(DEFAULT_PEER_TTL);
+            if last_broadcast.elapsed() >= Duration::from_secs(2) {
+                last_broadcast = Instant::now();
+                if let Some(beacon) = beacon_provider() {
+                    let _ = discoverer.broadcast_beacon(&beacon);
+                }
+            }
+            on_peers(discoverer.peers());
+            thread::sleep(Duration::from_millis(120));
+        }
+    })
 }
 
 /// Compute the directed IPv4 subnet broadcast address (`ip | !netmask`) if the netmask represents

@@ -14,6 +14,9 @@ pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
 /// `0 = 0°`, `1 = 90°`, `2 = 180°`, `3 = 270°`.
 pub const FRAME_FLAG_ROTATION_MASK: u8 = 0x06;
 
+/// Bit 3 in `MediaFrameHeader::flags` marks a frame produced in Gaming Mode (ultra-low latency).
+pub const FRAME_FLAG_GAMING_MODE: u8 = 0x08;
+
 /// Maximum safe single-frame payload size (32 MiB) to guard against malformed headers.
 pub const MAX_MEDIA_FRAME_PAYLOAD: usize = 32 * 1024 * 1024;
 
@@ -27,6 +30,10 @@ pub enum VideoCodec {
     Jpeg = 2,
     /// Uncompressed 32-bit RGBA pixels (`3`).
     Rgba = 3,
+    /// H.265 / HEVC Annex-B bitstream (`4`).
+    Hevc = 4,
+    /// AV1 OBU bitstream (`5`, reserved).
+    Av1 = 5,
 }
 
 impl VideoCodec {
@@ -43,6 +50,8 @@ impl TryFrom<u8> for VideoCodec {
             1 => Ok(VideoCodec::H264),
             2 => Ok(VideoCodec::Jpeg),
             3 => Ok(VideoCodec::Rgba),
+            4 => Ok(VideoCodec::Hevc),
+            5 => Ok(VideoCodec::Av1),
             other => Err(ProtoError::UnknownCodec(other)),
         }
     }
@@ -52,8 +61,8 @@ impl TryFrom<u8> for VideoCodec {
 ///
 /// Layout (big-endian):
 /// - `[0..2]`   `magic`: `"W2"` (`[0x57, 0x32]`)
-/// - `[2]`      `codec`: `1=H264`, `2=JPEG`, `3=RGBA`
-/// - `[3]`      `flags`: bit 0 = keyframe, bits 1..=2 = rotation (`0=0°`, `1=90°`, `2=180°`, `3=270°`)
+/// - `[2]`      `codec`: `1=H264`, `2=JPEG`, `3=RGBA`, `4=HEVC`, `5=AV1`
+/// - `[3]`      `flags`: bit 0 = keyframe, bits 1..=2 = rotation (`0=0°`, `1=90°`, `2=180°`, `3=270°`), bit 3 = gaming mode
 /// - `[4..6]`   `width`: `u16`
 /// - `[6..8]`   `height`: `u16`
 /// - `[8..12]`  `seq`: `u32`
@@ -74,6 +83,11 @@ impl MediaFrameHeader {
     /// Returns true if bit 0 (`FRAME_FLAG_KEYFRAME`) is set.
     pub fn is_keyframe(&self) -> bool {
         (self.flags & FRAME_FLAG_KEYFRAME) != 0
+    }
+
+    /// Returns true if bit 3 (`FRAME_FLAG_GAMING_MODE`) is set.
+    pub fn is_gaming_mode(&self) -> bool {
+        (self.flags & FRAME_FLAG_GAMING_MODE) != 0
     }
 
     /// Decode clockwise rotation in degrees (`0`, `90`, `180`, or `270`) from `flags` bits 1..=2.

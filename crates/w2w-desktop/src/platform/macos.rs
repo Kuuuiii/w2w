@@ -361,6 +361,19 @@ impl InputInjector for MacInputInjector {
     }
 }
 
+/// Detect primary macOS display `(width, height, refresh_hz)`.
+pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
+    unsafe {
+        let display = CGMainDisplayID();
+        if display != 0 {
+            let w = CGDisplayPixelsWide(display).clamp(320, u16::MAX as usize) as u16;
+            let h = CGDisplayPixelsHigh(display).clamp(240, u16::MAX as usize) as u16;
+            return (w, h, 60);
+        }
+    }
+    (1920, 1080, 60)
+}
+
 fn vk_to_macos_keycode(vk: u32) -> Option<CGKeyCode> {
     match vk {
         0x08 => Some(51), // Delete/Backspace

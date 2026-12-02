@@ -913,6 +913,49 @@ impl Language {
         }
     }
 
+    pub fn gaming_mode_toggle(self) -> &'static str {
+        match self {
+            Language::En => "Gaming Mode (1080p 240Hz)",
+            Language::Zh => "游戏模式 (1080p 240Hz)",
+            Language::Ja => "ゲームモード (1080p 240Hz)",
+        }
+    }
+
+    pub fn gaming_mode_badge(self, enabled: bool) -> &'static str {
+        match (self, enabled) {
+            (Language::En, true) => "Gaming",
+            (Language::En, false) => "Std",
+            (Language::Zh, true) => "游戏",
+            (Language::Zh, false) => "标准",
+            (Language::Ja, true) => "ゲーム",
+            (Language::Ja, false) => "標準",
+        }
+    }
+
+    pub fn btn_fullscreen_d3d11(self) -> &'static str {
+        match self {
+            Language::En => "Fullscreen D3D11 240Hz",
+            Language::Zh => "全屏 D3D11 240Hz",
+            Language::Ja => "フルスクリーン D3D11 240Hz",
+        }
+    }
+
+    pub fn btn_close_d3d11(self) -> &'static str {
+        match self {
+            Language::En => "Close D3D11 Fullscreen",
+            Language::Zh => "退出 D3D11 全屏",
+            Language::Ja => "D3D11 フルスクリーン終了",
+        }
+    }
+
+    pub fn pointer_lock_hint(self) -> &'static str {
+        match self {
+            Language::En => "Pointer Lock: Ctrl+Alt+Shift+G · Exit Fullscreen: Ctrl+Alt+Shift+Q",
+            Language::Zh => "鼠标锁定：Ctrl+Alt+Shift+G · 退出全屏：Ctrl+Alt+Shift+Q",
+            Language::Ja => "ポインターロック: Ctrl+Alt+Shift+G ・ 終了: Ctrl+Alt+Shift+Q",
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Logs Tab
     // -------------------------------------------------------------------------
@@ -1382,6 +1425,11 @@ mod tests {
             assert!(!lang.viewer_mode_fill().is_empty());
             assert!(!lang.viewer_rotate_90().is_empty());
             assert!(!lang.viewer_zoom_reset().is_empty());
+            assert!(!lang.gaming_mode_toggle().is_empty());
+            assert!(!lang.gaming_mode_badge(true).is_empty());
+            assert!(!lang.gaming_mode_badge(false).is_empty());
+            assert!(!lang.btn_fullscreen_d3d11().is_empty());
+            assert!(!lang.pointer_lock_hint().is_empty());
         }
     }
 

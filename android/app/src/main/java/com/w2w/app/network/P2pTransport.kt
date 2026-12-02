@@ -24,8 +24,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -40,11 +38,21 @@ class P2pSession(
         P2pTransport.tuneLowLatencySocket(socket)
     }
 
+    val remoteInetAddress: InetAddress?
+        get() = runCatching { socket.inetAddress }.getOrNull()
+
     private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
     private val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
     private val writeLock = Any()
     private val closed = AtomicBoolean(false)
     private val pingSeq = AtomicLong(1L)
+
+    // Reusable framing buffers guarded by writeLock (zero per-frame header allocations)
+    private val txControlPrefix = ByteArray(6).apply {
+        this[0] = W2wProtocol.CONTROL_STREAM_MAGIC[0]
+        this[1] = W2wProtocol.CONTROL_STREAM_MAGIC[1]
+    }
+    private val txMediaHeader = ByteArray(W2wProtocol.MEDIA_HEADER_SIZE)
 
     @Volatile
     var lastRttMs: Long = -1L
@@ -56,16 +64,16 @@ class P2pSession(
     fun sendControl(message: ControlMessage): Boolean {
         if (isClosed) return false
         val jsonBytes = message.toJsonString().toByteArray(StandardCharsets.UTF_8)
-        if (jsonBytes.size > W2wProtocol.MAX_CONTROL_PAYLOAD_BYTES) return false
-        val prefix = ByteBuffer.allocate(6).order(ByteOrder.BIG_ENDIAN).apply {
-            put(W2wProtocol.CONTROL_STREAM_MAGIC[0])
-            put(W2wProtocol.CONTROL_STREAM_MAGIC[1])
-            putInt(jsonBytes.size)
-        }.array()
+        val len = jsonBytes.size
+        if (len > W2wProtocol.MAX_CONTROL_PAYLOAD_BYTES) return false
         return synchronized(writeLock) {
             runCatching {
-                output.write(prefix)
-                output.write(jsonBytes)
+                txControlPrefix[2] = ((len ushr 24) and 0xFF).toByte()
+                txControlPrefix[3] = ((len ushr 16) and 0xFF).toByte()
+                txControlPrefix[4] = ((len ushr 8) and 0xFF).toByte()
+                txControlPrefix[5] = (len and 0xFF).toByte()
+                output.write(txControlPrefix, 0, 6)
+                output.write(jsonBytes, 0, len)
                 output.flush()
                 true
             }.getOrElse {
@@ -77,11 +85,14 @@ class P2pSession(
 
     fun sendMediaFrame(frame: MediaFrame): Boolean {
         if (isClosed) return false
-        val headerBytes = frame.header.copy(payloadLen = frame.payload.size).encode()
+        val payloadLen = frame.header.payloadLen.coerceIn(0, frame.payload.size)
         return synchronized(writeLock) {
             runCatching {
-                output.write(headerBytes)
-                output.write(frame.payload)
+                frame.header.encodeInto(txMediaHeader, 0, overridePayloadLen = payloadLen)
+                output.write(txMediaHeader, 0, W2wProtocol.MEDIA_HEADER_SIZE)
+                if (payloadLen > 0) {
+                    output.write(frame.payload, 0, payloadLen)
+                }
                 output.flush()
                 true
             }.getOrElse {
@@ -100,7 +111,10 @@ class P2pSession(
     ): Pair<Job, Job> {
         val readJob = scope.launch(Dispatchers.IO) {
             try {
+                // Reusable read-loop scratch buffers (single-threaded inside readJob)
                 val magic = ByteArray(2)
+                val rxMediaHeader = ByteArray(W2wProtocol.MEDIA_HEADER_SIZE)
+                var rxControlBuf = ByteArray(4096)
                 var initialMagic = prefetchedMagic?.takeIf { it.size == 2 }
                 while (isActive && !isClosed) {
                     if (initialMagic != null) {
@@ -112,11 +126,10 @@ class P2pSession(
                     }
                     when {
                         magic[0] == W2wProtocol.MEDIA_MAGIC[0] && magic[1] == W2wProtocol.MEDIA_MAGIC[1] -> {
-                            val headerBuf = ByteArray(W2wProtocol.MEDIA_HEADER_SIZE)
-                            headerBuf[0] = magic[0]
-                            headerBuf[1] = magic[1]
-                            input.readFully(headerBuf, 2, W2wProtocol.MEDIA_HEADER_SIZE - 2)
-                            val header = MediaFrameHeader.decode(headerBuf, 0)
+                            rxMediaHeader[0] = magic[0]
+                            rxMediaHeader[1] = magic[1]
+                            input.readFully(rxMediaHeader, 2, W2wProtocol.MEDIA_HEADER_SIZE - 2)
+                            val header = MediaFrameHeader.decode(rxMediaHeader, 0)
                             val payload = ByteArray(header.payloadLen)
                             input.readFully(payload)
                             onMediaFrame(MediaFrame(header, payload))
@@ -127,9 +140,11 @@ class P2pSession(
                             if (len <= 0 || len > W2wProtocol.MAX_CONTROL_PAYLOAD_BYTES) {
                                 throw IllegalStateException("Invalid control frame length: $len")
                             }
-                            val payload = ByteArray(len)
-                            input.readFully(payload)
-                            val json = String(payload, StandardCharsets.UTF_8)
+                            if (rxControlBuf.size < len) {
+                                rxControlBuf = ByteArray(maxOf(len, rxControlBuf.size * 2))
+                            }
+                            input.readFully(rxControlBuf, 0, len)
+                            val json = String(rxControlBuf, 0, len, StandardCharsets.UTF_8)
                             val msg = ControlMessage.fromJsonString(json) ?: continue
                             when (msg) {
                                 is ControlMessage.Ping -> {

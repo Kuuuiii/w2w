@@ -353,6 +353,7 @@ private fun W2wRootContent(
                         inputMode = inputMode,
                         controllerManager = viewModel.controllerManager,
                         onToggleInputMode = { viewModel.toggleInputMode() },
+                        onToggleGamingMode = { viewModel.toggleGamingMode() },
                         onDisconnect = { viewModel.disconnectController() }
                     )
 

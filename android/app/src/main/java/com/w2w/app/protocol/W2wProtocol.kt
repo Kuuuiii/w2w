@@ -38,22 +38,68 @@ object W2wProtocol {
     const val CODEC_H264: Int = 1
     const val CODEC_JPEG: Int = 2
     const val CODEC_RGBA: Int = 3
+    const val CODEC_HEVC: Int = 4
+    const val CODEC_AV1: Int = 5
+
+    enum class VideoCodec(val code: Int, val wireName: String) {
+        H264(CODEC_H264, "H264"),
+        JPEG(CODEC_JPEG, "Jpeg"),
+        RGBA(CODEC_RGBA, "Rgba"),
+        HEVC(CODEC_HEVC, "Hevc"),
+        AV1(CODEC_AV1, "Av1");
+
+        companion object {
+            fun fromCode(code: Int): VideoCodec? = entries.firstOrNull { it.code == code }
+
+            fun fromWireName(raw: String): VideoCodec = when (raw.trim().lowercase()) {
+                "h264", "avc" -> H264
+                "jpeg", "jpg" -> JPEG
+                "rgba" -> RGBA
+                "hevc", "h265" -> HEVC
+                "av1" -> AV1
+                else -> H264
+            }
+        }
+    }
 
     const val FLAG_KEYFRAME: Int = 0x01
     const val FLAG_ROTATION_SHIFT: Int = 1
     const val FLAG_ROTATION_MASK: Int = 0x06
+    const val FRAME_FLAG_GAMING_MODE: Int = 0x08
 
-    // 能力位掩码（协商启用 RequestKeyframe / DisplayInfo / 低延迟特性）
-    const val CAP_KEYFRAME_REQUEST: Int = 1
-    const val CAP_DISPLAY_INFO: Int = 2
-    const val CAP_LOW_LATENCY: Int = 4
-    const val LOCAL_CAPABILITIES: Int = CAP_KEYFRAME_REQUEST or CAP_DISPLAY_INFO or CAP_LOW_LATENCY
+    // 能力位掩码（协商启用 RequestKeyframe / DisplayInfo / 低延迟 / Gaming UDP 特性）
+    const val CAP_KEYFRAME_REQUEST: Int = 1 shl 0
+    const val CAP_DISPLAY_INFO: Int = 1 shl 1
+    const val CAP_LOW_LATENCY: Int = 1 shl 2
+    const val CAP_UDP_MEDIA: Int = 1 shl 3
+    const val CAP_BINARY_INPUT: Int = 1 shl 4
+    const val CAP_FEC: Int = 1 shl 5
+    const val CAP_GAMING_240HZ: Int = 1 shl 6
+    const val CAP_CODEC_HEVC: Int = 1 shl 7
+    const val CAP_INTRA_REFRESH: Int = 1 shl 8
+    const val CAP_HDR10: Int = 1 shl 9
+
+    const val LOCAL_CAPABILITIES: Int =
+        CAP_KEYFRAME_REQUEST or
+            CAP_DISPLAY_INFO or
+            CAP_LOW_LATENCY or
+            CAP_UDP_MEDIA or
+            CAP_BINARY_INPUT or
+            CAP_FEC or
+            CAP_GAMING_240HZ or
+            CAP_CODEC_HEVC
 
     fun rotationDegFromFlags(flags: Int): Int = ((flags shr FLAG_ROTATION_SHIFT) and 0x03) * 90
 
-    fun flagsWithRotation(keyframe: Boolean, rotationDeg: Int): Int {
+    fun flagsWithRotation(
+        keyframe: Boolean,
+        rotationDeg: Int,
+        gamingMode: Boolean = false
+    ): Int {
         val rotCode = (((rotationDeg % 360) + 360) % 360) / 90
-        return (if (keyframe) FLAG_KEYFRAME else 0) or ((rotCode and 0x03) shl FLAG_ROTATION_SHIFT)
+        return (if (keyframe) FLAG_KEYFRAME else 0) or
+            ((rotCode and 0x03) shl FLAG_ROTATION_SHIFT) or
+            (if (gamingMode) FRAME_FLAG_GAMING_MODE else 0)
     }
 
     const val PLATFORM_ANDROID: String = "android"
@@ -422,24 +468,49 @@ object W2wProtocol {
     ) {
         val isKeyframe: Boolean get() = (flags and FLAG_KEYFRAME) != 0
         val rotationDeg: Int get() = rotationDegFromFlags(flags)
+        val isGamingMode: Boolean get() = (flags and FRAME_FLAG_GAMING_MODE) != 0
+        val videoCodec: VideoCodec? get() = VideoCodec.fromCode(codec)
 
-        fun encode(): ByteArray {
+        fun encodeInto(out: ByteArray, offset: Int = 0, overridePayloadLen: Int = payloadLen) {
+            require(out.size - offset >= MEDIA_HEADER_SIZE) {
+                "Destination buffer requires $MEDIA_HEADER_SIZE bytes"
+            }
             require(width in 0..0xFFFF) { "width out of u16 range: $width" }
             require(height in 0..0xFFFF) { "height out of u16 range: $height" }
-            require(payloadLen in 0..MAX_MEDIA_PAYLOAD_BYTES) {
-                "payloadLen out of range: $payloadLen"
+            require(overridePayloadLen in 0..MAX_MEDIA_PAYLOAD_BYTES) {
+                "payloadLen out of range: $overridePayloadLen"
             }
-            val buf = ByteBuffer.allocate(MEDIA_HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
-            buf.put(MEDIA_MAGIC[0])
-            buf.put(MEDIA_MAGIC[1])
-            buf.put(codec.toByte())
-            buf.put(flags.toByte())
-            buf.putShort(width.toShort())
-            buf.putShort(height.toShort())
-            buf.putInt((seq and 0xFFFFFFFFL).toInt())
-            buf.putLong(timestampMs)
-            buf.putInt(payloadLen)
-            return buf.array()
+            out[offset] = MEDIA_MAGIC[0]
+            out[offset + 1] = MEDIA_MAGIC[1]
+            out[offset + 2] = codec.toByte()
+            out[offset + 3] = flags.toByte()
+            out[offset + 4] = ((width ushr 8) and 0xFF).toByte()
+            out[offset + 5] = (width and 0xFF).toByte()
+            out[offset + 6] = ((height ushr 8) and 0xFF).toByte()
+            out[offset + 7] = (height and 0xFF).toByte()
+            val seqInt = (seq and 0xFFFFFFFFL).toInt()
+            out[offset + 8] = ((seqInt ushr 24) and 0xFF).toByte()
+            out[offset + 9] = ((seqInt ushr 16) and 0xFF).toByte()
+            out[offset + 10] = ((seqInt ushr 8) and 0xFF).toByte()
+            out[offset + 11] = (seqInt and 0xFF).toByte()
+            out[offset + 12] = ((timestampMs ushr 56) and 0xFFL).toByte()
+            out[offset + 13] = ((timestampMs ushr 48) and 0xFFL).toByte()
+            out[offset + 14] = ((timestampMs ushr 40) and 0xFFL).toByte()
+            out[offset + 15] = ((timestampMs ushr 32) and 0xFFL).toByte()
+            out[offset + 16] = ((timestampMs ushr 24) and 0xFFL).toByte()
+            out[offset + 17] = ((timestampMs ushr 16) and 0xFFL).toByte()
+            out[offset + 18] = ((timestampMs ushr 8) and 0xFFL).toByte()
+            out[offset + 19] = (timestampMs and 0xFFL).toByte()
+            out[offset + 20] = ((overridePayloadLen ushr 24) and 0xFF).toByte()
+            out[offset + 21] = ((overridePayloadLen ushr 16) and 0xFF).toByte()
+            out[offset + 22] = ((overridePayloadLen ushr 8) and 0xFF).toByte()
+            out[offset + 23] = (overridePayloadLen and 0xFF).toByte()
+        }
+
+        fun encode(): ByteArray {
+            val out = ByteArray(MEDIA_HEADER_SIZE)
+            encodeInto(out, 0, payloadLen)
+            return out
         }
 
         companion object {
@@ -678,6 +749,74 @@ object W2wProtocol {
             }.toString()
         }
 
+        data class DisplayCapabilities(
+            val maxWidth: Int,
+            val maxHeight: Int,
+            val maxRefreshHz: Int,
+            val supportsHevc: Boolean,
+            val supportsHdr10: Boolean = false
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "display_capabilities")
+                put("max_width", maxWidth)
+                put("max_height", maxHeight)
+                put("max_refresh_hz", maxRefreshHz)
+                put("supports_hevc", supportsHevc)
+                put("supports_hdr10", supportsHdr10)
+            }.toString()
+        }
+
+        data class GamingChannelOffer(
+            val udpPort: Int,
+            val pubkeySec1B64: String,
+            val preferredCodec: VideoCodec,
+            val targetFps: Int,
+            val targetBitrateKbps: Int,
+            val gamingMode: Boolean
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "gaming_channel_offer")
+                put("udp_port", udpPort)
+                put("pubkey_sec1_b64", pubkeySec1B64)
+                put("preferred_codec", preferredCodec.wireName)
+                put("target_fps", targetFps)
+                put("target_bitrate_kbps", targetBitrateKbps)
+                put("gaming_mode", gamingMode)
+            }.toString()
+        }
+
+        data class GamingChannelAccept(
+            val udpPort: Int,
+            val pubkeySec1B64: String,
+            val selectedCodec: VideoCodec,
+            val acceptedFps: Int,
+            val accepted: Boolean
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "gaming_channel_accept")
+                put("udp_port", udpPort)
+                put("pubkey_sec1_b64", pubkeySec1B64)
+                put("selected_codec", selectedCodec.wireName)
+                put("accepted_fps", acceptedFps)
+                put("accepted", accepted)
+            }.toString()
+        }
+
+        data class GamingModeConfig(
+            val enabled: Boolean,
+            val targetFps: Int,
+            val targetBitrateKbps: Int,
+            val preferredCodec: VideoCodec
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "gaming_mode_config")
+                put("enabled", enabled)
+                put("target_fps", targetFps)
+                put("target_bitrate_kbps", targetBitrateKbps)
+                put("preferred_codec", preferredCodec.wireName)
+            }.toString()
+        }
+
         companion object {
             fun fromJsonString(raw: String): ControlMessage? {
                 val obj = JSONObject(raw)
@@ -753,6 +892,38 @@ object W2wProtocol {
                         contentTop = obj.optDouble("content_top", 0.0).toFloat().coerceIn(0f, 1f),
                         contentRight = obj.optDouble("content_right", 1.0).toFloat().coerceIn(0f, 1f),
                         contentBottom = obj.optDouble("content_bottom", 1.0).toFloat().coerceIn(0f, 1f)
+                    )
+
+                    "display_capabilities" -> DisplayCapabilities(
+                        maxWidth = obj.optInt("max_width", 1920),
+                        maxHeight = obj.optInt("max_height", 1080),
+                        maxRefreshHz = obj.optInt("max_refresh_hz", 60),
+                        supportsHevc = obj.optBoolean("supports_hevc", false),
+                        supportsHdr10 = obj.optBoolean("supports_hdr10", false)
+                    )
+
+                    "gaming_channel_offer" -> GamingChannelOffer(
+                        udpPort = obj.optInt("udp_port", 0),
+                        pubkeySec1B64 = obj.optString("pubkey_sec1_b64", ""),
+                        preferredCodec = VideoCodec.fromWireName(obj.optString("preferred_codec", "H264")),
+                        targetFps = obj.optInt("target_fps", 60),
+                        targetBitrateKbps = obj.optInt("target_bitrate_kbps", 8000),
+                        gamingMode = obj.optBoolean("gaming_mode", false)
+                    )
+
+                    "gaming_channel_accept" -> GamingChannelAccept(
+                        udpPort = obj.optInt("udp_port", 0),
+                        pubkeySec1B64 = obj.optString("pubkey_sec1_b64", ""),
+                        selectedCodec = VideoCodec.fromWireName(obj.optString("selected_codec", "H264")),
+                        acceptedFps = obj.optInt("accepted_fps", 60),
+                        accepted = obj.optBoolean("accepted", false)
+                    )
+
+                    "gaming_mode_config" -> GamingModeConfig(
+                        enabled = obj.optBoolean("enabled", false),
+                        targetFps = obj.optInt("target_fps", 60),
+                        targetBitrateKbps = obj.optInt("target_bitrate_kbps", 8000),
+                        preferredCodec = VideoCodec.fromWireName(obj.optString("preferred_codec", "H264"))
                     )
 
                     else -> {

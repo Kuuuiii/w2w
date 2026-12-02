@@ -150,9 +150,9 @@ class W2wProtocolTest {
     @Test
     fun mediaFrameHeader_rotationBitsPreserveKeyframeFlag() {
         for (deg in listOf(0, 90, 180, 270)) {
-            val keyFlags = W2wProtocol.flagsWithRotation(keyframe = true, rotationDeg = deg)
+            val keyFlags = W2wProtocol.flagsWithRotation(keyframe = true, rotationDeg = deg, gamingMode = true)
             val keyHeader = W2wProtocol.MediaFrameHeader(
-                codec = W2wProtocol.CODEC_H264,
+                codec = W2wProtocol.CODEC_HEVC,
                 flags = keyFlags,
                 width = 1280,
                 height = 720,
@@ -162,12 +162,16 @@ class W2wProtocolTest {
             )
             val decodedKey = W2wProtocol.MediaFrameHeader.decode(keyHeader.encode(), 0)
             assertTrue(decodedKey.isKeyframe)
+            assertTrue(decodedKey.isGamingMode)
+            assertEquals(W2wProtocol.VideoCodec.HEVC, decodedKey.videoCodec)
             assertEquals(deg, decodedKey.rotationDeg)
 
-            val deltaFlags = W2wProtocol.flagsWithRotation(keyframe = false, rotationDeg = deg)
-            val deltaHeader = keyHeader.copy(flags = deltaFlags)
+            val deltaFlags = W2wProtocol.flagsWithRotation(keyframe = false, rotationDeg = deg, gamingMode = false)
+            val deltaHeader = keyHeader.copy(codec = W2wProtocol.CODEC_H264, flags = deltaFlags)
             val decodedDelta = W2wProtocol.MediaFrameHeader.decode(deltaHeader.encode(), 0)
             assertFalse(decodedDelta.isKeyframe)
+            assertFalse(decodedDelta.isGamingMode)
+            assertEquals(W2wProtocol.VideoCodec.H264, decodedDelta.videoCodec)
             assertEquals(deg, decodedDelta.rotationDeg)
         }
     }
@@ -177,7 +181,17 @@ class W2wProtocolTest {
         assertEquals(1, W2wProtocol.CAP_KEYFRAME_REQUEST)
         assertEquals(2, W2wProtocol.CAP_DISPLAY_INFO)
         assertEquals(4, W2wProtocol.CAP_LOW_LATENCY)
-        assertEquals(7, W2wProtocol.LOCAL_CAPABILITIES)
+        assertEquals(8, W2wProtocol.CAP_UDP_MEDIA)
+        assertEquals(16, W2wProtocol.CAP_BINARY_INPUT)
+        assertEquals(32, W2wProtocol.CAP_FEC)
+        assertEquals(64, W2wProtocol.CAP_GAMING_240HZ)
+        assertEquals(128, W2wProtocol.CAP_CODEC_HEVC)
+        assertEquals(256, W2wProtocol.CAP_INTRA_REFRESH)
+        assertEquals(512, W2wProtocol.CAP_HDR10)
+        assertEquals(0xFF, W2wProtocol.LOCAL_CAPABILITIES)
+        assertEquals(4, W2wProtocol.VideoCodec.HEVC.code)
+        assertEquals(5, W2wProtocol.VideoCodec.AV1.code)
+        assertEquals(0x08, W2wProtocol.FRAME_FLAG_GAMING_MODE)
 
         val messages = listOf(
             W2wProtocol.ControlMessage.AuthRequest("MacBook Pro", "macos", "7392", caps = W2wProtocol.LOCAL_CAPABILITIES),
@@ -192,7 +206,11 @@ class W2wProtocolTest {
             W2wProtocol.ControlMessage.Disconnect("normal"),
             W2wProtocol.ControlMessage.FrameAck(99L, 1700000009999L),
             W2wProtocol.ControlMessage.RequestKeyframe,
-            W2wProtocol.ControlMessage.DisplayInfo(1080, 2400, 90, 0.05f, 0.1f, 0.95f, 0.9f)
+            W2wProtocol.ControlMessage.DisplayInfo(1080, 2400, 90, 0.05f, 0.1f, 0.95f, 0.9f),
+            W2wProtocol.ControlMessage.DisplayCapabilities(1264, 2780, 144, supportsHevc = true, supportsHdr10 = true),
+            W2wProtocol.ControlMessage.GamingChannelOffer(51234, "BAECAwQ=", W2wProtocol.VideoCodec.HEVC, 144, 20000, true),
+            W2wProtocol.ControlMessage.GamingChannelAccept(51235, "BAUGBwg=", W2wProtocol.VideoCodec.HEVC, 144, true),
+            W2wProtocol.ControlMessage.GamingModeConfig(true, 165, 25000, W2wProtocol.VideoCodec.HEVC)
         )
 
         for (msg in messages) {
@@ -200,6 +218,26 @@ class W2wProtocolTest {
             val decoded = W2wProtocol.ControlMessage.fromJsonString(encoded)
             assertEquals(msg, decoded)
         }
+
+        // Verify Rust serde default enum wire names ("Hevc", "H264", "Av1")
+        val offerJson = W2wProtocol.ControlMessage.GamingChannelOffer(
+            50000, "BAAA", W2wProtocol.VideoCodec.HEVC, 144, 18000, true
+        ).toJsonString()
+        assertTrue(offerJson.contains("\"type\":\"gaming_channel_offer\""))
+        assertTrue(offerJson.contains("\"preferred_codec\":\"Hevc\""))
+        assertTrue(offerJson.contains("\"target_bitrate_kbps\":18000"))
+
+        val acceptJson = W2wProtocol.ControlMessage.GamingChannelAccept(
+            50001, "BAAA", W2wProtocol.VideoCodec.H264, 120, true
+        ).toJsonString()
+        assertTrue(acceptJson.contains("\"type\":\"gaming_channel_accept\""))
+        assertTrue(acceptJson.contains("\"selected_codec\":\"H264\""))
+
+        val configJson = W2wProtocol.ControlMessage.GamingModeConfig(
+            true, 240, 30000, W2wProtocol.VideoCodec.AV1
+        ).toJsonString()
+        assertTrue(configJson.contains("\"type\":\"gaming_mode_config\""))
+        assertTrue(configJson.contains("\"preferred_codec\":\"Av1\""))
 
         // Legacy AuthRequest / AuthDecision without "caps" default to 0
         val legacyAuthReq = W2wProtocol.ControlMessage.fromJsonString(

@@ -150,6 +150,12 @@
     <string name="viewer_cd_display_mode">フィットと全画面を切替</string>
     <string name="viewer_cd_rotate_screen">画面の向きを切替</string>
     <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
+    <string name="viewer_stats_pill_full">%1$s · %2$s · %3$d FPS · %4$s</string>
+    <string name="viewer_gaming_mode">ゲームモード</string>
+    <string name="viewer_gaming_mode_on">ゲーム ON</string>
+    <string name="viewer_cd_gaming_mode">ゲームモードを切替</string>
+    <string name="viewer_pointer_capture_on">マウス固定</string>
+    <string name="viewer_cd_pointer_capture">マウスキャプチャを切替</string>
 
     <!-- Controller Status & Transport Diagnostics -->
     <string name="ctrl_status_disconnected">未接続</string>

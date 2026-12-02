@@ -364,6 +364,17 @@ impl InputInjector for LinuxInputInjector {
     }
 }
 
+/// Detect primary X11 screen `(width, height, refresh_hz)` (safe default 1920x1080@60 if headless).
+pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
+    if let Ok((conn, screen_num)) = x11rb::connect(None) {
+        let screen = &conn.setup().roots[screen_num];
+        let w = screen.width_in_pixels.max(320);
+        let h = screen.height_in_pixels.max(240);
+        return (w, h, 60);
+    }
+    (1920, 1080, 60)
+}
+
 fn vk_to_x11_keysym(vk: u32) -> Option<u32> {
     match vk {
         0x08 => Some(0xFF08), // BackSpace

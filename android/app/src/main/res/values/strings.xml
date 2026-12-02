@@ -150,6 +150,12 @@
     <string name="viewer_cd_display_mode">Toggle fit or fill</string>
     <string name="viewer_cd_rotate_screen">Switch screen orientation</string>
     <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
+    <string name="viewer_stats_pill_full">%1$s · %2$s · %3$d FPS · %4$s</string>
+    <string name="viewer_gaming_mode">Gaming</string>
+    <string name="viewer_gaming_mode_on">Gaming ON</string>
+    <string name="viewer_cd_gaming_mode">Toggle Gaming Mode</string>
+    <string name="viewer_pointer_capture_on">Mouse Lock</string>
+    <string name="viewer_cd_pointer_capture">Toggle mouse pointer capture</string>
 
     <!-- Controller Status & Transport Diagnostics -->
     <string name="ctrl_status_disconnected">Disconnected</string>

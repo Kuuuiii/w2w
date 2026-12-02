@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
+use crate::media::VideoCodec;
 use crate::types::Platform;
 
 /// Capability flag: peer supports on-demand keyframe requests (`ControlMessage::RequestKeyframe`).
@@ -12,8 +13,38 @@ pub const CAP_DISPLAY_INFO: u32 = 1 << 1;
 /// Capability flag: peer supports low-latency control prioritization and bounded media queuing.
 pub const CAP_LOW_LATENCY: u32 = 1 << 2;
 
+/// Capability flag: peer supports encrypted direct UDP media transport (`W2U`).
+pub const CAP_UDP_MEDIA: u32 = 1 << 3;
+
+/// Capability flag: peer supports encrypted binary UDP input transport (`W2I`).
+pub const CAP_BINARY_INPUT: u32 = 1 << 4;
+
+/// Capability flag: peer supports striped XOR forward error correction (FEC).
+pub const CAP_FEC: u32 = 1 << 5;
+
+/// Capability flag: peer supports up to 240Hz Gaming Mode pacing and presentation.
+pub const CAP_GAMING_240HZ: u32 = 1 << 6;
+
+/// Capability flag: peer supports H.265 / HEVC video coding.
+pub const CAP_CODEC_HEVC: u32 = 1 << 7;
+
+/// Capability flag: peer supports intra-refresh low-latency encoding.
+pub const CAP_INTRA_REFRESH: u32 = 1 << 8;
+
+/// Capability flag: peer supports HDR10 display/transport signaling.
+pub const CAP_HDR10: u32 = 1 << 9;
+
 /// Combined capability bitmask advertised by this build.
-pub const LOCAL_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST | CAP_DISPLAY_INFO | CAP_LOW_LATENCY;
+pub const LOCAL_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST
+    | CAP_DISPLAY_INFO
+    | CAP_LOW_LATENCY
+    | CAP_UDP_MEDIA
+    | CAP_BINARY_INPUT
+    | CAP_FEC
+    | CAP_GAMING_240HZ
+    | CAP_CODEC_HEVC
+    | CAP_INTRA_REFRESH
+    | CAP_HDR10;
 
 fn default_one_f32() -> f32 {
     1.0
@@ -103,6 +134,38 @@ pub enum ControlMessage {
         #[serde(default = "default_one_f32")]
         content_bottom: f32,
     },
+    /// Advertised display & decoder hardware capabilities for Gaming Mode negotiation.
+    DisplayCapabilities {
+        max_width: u16,
+        max_height: u16,
+        max_refresh_hz: u16,
+        supports_hevc: bool,
+        supports_hdr10: bool,
+    },
+    /// Offer to open a direct encrypted UDP Gaming Mode media/input channel.
+    GamingChannelOffer {
+        udp_port: u16,
+        pubkey_sec1_b64: String,
+        preferred_codec: VideoCodec,
+        target_fps: u16,
+        target_bitrate_kbps: u32,
+        gaming_mode: bool,
+    },
+    /// Acceptance or rejection of a [`ControlMessage::GamingChannelOffer`].
+    GamingChannelAccept {
+        udp_port: u16,
+        pubkey_sec1_b64: String,
+        selected_codec: VideoCodec,
+        accepted_fps: u16,
+        accepted: bool,
+    },
+    /// Runtime Gaming Mode configuration update (toggle, FPS, bitrate, codec).
+    GamingModeConfig {
+        enabled: bool,
+        target_fps: u16,
+        target_bitrate_kbps: u32,
+        preferred_codec: VideoCodec,
+    },
 }
 
 impl ControlMessage {
@@ -177,6 +240,97 @@ impl ControlMessage {
                     )));
                 }
             }
+            ControlMessage::DisplayCapabilities {
+                max_width,
+                max_height,
+                max_refresh_hz,
+                ..
+            } => {
+                if *max_width == 0 || *max_height == 0 {
+                    return Err(ProtoError::InvalidField(format!(
+                        "display capabilities dimensions must be non-zero: {max_width}x{max_height}"
+                    )));
+                }
+                if *max_refresh_hz == 0 {
+                    return Err(ProtoError::InvalidField(
+                        "max_refresh_hz must be non-zero".into(),
+                    ));
+                }
+            }
+            ControlMessage::GamingChannelOffer {
+                udp_port,
+                pubkey_sec1_b64,
+                target_fps,
+                target_bitrate_kbps,
+                ..
+            } => {
+                if *udp_port == 0 {
+                    return Err(ProtoError::InvalidField(
+                        "gaming_channel_offer udp_port must be non-zero".into(),
+                    ));
+                }
+                if pubkey_sec1_b64.trim().is_empty() {
+                    return Err(ProtoError::InvalidField(
+                        "gaming_channel_offer pubkey_sec1_b64 must not be empty".into(),
+                    ));
+                }
+                if *target_fps == 0 {
+                    return Err(ProtoError::InvalidField(
+                        "gaming_channel_offer target_fps must be non-zero".into(),
+                    ));
+                }
+                if *target_bitrate_kbps == 0 {
+                    return Err(ProtoError::InvalidField(
+                        "gaming_channel_offer target_bitrate_kbps must be non-zero".into(),
+                    ));
+                }
+            }
+            ControlMessage::GamingChannelAccept {
+                udp_port,
+                pubkey_sec1_b64,
+                accepted_fps,
+                accepted,
+                ..
+            } => {
+                if *accepted {
+                    if *udp_port == 0 {
+                        return Err(ProtoError::InvalidField(
+                            "accepted gaming_channel_accept udp_port must be non-zero".into(),
+                        ));
+                    }
+                    if pubkey_sec1_b64.trim().is_empty() {
+                        return Err(ProtoError::InvalidField(
+                            "accepted gaming_channel_accept pubkey_sec1_b64 must not be empty"
+                                .into(),
+                        ));
+                    }
+                    if *accepted_fps == 0 {
+                        return Err(ProtoError::InvalidField(
+                            "accepted gaming_channel_accept accepted_fps must be non-zero".into(),
+                        ));
+                    }
+                }
+            }
+            ControlMessage::GamingModeConfig {
+                enabled,
+                target_fps,
+                target_bitrate_kbps,
+                ..
+            } => {
+                if *enabled {
+                    if *target_fps == 0 {
+                        return Err(ProtoError::InvalidField(
+                            "enabled gaming_mode_config target_fps must be non-zero".into(),
+                        ));
+                    }
+                    if *target_bitrate_kbps == 0 {
+                        return Err(ProtoError::InvalidField(
+                            "enabled gaming_mode_config target_bitrate_kbps must be non-zero"
+                                .into(),
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -229,7 +383,11 @@ impl ControlMessage {
             | "disconnect"
             | "frame_ack"
             | "request_keyframe"
-            | "display_info" => {
+            | "display_info"
+            | "display_capabilities"
+            | "gaming_channel_offer"
+            | "gaming_channel_accept"
+            | "gaming_mode_config" => {
                 let msg: Self = serde_json::from_value(value)?;
                 msg.validate()?;
                 Ok(Some(msg))

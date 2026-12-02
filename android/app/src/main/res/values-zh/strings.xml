@@ -150,6 +150,12 @@
     <string name="viewer_cd_display_mode">切换适应或铺满画面</string>
     <string name="viewer_cd_rotate_screen">切换屏幕方向</string>
     <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
+    <string name="viewer_stats_pill_full">%1$s · %2$s · %3$d FPS · %4$s</string>
+    <string name="viewer_gaming_mode">游戏模式</string>
+    <string name="viewer_gaming_mode_on">游戏模式 开</string>
+    <string name="viewer_cd_gaming_mode">切换游戏模式</string>
+    <string name="viewer_pointer_capture_on">锁定鼠标</string>
+    <string name="viewer_cd_pointer_capture">切换硬件鼠标捕获</string>
 
     <!-- Controller Status & Transport Diagnostics -->
     <string name="ctrl_status_disconnected">未连接</string>

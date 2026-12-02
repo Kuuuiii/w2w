@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["w2w contributors"]
@@ -22,9 +22,10 @@ ctr = "0.10"
 dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hmac = "0.13"
+hkdf = "0.13"
 if-addrs = "0.15"
 jni = { version = "0.21", default-features = false }
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8"] }
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -16,8 +16,10 @@ android-jni = ["dep:jni"]
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
+base64.workspace = true
 ctr.workspace = true
 dimpl.workspace = true
+hkdf.workspace = true
 hmac.workspace = true
 if-addrs.workspace = true
 jni = { workspace = true, optional = true }

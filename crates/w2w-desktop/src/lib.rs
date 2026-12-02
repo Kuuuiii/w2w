@@ -2,6 +2,9 @@
 
 pub mod codec;
 pub mod direct_stream;
+pub mod gaming_transport;
+#[cfg(target_os = "windows")]
+pub mod gpu_win;
 pub mod i18n;
 pub mod logger;
 pub mod platform;

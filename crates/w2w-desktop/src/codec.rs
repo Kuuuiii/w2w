@@ -656,10 +656,12 @@ mod h264_impl {
 #[cfg(feature = "h264")]
 pub use h264_impl::{H264VideoDecoder, H264VideoEncoder};
 
-/// Adaptive multi-codec decoder handling H.264, JPEG, and raw RGBA seamlessly.
+/// Adaptive multi-codec decoder handling H.264, HEVC (Windows HW MF), JPEG, and raw RGBA seamlessly.
 pub struct AutoVideoDecoder {
     #[cfg(feature = "h264")]
     h264: Option<H264VideoDecoder>,
+    #[cfg(target_os = "windows")]
+    hevc: Option<crate::gpu_win::MfHwDecoder>,
     jpeg: JpegVideoDecoder,
 }
 
@@ -668,6 +670,8 @@ impl AutoVideoDecoder {
         Self {
             #[cfg(feature = "h264")]
             h264: None,
+            #[cfg(target_os = "windows")]
+            hevc: None,
             jpeg: JpegVideoDecoder::new(),
         }
     }
@@ -698,6 +702,28 @@ impl VideoDecoder for AutoVideoDecoder {
                     Err(CodecError::UnsupportedCodec(VideoCodec::H264))
                 }
             }
+            VideoCodec::Hevc => {
+                #[cfg(target_os = "windows")]
+                {
+                    if self.hevc.is_none() {
+                        let w = (frame.header.width as u32).max(64);
+                        let h = (frame.header.height as u32).max(64);
+                        let dec = crate::gpu_win::MfHwDecoder::new(VideoCodec::Hevc, w, h)
+                            .map_err(CodecError::DecodeFailed)?;
+                        self.hevc = Some(dec);
+                    }
+                    self.hevc
+                        .as_mut()
+                        .expect("hevc decoder initialized")
+                        .decode_to_rgba(&frame.payload)
+                        .map_err(CodecError::DecodeFailed)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(CodecError::UnsupportedCodec(VideoCodec::Hevc))
+                }
+            }
+            VideoCodec::Av1 => Err(CodecError::UnsupportedCodec(VideoCodec::Av1)),
             VideoCodec::Jpeg => self.jpeg.decode(frame),
             VideoCodec::Rgba => {
                 let sf = ScreenFrame::new(

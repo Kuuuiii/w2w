@@ -158,6 +158,10 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleGamingMode() {
+        controllerManager.toggleGamingMode()
+    }
+
     fun clearToast() {
         _toastMessage.value = null
     }

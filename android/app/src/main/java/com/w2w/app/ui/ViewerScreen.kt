@@ -6,12 +6,16 @@ import android.content.pm.ActivityInfo
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.view.Display
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,13 +24,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -36,10 +39,12 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material3.Button
@@ -55,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,7 +70,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -72,7 +80,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -84,6 +91,7 @@ import com.w2w.app.i18n.findActivity
 import com.w2w.app.protocol.W2wProtocol
 import com.w2w.app.state.ControlInputMode
 import com.w2w.app.ui.theme.W2wDangerRed
+import com.w2w.app.ui.theme.W2wSafeGreen
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -106,6 +114,16 @@ private enum class ViewerOrientationMode {
     }
 }
 
+/**
+ * Isolated mutable cursor holder read ONLY inside draw-phase [TouchpadCursorOverlay] or
+ * imperative touch/click callbacks so 144/240Hz touch events cause ZERO Compose recompositions.
+ */
+@Stable
+private class CursorPositionState {
+    var xNorm by mutableFloatStateOf(0.5f)
+    var yNorm by mutableFloatStateOf(0.5f)
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun ViewerScreen(
@@ -113,6 +131,7 @@ fun ViewerScreen(
     inputMode: ControlInputMode,
     controllerManager: ControllerSessionManager,
     onToggleInputMode: () -> Unit,
+    onToggleGamingMode: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val context = LocalContext.current
@@ -121,13 +140,18 @@ fun ViewerScreen(
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
     var displayMode by remember { mutableStateOf(DisplayMode.FIT) }
     var orientationMode by remember { mutableStateOf(ViewerOrientationMode.AUTO) }
-    var cursorNormX by remember { mutableFloatStateOf(0.5f) }
-    var cursorNormY by remember { mutableFloatStateOf(0.5f) }
     var showToolbar by remember { mutableStateOf(true) }
     var showTextInput by remember { mutableStateOf(false) }
     var textDraft by remember { mutableStateOf("") }
+    var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
 
+    val cursorState = remember { CursorPositionState() }
     val touchState = remember { TouchGestureState() }
+    val capturedMouseState = remember { CapturedMouseState() }
+
+    val maxDisplayRefreshHz = remember(context) {
+        context.findActivity()?.let { findPreferredMaxRefreshMode(it).second } ?: 120f
+    }
 
     val activeContentRect = remember(snapshot.displayInfo) {
         snapshot.displayInfo?.let { info ->
@@ -162,7 +186,22 @@ fun ViewerScreen(
         controllerManager.setDisplayMode(displayMode)
     }
 
-    // Request true 120 Hz window display mode & refresh rate while viewing; restore on exit
+    // Manage hardware mouse Pointer Capture lifecycle with Gaming Mode
+    LaunchedEffect(snapshot.gamingModeEnabled, snapshot.state) {
+        val sv = surfaceViewRef ?: return@LaunchedEffect
+        if (snapshot.state != ControllerConnState.CONNECTED || !snapshot.gamingModeEnabled) {
+            if (sv.hasPointerCapture()) {
+                runCatching { sv.releasePointerCapture() }
+            }
+            controllerManager.setPointerCaptured(false)
+        } else if (hasExternalHardwareMouse()) {
+            sv.requestFocus()
+            runCatching { sv.requestPointerCapture() }
+            controllerManager.setPointerCaptured(sv.hasPointerCapture())
+        }
+    }
+
+    // Request uncapped native max refresh rate (120 / 144 / 165 / 240 Hz) while viewing; restore on exit
     DisposableEffect(Unit) {
         val activity = context.findActivity()
         val window = activity?.window
@@ -170,9 +209,9 @@ fun ViewerScreen(
         val prevModeId = window?.attributes?.preferredDisplayModeId ?: 0
         if (activity != null && window != null) {
             runCatching {
-                val bestModeId = findPreferred120HzModeId(activity)
+                val (bestModeId, bestHz) = findPreferredMaxRefreshMode(activity)
                 val lp = window.attributes
-                lp.preferredRefreshRate = 120f
+                lp.preferredRefreshRate = bestHz
                 if (bestModeId != 0) {
                     lp.preferredDisplayModeId = bestModeId
                 }
@@ -180,6 +219,12 @@ fun ViewerScreen(
             }
         }
         onDispose {
+            surfaceViewRef?.let { sv ->
+                if (sv.hasPointerCapture()) {
+                    runCatching { sv.releasePointerCapture() }
+                }
+            }
+            controllerManager.setPointerCaptured(false)
             if (window != null) {
                 runCatching {
                     val lp = window.attributes
@@ -196,10 +241,12 @@ fun ViewerScreen(
         }
     }
 
-    // Always-fresh state references for the touch gesture handler (prevents stale closures)
+    // Always-fresh state references for imperative touch/pointer/key handlers (zero stale closures)
     val latestInputMode by rememberUpdatedState(inputMode)
     val latestViewport by rememberUpdatedState(viewport)
     val latestConnected by rememberUpdatedState(snapshot.state == ControllerConnState.CONNECTED)
+    val latestGamingMode by rememberUpdatedState(snapshot.gamingModeEnabled)
+    val latestShowTextInput by rememberUpdatedState(showTextInput)
 
     Box(
         modifier = Modifier
@@ -220,14 +267,55 @@ fun ViewerScreen(
             Modifier.fillMaxSize()
         }
 
-        // Zero-copy SurfaceView: sized to exact video aspect in FIT mode, or full container in FILL mode
+        // Zero-copy SurfaceView with uncapped native refresh rate + Android 8+ Pointer Capture + HW Keyboard HID
         AndroidView(
             modifier = surfaceModifier,
             factory = { ctx ->
                 SurfaceView(ctx).apply {
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    surfaceViewRef = this
+
+                    setOnCapturedPointerListener { view, event ->
+                        if (!latestConnected) return@setOnCapturedPointerListener false
+                        handleCapturedMouseEvent(event, capturedMouseState, controllerManager)
+                        controllerManager.setPointerCaptured(view.hasPointerCapture())
+                        true
+                    }
+
+                    setOnKeyListener { view, keyCode, event ->
+                        if (!latestConnected || latestShowTextInput) return@setOnKeyListener false
+                        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                            return@setOnKeyListener false
+                        }
+                        val pressed = when (event.action) {
+                            KeyEvent.ACTION_DOWN -> true
+                            KeyEvent.ACTION_UP -> false
+                            else -> return@setOnKeyListener false
+                        }
+                        if (pressed && event.repeatCount > 0) {
+                            return@setOnKeyListener true
+                        }
+                        // Ctrl+Alt+G releases mouse capture cleanly while keeping Esc usable in games
+                        if (pressed && keyCode == KeyEvent.KEYCODE_G &&
+                            event.isCtrlPressed && event.isAltPressed && view.hasPointerCapture()
+                        ) {
+                            runCatching { view.releasePointerCapture() }
+                            controllerManager.setPointerCaptured(false)
+                            return@setOnKeyListener true
+                        }
+                        val mods = extractModifierMask(event)
+                        controllerManager.sendGamingHardwareKey(
+                            androidKeyCode = keyCode,
+                            scanCode = event.scanCode,
+                            pressed = pressed,
+                            modifiers = mods
+                        )
+                    }
+
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
-                            requestSurface120Hz(holder.surface)
+                            requestSurfaceMaxRefresh(holder.surface, maxDisplayRefreshHz)
                             controllerManager.attachSurface(holder.surface)
                         }
 
@@ -237,7 +325,7 @@ fun ViewerScreen(
                             width: Int,
                             height: Int
                         ) {
-                            requestSurface120Hz(holder.surface)
+                            requestSurfaceMaxRefresh(holder.surface, maxDisplayRefreshHz)
                             controllerManager.attachSurface(holder.surface)
                         }
 
@@ -255,16 +343,26 @@ fun ViewerScreen(
                 .fillMaxSize()
                 .pointerInteropFilter { event ->
                     if (!latestConnected) return@pointerInteropFilter false
+                    // If external mouse clicks in Gaming Mode, automatically request pointer capture
+                    if (latestGamingMode &&
+                        event.actionMasked == MotionEvent.ACTION_DOWN &&
+                        (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                    ) {
+                        surfaceViewRef?.let { sv ->
+                            if (!sv.hasPointerCapture()) {
+                                sv.requestFocus()
+                                runCatching { sv.requestPointerCapture() }
+                                controllerManager.setPointerCaptured(sv.hasPointerCapture())
+                                return@pointerInteropFilter true
+                            }
+                        }
+                    }
                     handleViewerTouch(
                         event = event,
                         viewport = latestViewport,
                         mode = latestInputMode,
                         state = touchState,
-                        getCursor = { cursorNormX to cursorNormY },
-                        setCursor = { nx, ny ->
-                            cursorNormX = nx.coerceIn(0f, 1f)
-                            cursorNormY = ny.coerceIn(0f, 1f)
-                        },
+                        cursorState = cursorState,
                         onPointer = { action, nx, ny, button, dy ->
                             controllerManager.sendPointer(action, nx, ny, button, dy)
                         }
@@ -273,28 +371,15 @@ fun ViewerScreen(
                 }
         )
 
-        // Virtual touchpad cursor mapped accurately through forward ViewportTransform
+        // Zero-recomposition draw-phase virtual touchpad cursor overlay
         if (inputMode == ControlInputMode.TOUCHPAD && snapshot.state == ControllerConnState.CONNECTED) {
-            val cursorHalfPx = with(density) { 10.dp.toPx() }.roundToInt()
-            val (cursorScreenX, cursorScreenY) = ViewportTransform.remoteToScreen(
-                viewport = viewport,
-                xNorm = cursorNormX,
-                yNorm = cursorNormY
-            )
-            Box(
-                modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            cursorScreenX.roundToInt() - cursorHalfPx,
-                            cursorScreenY.roundToInt() - cursorHalfPx
-                        )
-                    }
-                    .size(20.dp)
-                    .background(Color.White.copy(alpha = 0.9f), CircleShape)
+            TouchpadCursorOverlay(
+                cursorState = cursorState,
+                viewport = viewport
             )
         }
 
-        // Top HUD bar with compact Fit/Fill, Rotate, and live FPS · RTT ms pills
+        // Top HUD bar with compact Fit/Fill, Rotate, Gaming Mode, Mouse Lock, and live telemetry pill
         Surface(
             color = Color.Black.copy(alpha = 0.65f),
             shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
@@ -357,12 +442,60 @@ fun ViewerScreen(
                     }
                 }
 
-                // Compact HUD pills row: Fit/Fill, Rotate, Live FPS · RTT ms
+                // Compact scrollable HUD pills row: Gaming Mode, Mouse Lock, Fit/Fill, Rotate, Live Telemetry
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Gaming Mode toggle pill
+                    if (snapshot.state == ControllerConnState.CONNECTED) {
+                        HudPillButton(
+                            icon = Icons.Default.SportsEsports,
+                            label = context.getString(
+                                if (snapshot.gamingModeEnabled) {
+                                    R.string.viewer_gaming_mode_on
+                                } else {
+                                    R.string.viewer_gaming_mode
+                                }
+                            ),
+                            contentDescription = context.getString(R.string.viewer_cd_gaming_mode),
+                            containerColor = if (snapshot.gamingModeEnabled) {
+                                W2wSafeGreen.copy(alpha = 0.85f)
+                            } else {
+                                Color.White.copy(alpha = 0.16f)
+                            },
+                            onClick = onToggleGamingMode
+                        )
+                    }
+
+                    // Pointer Capture toggle pill when Gaming Mode is active
+                    if (snapshot.state == ControllerConnState.CONNECTED && snapshot.gamingModeEnabled) {
+                        HudPillButton(
+                            icon = Icons.Default.Lock,
+                            label = context.getString(R.string.viewer_pointer_capture_on),
+                            contentDescription = context.getString(R.string.viewer_cd_pointer_capture),
+                            containerColor = if (snapshot.pointerCaptured) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
+                            } else {
+                                Color.White.copy(alpha = 0.16f)
+                            },
+                            onClick = {
+                                val sv = surfaceViewRef ?: return@HudPillButton
+                                if (sv.hasPointerCapture()) {
+                                    runCatching { sv.releasePointerCapture() }
+                                    controllerManager.setPointerCaptured(false)
+                                } else {
+                                    sv.requestFocus()
+                                    runCatching { sv.requestPointerCapture() }
+                                    controllerManager.setPointerCaptured(sv.hasPointerCapture())
+                                }
+                            }
+                        )
+                    }
+
                     // Fit / Fill toggle pill
                     HudPillButton(
                         icon = if (displayMode == DisplayMode.FIT) Icons.Default.AspectRatio else Icons.Default.CropFree,
@@ -393,16 +526,31 @@ fun ViewerScreen(
                         }
                     )
 
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    // Live FPS · RTT ms pill
+                    // Live telemetry pill: UDP/TCP · HEVC/H264 · FPS · RTT ms
+                    val transportLabel = if (snapshot.udpActive) "UDP" else "TCP"
+                    val codecLabel = when (snapshot.activeCodec) {
+                        W2wProtocol.VideoCodec.HEVC -> "HEVC"
+                        W2wProtocol.VideoCodec.JPEG -> "JPEG"
+                        W2wProtocol.VideoCodec.AV1 -> "AV1"
+                        else -> "H264"
+                    }
                     val rttText = if (snapshot.rttMs >= 0L) "${snapshot.rttMs} ms" else "-- ms"
                     Surface(
-                        color = Color.White.copy(alpha = 0.14f),
+                        color = if (snapshot.udpActive) {
+                            W2wSafeGreen.copy(alpha = 0.25f)
+                        } else {
+                            Color.White.copy(alpha = 0.14f)
+                        },
                         shape = RoundedCornerShape(999.dp)
                     ) {
                         Text(
-                            text = context.getString(R.string.viewer_stats_pill, snapshot.fps, rttText),
+                            text = context.getString(
+                                R.string.viewer_stats_pill_full,
+                                transportLabel,
+                                codecLabel,
+                                snapshot.fps,
+                                rttText
+                            ),
                             color = Color.White,
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelSmall,
@@ -535,16 +683,18 @@ fun ViewerScreen(
                         }
                         item {
                             QuickKeyChip(context.getString(R.string.viewer_key_right_click)) {
+                                val cx = cursorState.xNorm
+                                val cy = cursorState.yNorm
                                 controllerManager.sendPointer(
                                     W2wProtocol.PointerAction.DOWN,
-                                    cursorNormX,
-                                    cursorNormY,
+                                    cx,
+                                    cy,
                                     button = W2wProtocol.BUTTON_RIGHT
                                 )
                                 controllerManager.sendPointer(
                                     W2wProtocol.PointerAction.UP,
-                                    cursorNormX,
-                                    cursorNormY,
+                                    cx,
+                                    cy,
                                     button = W2wProtocol.BUTTON_RIGHT
                                 )
                             }
@@ -606,15 +756,47 @@ fun ViewerScreen(
     }
 }
 
+/**
+ * Draw-only composable for the virtual touchpad cursor: reads [CursorPositionState] ONLY inside
+ * [Canvas]'s draw lambda so 240Hz pointer movement causes zero Compose recompositions or relayouts.
+ */
+@Composable
+private fun TouchpadCursorOverlay(
+    cursorState: CursorPositionState,
+    viewport: ViewportRect
+) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val (sx, sy) = ViewportTransform.remoteToScreen(
+            viewport = viewport,
+            xNorm = cursorState.xNorm,
+            yNorm = cursorState.yNorm
+        )
+        val radiusPx = 10.dp.toPx()
+        val center = Offset(sx, sy)
+        drawCircle(
+            color = Color.White.copy(alpha = 0.9f),
+            radius = radiusPx,
+            center = center
+        )
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.45f),
+            radius = radiusPx,
+            center = center,
+            style = Stroke(width = 1.5.dp.toPx())
+        )
+    }
+}
+
 @Composable
 private fun HudPillButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     contentDescription: String,
+    containerColor: Color = Color.White.copy(alpha = 0.16f),
     onClick: () -> Unit
 ) {
     Surface(
-        color = Color.White.copy(alpha = 0.16f),
+        color = containerColor,
         shape = RoundedCornerShape(999.dp),
         modifier = Modifier.clickable(onClick = onClick)
     ) {
@@ -639,32 +821,117 @@ private fun HudPillButton(
     }
 }
 
-private fun requestSurface120Hz(surface: Surface) {
+private fun requestSurfaceMaxRefresh(surface: Surface, maxRefreshHz: Float) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid) {
+        val hz = maxRefreshHz.coerceIn(60f, 240f)
         runCatching {
             surface.setFrameRate(
-                120f,
+                hz,
                 Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
             )
         }
     }
 }
 
-private fun findPreferred120HzModeId(activity: Activity): Int {
+private fun findPreferredMaxRefreshMode(activity: Activity): Pair<Int, Float> {
     val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         activity.display
     } else {
         val dm = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         dm?.getDisplay(Display.DEFAULT_DISPLAY)
-    } ?: return 0
+    } ?: return 0 to 120f
 
     val currentMode = display.mode
-    val sameResModes = runCatching { display.supportedModes }.getOrNull().orEmpty().filter {
+    val allModes = runCatching { display.supportedModes }.getOrNull().orEmpty()
+    val sameResModes = allModes.filter {
         it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight
     }
-    val best = sameResModes.firstOrNull { it.refreshRate in 115f..125f }
-        ?: sameResModes.filter { it.refreshRate <= 125f }.maxByOrNull { it.refreshRate }
-    return best?.modeId ?: 0
+    val best = sameResModes.maxByOrNull { it.refreshRate }
+        ?: allModes.maxByOrNull { it.refreshRate }
+        ?: currentMode
+    return best.modeId to best.refreshRate.coerceIn(60f, 240f)
+}
+
+private fun hasExternalHardwareMouse(): Boolean = runCatching {
+    InputDevice.getDeviceIds().any { id ->
+        val dev = InputDevice.getDevice(id) ?: return@any false
+        val src = dev.sources
+        ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) ||
+            ((src and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE)
+    }
+}.getOrDefault(false)
+
+private fun extractModifierMask(event: KeyEvent): Int {
+    var mask = 0
+    if (event.isShiftPressed) mask = mask or W2wProtocol.MOD_SHIFT
+    if (event.isCtrlPressed) mask = mask or W2wProtocol.MOD_CTRL
+    if (event.isAltPressed) mask = mask or W2wProtocol.MOD_ALT
+    if (event.isMetaPressed) mask = mask or W2wProtocol.MOD_META
+    return mask
+}
+
+private class CapturedMouseState {
+    var lastButtonsMask: Int = 0
+}
+
+private fun handleCapturedMouseEvent(
+    event: MotionEvent,
+    state: CapturedMouseState,
+    controllerManager: ControllerSessionManager
+) {
+    val bs = event.buttonState
+    var buttonsMask = 0
+    if ((bs and MotionEvent.BUTTON_PRIMARY) != 0) buttonsMask = buttonsMask or 0x01
+    if ((bs and MotionEvent.BUTTON_SECONDARY) != 0) buttonsMask = buttonsMask or 0x02
+    if ((bs and MotionEvent.BUTTON_TERTIARY) != 0) buttonsMask = buttonsMask or 0x04
+    if ((bs and MotionEvent.BUTTON_BACK) != 0) buttonsMask = buttonsMask or 0x08
+    if ((bs and MotionEvent.BUTTON_FORWARD) != 0) buttonsMask = buttonsMask or 0x10
+
+    val changedMask = buttonsMask xor state.lastButtonsMask
+    state.lastButtonsMask = buttonsMask
+
+    when (event.actionMasked) {
+        MotionEvent.ACTION_MOVE,
+        MotionEvent.ACTION_HOVER_MOVE -> {
+            val dx = event.x.roundToInt()
+            val dy = event.y.roundToInt()
+            if (dx != 0 || dy != 0 || changedMask != 0) {
+                controllerManager.sendGamingMouseRel(
+                    dx = dx,
+                    dy = dy,
+                    buttonsMask = buttonsMask,
+                    changedMask = changedMask
+                )
+            }
+        }
+
+        MotionEvent.ACTION_BUTTON_PRESS,
+        MotionEvent.ACTION_BUTTON_RELEASE,
+        MotionEvent.ACTION_DOWN,
+        MotionEvent.ACTION_UP -> {
+            controllerManager.sendGamingMouseRel(
+                dx = 0,
+                dy = 0,
+                buttonsMask = buttonsMask,
+                changedMask = changedMask
+            )
+        }
+
+        MotionEvent.ACTION_SCROLL -> {
+            val wheelV = (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).roundToInt()
+            val wheelH = (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).roundToInt()
+            if (wheelV != 0 || wheelH != 0) {
+                controllerManager.sendGamingMouseRel(
+                    dx = 0,
+                    dy = 0,
+                    buttonsMask = buttonsMask,
+                    changedMask = changedMask,
+                    wheelV = wheelV,
+                    wheelH = wheelH
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -705,8 +972,7 @@ private fun handleViewerTouch(
     viewport: ViewportRect,
     mode: ControlInputMode,
     state: TouchGestureState,
-    getCursor: () -> Pair<Float, Float>,
-    setCursor: (Float, Float) -> Unit,
+    cursorState: CursorPositionState,
     onPointer: (W2wProtocol.PointerAction, Float, Float, Int, Float) -> Unit
 ) {
     when (event.actionMasked) {
@@ -727,7 +993,8 @@ private fun handleViewerTouch(
                     isDragActive = false
                 ) ?: return // Ignore taps on black bars
                 state.directDownActive = true
-                setCursor(mapped.first, mapped.second)
+                cursorState.xNorm = mapped.first.coerceIn(0f, 1f)
+                cursorState.yNorm = mapped.second.coerceIn(0f, 1f)
                 onPointer(W2wProtocol.PointerAction.DOWN, mapped.first, mapped.second, W2wProtocol.BUTTON_LEFT, 0f)
             }
         }
@@ -735,8 +1002,13 @@ private fun handleViewerTouch(
         MotionEvent.ACTION_POINTER_DOWN -> {
             if (event.pointerCount >= 2) {
                 if (state.directDownActive) {
-                    val (cx, cy) = getCursor()
-                    onPointer(W2wProtocol.PointerAction.UP, cx, cy, W2wProtocol.BUTTON_LEFT, 0f)
+                    onPointer(
+                        W2wProtocol.PointerAction.UP,
+                        cursorState.xNorm,
+                        cursorState.yNorm,
+                        W2wProtocol.BUTTON_LEFT,
+                        0f
+                    )
                     state.directDownActive = false
                 }
                 state.twoFingerMode = true
@@ -750,8 +1022,13 @@ private fun handleViewerTouch(
                 val deltaPx = midY - state.lastTwoFingerY
                 if (abs(deltaPx) > 6f) {
                     state.lastTwoFingerY = midY
-                    val (cx, cy) = getCursor()
-                    onPointer(W2wProtocol.PointerAction.SCROLL, cx, cy, W2wProtocol.BUTTON_LEFT, deltaPx / 120f)
+                    onPointer(
+                        W2wProtocol.PointerAction.SCROLL,
+                        cursorState.xNorm,
+                        cursorState.yNorm,
+                        W2wProtocol.BUTTON_LEFT,
+                        deltaPx / 120f
+                    )
                 }
                 return
             }
@@ -764,7 +1041,8 @@ private fun handleViewerTouch(
                     yPx = event.y,
                     isDragActive = true
                 ) ?: return
-                setCursor(mapped.first, mapped.second)
+                cursorState.xNorm = mapped.first.coerceIn(0f, 1f)
+                cursorState.yNorm = mapped.second.coerceIn(0f, 1f)
                 onPointer(W2wProtocol.PointerAction.MOVE, mapped.first, mapped.second, W2wProtocol.BUTTON_LEFT, 0f)
             } else {
                 val dx = event.x - state.lastX
@@ -774,17 +1052,18 @@ private fun handleViewerTouch(
                 if (hypot((event.x - state.downX).toDouble(), (event.y - state.downY).toDouble()) > 10.0) {
                     state.moved = true
                 }
-                val (cx, cy) = getCursor()
                 val (dNormX, dNormY) = ViewportTransform.touchpadDeltaToNorm(viewport, dx, dy, gain = 1.4f)
-                val nx = (cx + dNormX).coerceIn(0f, 1f)
-                val ny = (cy + dNormY).coerceIn(0f, 1f)
-                setCursor(nx, ny)
+                val nx = (cursorState.xNorm + dNormX).coerceIn(0f, 1f)
+                val ny = (cursorState.yNorm + dNormY).coerceIn(0f, 1f)
+                cursorState.xNorm = nx
+                cursorState.yNorm = ny
                 onPointer(W2wProtocol.PointerAction.MOVE, nx, ny, W2wProtocol.BUTTON_LEFT, 0f)
             }
         }
 
         MotionEvent.ACTION_UP -> {
-            val (cx, cy) = getCursor()
+            val cx = cursorState.xNorm
+            val cy = cursorState.yNorm
             if (state.twoFingerMode) {
                 val elapsed = System.currentTimeMillis() - state.downTimeMs
                 if (elapsed < 260L && !state.moved) {
@@ -804,7 +1083,8 @@ private fun handleViewerTouch(
                     yPx = event.y,
                     isDragActive = true
                 ) ?: (cx to cy)
-                setCursor(mapped.first, mapped.second)
+                cursorState.xNorm = mapped.first.coerceIn(0f, 1f)
+                cursorState.yNorm = mapped.second.coerceIn(0f, 1f)
                 onPointer(W2wProtocol.PointerAction.UP, mapped.first, mapped.second, W2wProtocol.BUTTON_LEFT, 0f)
             } else if (!state.moved) {
                 onPointer(W2wProtocol.PointerAction.DOWN, cx, cy, W2wProtocol.BUTTON_LEFT, 0f)
@@ -814,8 +1094,13 @@ private fun handleViewerTouch(
 
         MotionEvent.ACTION_CANCEL -> {
             if (state.directDownActive) {
-                val (cx, cy) = getCursor()
-                onPointer(W2wProtocol.PointerAction.UP, cx, cy, W2wProtocol.BUTTON_LEFT, 0f)
+                onPointer(
+                    W2wProtocol.PointerAction.UP,
+                    cursorState.xNorm,
+                    cursorState.yNorm,
+                    W2wProtocol.BUTTON_LEFT,
+                    0f
+                )
                 state.directDownActive = false
             }
             state.twoFingerMode = false

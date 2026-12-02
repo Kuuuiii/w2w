@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
@@ -21,16 +22,15 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 120 Hz zero-copy hardware H.264 decoder & fallback JPEG renderer.
+ * High-refresh (up to 165/240 Hz) zero-copy hardware H.264 & HEVC decoder + fallback JPEG renderer.
  *
  * - Runs async [MediaCodec.Callback] on a dedicated `HandlerThread("w2w-video-decoder", THREAD_PRIORITY_URGENT_DISPLAY)`
- *   calling `releaseOutputBuffer(index, true)` immediately on every output buffer (eliminating both
- *   the synchronous `dequeueOutputBuffer(0L)` stuck-last-frame bug and multi-frame decode lag).
+ *   calling `releaseOutputBuffer(index, true)` immediately on every output buffer.
+ * - Supports both `video/avc` (H.264) and `video/hevc` (H.265/HEVC) with clean live codec switching.
+ * - Zero per-P-frame NAL linear scans: only scans NAL headers for SPS/PPS/VPS/IDR when
+ *   `isKeyframe` is set or the decoder has not yet been configured/synced.
  * - Configures low-latency decode (`KEY_LOW_LATENCY`, `KEY_PRIORITY = 0`, `KEY_OPERATING_RATE`, safe
- *   vendor low-latency hints) + `FEATURE_AdaptivePlayback` for flicker-free rotation.
- * - Reads true visible crop rectangle in `onOutputFormatChanged` and reports `(width, height)`.
- * - Decouples incoming network frames with a bounded capacity-3 queue (drops stale non-IDR frames &
- *   requests IDR on overflow).
+ *   vendor low-latency hints) + `FEATURE_AdaptivePlayback` (1920x1920 ceiling) for flicker-free rotation.
  */
 class VideoDecoderRenderer {
 
@@ -40,13 +40,16 @@ class VideoDecoderRenderer {
     @Volatile
     var onKeyframeNeeded: (() -> Unit)? = null
 
+    @Volatile
+    var onActiveCodecChanged: ((W2wProtocol.VideoCodec) -> Unit)? = null
+
     private val threadLock = Any()
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
 
-    // Shared bounded frame queue (written on P2pSession IO thread, drained on decoderHandler)
+    // Shared bounded frame queue (written on network IO thread, drained on decoderHandler)
     private val queueLock = Any()
-    private val pendingH264Queue = ArrayDeque<W2wProtocol.MediaFrame>(MAX_PENDING_FRAMES + 1)
+    private val pendingVideoQueue = ArrayDeque<W2wProtocol.MediaFrame>(MAX_PENDING_FRAMES + 1)
     private var pendingJpegFrame: W2wProtocol.MediaFrame? = null
     private val lastKeyframeRequestMs = AtomicLong(0L)
 
@@ -58,6 +61,7 @@ class VideoDecoderRenderer {
     private var displayMode: DisplayMode = DisplayMode.FIT
 
     private var activeDecoder: MediaCodec? = null
+    private var activeCodecType: Int = 0
     private var configuredWidth: Int = 0
     private var configuredHeight: Int = 0
     private var adaptivePlaybackEnabled: Boolean = false
@@ -66,6 +70,7 @@ class VideoDecoderRenderer {
     private var hasReceivedKeyframe: Boolean = false
     private var lastReportedWidth: Int = 0
     private var lastReportedHeight: Int = 0
+    private var lastReportedCodec: Int = 0
     private val availableInputIndices = ArrayDeque<Int>()
 
     private fun ensureDecoderHandler(): Handler {
@@ -129,16 +134,16 @@ class VideoDecoderRenderer {
         val handler = ensureDecoderHandler()
 
         when (frame.header.codec) {
-            W2wProtocol.CODEC_H264 -> {
+            W2wProtocol.CODEC_H264, W2wProtocol.CODEC_HEVC -> {
                 var droppedStale = false
                 synchronized(queueLock) {
-                    if (pendingH264Queue.size >= MAX_PENDING_FRAMES) {
-                        if (frame.header.isKeyframe || containsSpsNal(frame.payload)) {
-                            pendingH264Queue.clear()
-                            pendingH264Queue.addLast(frame)
+                    if (pendingVideoQueue.size >= MAX_PENDING_FRAMES) {
+                        if (frame.header.isKeyframe) {
+                            pendingVideoQueue.clear()
+                            pendingVideoQueue.addLast(frame)
                         } else {
                             // Drop stale non-IDR frames to keep decode latency minimal
-                            val iter = pendingH264Queue.iterator()
+                            val iter = pendingVideoQueue.iterator()
                             var removedAny = false
                             while (iter.hasNext()) {
                                 val candidate = iter.next()
@@ -148,20 +153,20 @@ class VideoDecoderRenderer {
                                     break
                                 }
                             }
-                            if (!removedAny && pendingH264Queue.isNotEmpty()) {
-                                pendingH264Queue.removeFirst()
+                            if (!removedAny && pendingVideoQueue.isNotEmpty()) {
+                                pendingVideoQueue.removeFirst()
                             }
-                            pendingH264Queue.addLast(frame)
+                            pendingVideoQueue.addLast(frame)
                             droppedStale = true
                         }
                     } else {
-                        pendingH264Queue.addLast(frame)
+                        pendingVideoQueue.addLast(frame)
                     }
                 }
                 if (droppedStale) {
                     notifyKeyframeNeededRateLimited()
                 }
-                handler.post { drainPendingH264OnHandler() }
+                handler.post { drainPendingVideoOnHandler() }
             }
 
             W2wProtocol.CODEC_JPEG -> {
@@ -175,7 +180,7 @@ class VideoDecoderRenderer {
         }
     }
 
-    private fun drainPendingH264OnHandler() {
+    private fun drainPendingVideoOnHandler() {
         val surface = outputSurface ?: run {
             clearQueues()
             return
@@ -187,13 +192,14 @@ class VideoDecoderRenderer {
         }
 
         while (true) {
-            val nextFrame = synchronized(queueLock) { pendingH264Queue.firstOrNull() } ?: return
+            val nextFrame = synchronized(queueLock) { pendingVideoQueue.firstOrNull() } ?: return
             val w = nextFrame.header.width.coerceAtLeast(16)
             val h = nextFrame.header.height.coerceAtLeast(16)
-            val isKeyOrSps = nextFrame.header.isKeyframe || containsSpsNal(nextFrame.payload)
+            val codecType = nextFrame.header.codec
 
+            val codecSwitched = activeCodecType != 0 && activeCodecType != codecType
             val needCreate = when {
-                activeDecoder == null -> true
+                activeDecoder == null || codecSwitched -> true
                 configuredWidth == w && configuredHeight == h -> false
                 adaptivePlaybackEnabled && w <= adaptiveMaxWidth && h <= adaptiveMaxHeight -> {
                     // Seamless AdaptivePlayback resolution switch without tearing down MediaCodec
@@ -204,21 +210,32 @@ class VideoDecoderRenderer {
                 else -> true
             }
 
+            val hasConfiguredCodec = !needCreate && hasReceivedKeyframe
+
+            // CRITICAL PERF FIX: never run a linear NAL scan on regular P-frames once configured!
+            val isKeyOrConfig = if (nextFrame.header.isKeyframe) {
+                true
+            } else if (!hasConfiguredCodec) {
+                containsSyncOrConfigNal(nextFrame.payload, codecType)
+            } else {
+                false
+            }
+
             if (needCreate) {
-                if (!isKeyOrSps) {
-                    // Discard inter-frames until a keyframe / SPS arrives
+                if (!isKeyOrConfig) {
+                    // Discard inter-frames until a keyframe / SPS / VPS arrives
                     synchronized(queueLock) {
-                        if (pendingH264Queue.firstOrNull() === nextFrame) {
-                            pendingH264Queue.removeFirst()
+                        if (pendingVideoQueue.firstOrNull() === nextFrame) {
+                            pendingVideoQueue.removeFirst()
                         }
                     }
                     notifyKeyframeNeededRateLimited()
                     continue
                 }
                 releaseDecoderOnHandler()
-                val created = configureAsyncDecoderOnHandler(surface, w, h)
+                val created = configureAsyncDecoderOnHandler(surface, codecType, w, h)
                 if (!created) {
-                    synchronized(queueLock) { pendingH264Queue.clear() }
+                    synchronized(queueLock) { pendingVideoQueue.clear() }
                     return
                 }
                 hasReceivedKeyframe = true
@@ -227,10 +244,10 @@ class VideoDecoderRenderer {
             }
 
             if (!hasReceivedKeyframe) {
-                if (!isKeyOrSps) {
+                if (!isKeyOrConfig) {
                     synchronized(queueLock) {
-                        if (pendingH264Queue.firstOrNull() === nextFrame) {
-                            pendingH264Queue.removeFirst()
+                        if (pendingVideoQueue.firstOrNull() === nextFrame) {
+                            pendingVideoQueue.removeFirst()
                         }
                     }
                     notifyKeyframeNeededRateLimited()
@@ -241,7 +258,7 @@ class VideoDecoderRenderer {
 
             val inIndex = availableInputIndices.removeFirstOrNull() ?: return
             val frameToQueue = synchronized(queueLock) {
-                if (pendingH264Queue.isNotEmpty()) pendingH264Queue.removeFirst() else null
+                if (pendingVideoQueue.isNotEmpty()) pendingVideoQueue.removeFirst() else null
             }
             if (frameToQueue == null) {
                 availableInputIndices.addFirst(inIndex)
@@ -283,16 +300,30 @@ class VideoDecoderRenderer {
         }
     }
 
-    private fun configureAsyncDecoderOnHandler(surface: Surface, width: Int, height: Int): Boolean {
+    private fun configureAsyncDecoderOnHandler(
+        surface: Surface,
+        codecType: Int,
+        width: Int,
+        height: Int
+    ): Boolean {
         val handler = decoderHandler ?: return false
+        val mimeType = mimeTypeForCodec(codecType) ?: return false
+
+        val preferredHwName = findHardwareDecoderName(mimeType)
         val codec = runCatching {
-            MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            if (preferredHwName != null) {
+                MediaCodec.createByCodecName(preferredHwName)
+            } else {
+                MediaCodec.createDecoderByType(mimeType)
+            }
+        }.recoverCatching {
+            MediaCodec.createDecoderByType(mimeType)
         }.onFailure { err ->
-            AppLogger.e("VideoDecoder", "createDecoderByType(video/avc) failed", err)
+            AppLogger.e("VideoDecoder", "createDecoder($mimeType) failed", err)
         }.getOrNull() ?: return false
 
         val codecCaps = runCatching {
-            codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.codecInfo.getCapabilitiesForType(mimeType)
         }.getOrNull()
         val videoCaps = codecCaps?.videoCapabilities
 
@@ -310,7 +341,7 @@ class VideoDecoderRenderer {
             }
         }
 
-        val lowLatencyFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        val lowLatencyFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -326,7 +357,7 @@ class VideoDecoderRenderer {
             }
         }
 
-        val fallbackFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        val fallbackFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
 
@@ -334,7 +365,7 @@ class VideoDecoderRenderer {
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                 if (mc !== activeDecoder) return
                 availableInputIndices.addLast(index)
-                drainPendingH264OnHandler()
+                drainPendingVideoOnHandler()
             }
 
             override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
@@ -381,7 +412,7 @@ class VideoDecoderRenderer {
             usedAdaptive = adaptiveMaxW > 0 && adaptiveMaxH > 0
             true
         }.getOrElse { firstErr ->
-            AppLogger.w("VideoDecoder", "Low-latency/adaptive decoder config rejected (${firstErr.message}); retrying fallback format")
+            AppLogger.w("VideoDecoder", "Low-latency/adaptive $mimeType config rejected (${firstErr.message}); retrying fallback format")
             runCatching { codec.reset() }
             runCatching {
                 codec.setCallback(callback, handler)
@@ -389,7 +420,7 @@ class VideoDecoderRenderer {
                 usedAdaptive = false
                 true
             }.onFailure { fallbackErr ->
-                AppLogger.e("VideoDecoder", "Fallback H.264 decoder configure failed", fallbackErr)
+                AppLogger.e("VideoDecoder", "Fallback $mimeType decoder configure failed", fallbackErr)
             }.getOrDefault(false)
         }
 
@@ -404,13 +435,14 @@ class VideoDecoderRenderer {
             codec.start()
             true
         }.onFailure { err ->
-            AppLogger.e("VideoDecoder", "MediaCodec.start() failed", err)
+            AppLogger.e("VideoDecoder", "MediaCodec.start() failed for $mimeType", err)
             runCatching { codec.release() }
         }.getOrDefault(false)
 
         if (!started) return false
 
         activeDecoder = codec
+        activeCodecType = codecType
         configuredWidth = width
         configuredHeight = height
         adaptivePlaybackEnabled = usedAdaptive
@@ -419,9 +451,10 @@ class VideoDecoderRenderer {
         availableInputIndices.clear()
         AppLogger.i(
             "VideoDecoder",
-            "Started async H.264 decoder (${codec.name}) ${width}x${height}, adaptive=$usedAdaptive (${adaptiveMaxWidth}x${adaptiveMaxHeight})"
+            "Started async $mimeType decoder (${codec.name}) ${width}x${height}, adaptive=$usedAdaptive (${adaptiveMaxWidth}x${adaptiveMaxHeight})"
         )
         notifyVideoSizeIfChanged(width, height)
+        notifyCodecIfChanged(codecType)
         return true
     }
 
@@ -459,6 +492,7 @@ class VideoDecoderRenderer {
         if (!surface.isValid) return
 
         releaseDecoderOnHandler()
+        notifyCodecIfChanged(W2wProtocol.CODEC_JPEG)
         val bmp = BitmapFactory.decodeByteArray(frame.payload, 0, frame.payload.size) ?: return
         try {
             notifyVideoSizeIfChanged(bmp.width, bmp.height)
@@ -496,6 +530,15 @@ class VideoDecoderRenderer {
         }
     }
 
+    private fun notifyCodecIfChanged(codecType: Int) {
+        if (codecType != lastReportedCodec) {
+            lastReportedCodec = codecType
+            W2wProtocol.VideoCodec.fromCode(codecType)?.let { vc ->
+                onActiveCodecChanged?.invoke(vc)
+            }
+        }
+    }
+
     private fun notifyKeyframeNeededRateLimited() {
         val now = SystemClock.uptimeMillis()
         val prev = lastKeyframeRequestMs.get()
@@ -504,9 +547,10 @@ class VideoDecoderRenderer {
         }
     }
 
-    private fun containsSpsNal(data: ByteArray): Boolean {
+    private fun containsSyncOrConfigNal(data: ByteArray, codecType: Int): Boolean {
         var i = 0
-        while (i + 4 < data.size) {
+        val limit = data.size - 4
+        while (i < limit) {
             if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
                 val nalIndex = when {
                     data[i + 2] == 1.toByte() -> i + 3
@@ -514,8 +558,22 @@ class VideoDecoderRenderer {
                     else -> -1
                 }
                 if (nalIndex in data.indices) {
-                    val nalType = data[nalIndex].toInt() and 0x1F
-                    if (nalType == 7 || nalType == 5) return true
+                    val b = data[nalIndex].toInt() and 0xFF
+                    if (codecType == W2wProtocol.CODEC_HEVC) {
+                        val nalType = (b ushr 1) and 0x3F
+                        // VPS(32), SPS(33), PPS(34), IDR_W_RADL(19), IDR_N_LP(20), CRA(21)
+                        if (nalType == 32 || nalType == 33 || nalType == 34 ||
+                            nalType == 19 || nalType == 20 || nalType == 21
+                        ) {
+                            return true
+                        }
+                    } else {
+                        val nalType = b and 0x1F
+                        // SPS(7), PPS(8), IDR(5)
+                        if (nalType == 7 || nalType == 5) return true
+                    }
+                    i = nalIndex + 1
+                    continue
                 }
             }
             i++
@@ -525,7 +583,7 @@ class VideoDecoderRenderer {
 
     private fun clearQueues() {
         synchronized(queueLock) {
-            pendingH264Queue.clear()
+            pendingVideoQueue.clear()
             pendingJpegFrame = null
         }
     }
@@ -533,6 +591,7 @@ class VideoDecoderRenderer {
     private fun releaseDecoderOnHandler() {
         val codec = activeDecoder
         activeDecoder = null
+        activeCodecType = 0
         availableInputIndices.clear()
         configuredWidth = 0
         configuredHeight = 0
@@ -559,6 +618,7 @@ class VideoDecoderRenderer {
                     releaseDecoderOnHandler()
                     lastReportedWidth = 0
                     lastReportedHeight = 0
+                    lastReportedCodec = 0
                 } finally {
                     latch.countDown()
                 }
@@ -572,5 +632,52 @@ class VideoDecoderRenderer {
     companion object {
         private const val MAX_PENDING_FRAMES = 3
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
+
+        private fun mimeTypeForCodec(codecType: Int): String? = when (codecType) {
+            W2wProtocol.CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            W2wProtocol.CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> null
+        }
+
+        fun isHardwareHevcDecodeSupported(): Boolean =
+            findHardwareDecoderName(MediaFormat.MIMETYPE_VIDEO_HEVC) != null
+
+        fun isHardwareHevcEncodeSupported(): Boolean =
+            findHardwareEncoderName(MediaFormat.MIMETYPE_VIDEO_HEVC) != null
+
+        fun findHardwareDecoderName(mimeType: String): String? = runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            list.codecInfos.firstOrNull { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
+                    isHardwareCodecInfo(info)
+            }?.name
+        }.getOrNull()
+
+        fun findHardwareEncoderName(mimeType: String): String? = runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            list.codecInfos.firstOrNull { info ->
+                info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
+                    isHardwareCodecInfo(info)
+            }?.name
+        }.getOrNull()
+
+        private fun isHardwareCodecInfo(info: MediaCodecInfo): Boolean {
+            val name = info.name.lowercase()
+            if (name.startsWith("c2.android.") ||
+                name.startsWith("omx.google.") ||
+                name.startsWith("c2.google.") ||
+                name.contains(".sw.") ||
+                name.contains("ffmpeg")
+            ) {
+                return false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (info.isSoftwareOnly) return false
+                return info.isHardwareAccelerated
+            }
+            return true
+        }
     }
 }

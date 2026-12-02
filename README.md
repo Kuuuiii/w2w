@@ -6,7 +6,18 @@
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#下载与使用指南)
 [![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#四端分级连通率说明)
 
-**w2w** 是一款面向全球用户的开源免费纯 P2P 跨平台远程桌面工具：无需注册账号、不经过任何官方中转服务器、不依赖官方公共信令服务。通过**局域网自动发现 → 本机已有 Overlay 网络自动借道 → 跨公网离线紧凑连接码**三级通道，直接建立端到端加密连接，实现 Windows、macOS、Linux 与 Android 任意两端之间的 4×4 互控。
+**w2w** 是一款面向全球用户的开源免费纯 P2P 跨平台远程桌面工具：无需注册账号、不经过任何官方中转服务器、不依赖官方公共信令服务。通过**局域网自动发现 → 本机已有 Overlay 网络自动借道 → 跨公网离线紧凑连接码**三级通道，直接建立端到端加密连接，实现 Windows、macOS、Linux 与 Android 任意两端之间的 4×4 互控；并在 **v1.1.0** 中新增 **游戏模式（Gaming Mode：1080p→1080p @ 240 FPS 零拷贝硬件管线 + `W2U`/`W2I` 加密 UDP 零队头阻塞通道）**。
+
+### v1.1.0 Gaming Mode 性能亮点
+
+- **Windows 零拷贝单卡 GPU 管线**：`IDXGIOutput5::DuplicateOutput1`（兼容 SDR 与 HDR10/FP16 游戏）→ `ID3D11VideoProcessorBlt` 显存内直转 NV12 → 通用 **Windows Media Foundation 硬件异步 MFT**（自动适配 NVIDIA NVENC / AMD AMF / Intel QSV，支持 H.264 与 HEVC 实时码率调节，0 B 帧，0 MB/s PCIe CPU 回读）。
+- **独立纯 D3D11 Flip-Model 240Hz 全屏渲染器**：`IDXGISwapChain3`（`FLIP_DISCARD | ALLOW_TEARING | WAITABLE_OBJECT`）+ HLSL NV12→RGB 直出，全屏期间 `egui` 暂停重绘（0 Hz），原生 `WM_INPUT` 原始键鼠捕获 + `Ctrl+Alt+Shift+G` `ClipCursor` 鼠标锁定，按 `Ctrl+Alt+Shift+Q` 一键安全退出。
+- **零队头阻塞加密 UDP（`W2U` / `W2I`）**：基于 P-256 ECDH + RFC 5869 HKDF-SHA256 绑定 4 位 SAS 码派生双向 `AES-128-GCM` 密钥（零堆分配原地加解密），内置条纹交错 XOR FEC、4 槽零分配重组环、8 帧 NACK 重传环（RTT < 4ms 选择性重传 / ≥ 4ms 即时 IDR）、50Hz 延迟梯度拥塞控制、Windows `CreateWaitableTimerExW(HIGH_RESOLUTION)` 精准节拍（不修改全局 `timeBeginPeriod`）以及 250ms UDP 探测失败自动无缝回落 TCP DirectStream。
+- **24 字节固定 `W2I` 二进制游戏输入**：原生相对鼠标增量（`MouseRel`）+ USB HID Usage Page `0x07` 扫描码（附 6-KRO 当前按住键快照丢包自愈）+ 锁自由 `AtomicBool` 授权快路径，并同步暂停后台 LAN 广播以消除抖动。
+- **Android 144Hz/165Hz & 硬件 HEVC**：解除 120Hz 刷新率锁（原生适配 144Hz/165Hz 面板）、支持 `video/hevc` 低延迟硬编硬解、修复逐帧 `containsSpsNal` 扫描与高刷 Touchpad Compose 重组开销，并支持 Android 8+ 外接键鼠 `requestPointerCapture()` 相对输入。
+- **实测基准（NVIDIA GeForce RTX 5060 Ti，1920×1080 → 1920×1080 Release）**：
+  - H.264 全链路零拷贝（NVENC MFT 编码 + `W2U` AES-128-GCM 重组 + DXVA 硬解）：**编码 1.40 ms（716 FPS 上限）· 加密重组 0.009 ms · 解码 0.14 ms · 端到端管线 1.55 ms（645 FPS 持续吞吐）· 进程 RSS 75.6 MiB**。
+  - HEVC 硬件编码 + `W2U` 通道：**编码 1.91 ms（524 FPS 上限）· 管线 1.92 ms · 进程 RSS 78.5 MiB**。
 
 完整技术规格见 [SPEC.md](SPEC.md)。
 

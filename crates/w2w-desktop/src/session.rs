@@ -14,17 +14,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use rand::RngCore;
 use w2w_core::{
-    diagnose_connection, diagnose_single_endpoint, AddressKind, CoreError, DirectSignalClient,
-    DiscoveredPeer, HostConsentGuard, LanDiscoverer, LocalInterfaceInfo, OfflineSignalExchange,
-    OverlayScanner, RtcSessionEvent, StunClient, W2wRtcSession, DEFAULT_PEER_TTL,
-    DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
+    derive_gaming_keys, diagnose_connection, diagnose_single_endpoint, probe_udp_peer, AddressKind,
+    CoreError, DirectSignalClient, DiscoveredPeer, GamingKeypair, GamingUdpSocket, HighResPacer,
+    HostConsentGuard, LanDiscoverer, LocalInterfaceInfo, OfflineSignalExchange, OverlayScanner,
+    RtcSessionEvent, StunClient, W2wRtcSession, DEFAULT_PEER_TTL, DEFAULT_STUN_SERVER_A,
+    DEFAULT_STUN_SERVER_B,
 };
 use w2w_proto::{
-    compute_sas_code, decode_signal, encode_signal, CompactSignal, ControlMessage,
-    DiagnosticSeverity, DiagnosticTriplet, LanBeacon, MediaFrame, NatType, NetworkProfile,
-    Platform, SignalRole, VideoCodec, CAP_DISPLAY_INFO, CAP_KEYFRAME_REQUEST, LOCAL_CAPABILITIES,
-    PROTOCOL_VERSION,
+    compute_sas_code, decode_signal, encode_signal, hid_usage_to_win_vk, CompactSignal,
+    ControlMessage, DiagnosticSeverity, DiagnosticTriplet, GamingInputPacket, LanBeacon,
+    MediaFrame, MediaFrameHeader, NatType, NetworkProfile, Platform, PointerAction, SignalRole,
+    VideoCodec, CAP_DISPLAY_INFO, CAP_KEYFRAME_REQUEST, CAP_UDP_MEDIA, FRAME_FLAG_GAMING_MODE,
+    LOCAL_CAPABILITIES, PROTOCOL_VERSION,
 };
+#[cfg(target_os = "windows")]
+use w2w_proto::{CAP_CODEC_HEVC, FRAME_FLAG_KEYFRAME};
 
 use crate::codec::{
     create_preferred_encoder, is_h264_compiled, AutoVideoDecoder, VideoDecoder, VideoEncoder,
@@ -34,10 +38,14 @@ use crate::direct_stream::{
     connect_direct_stream, AcceptedHostPeer, DirectPacket, DirectStreamReader, DirectStreamWriter,
     DualProtocolHostListener, StreamError, DEFAULT_HOST_PORT,
 };
+use crate::gaming_transport::{
+    now_unix_us, CtrlGamingInputTx, CtrlGamingUdpChannel, HostGamingUdpChannel,
+};
 use crate::logger::{log_error, log_info, log_warn};
 use crate::platform::{
-    create_native_capturer, create_native_injector, fast_frame_hash, CaptureOutcome, InputInjector,
-    NoopInputInjector, ScreenCapturer, ScreenFrame, SyntheticCapturer,
+    create_native_capturer, create_native_injector, detect_local_display_capabilities,
+    fast_frame_hash, set_gaming_thread_priority, CaptureOutcome, InputInjector, NoopInputInjector,
+    ScreenCapturer, ScreenFrame, SyntheticCapturer,
 };
 use crate::qr::{parse_direct_target, ParsedTarget};
 
@@ -118,6 +126,16 @@ pub struct HostSnapshot {
     pub host_direct_qr_code: String,
     /// Whether the active host TCP listener is accepting IPv6 connections.
     pub ipv6_listening: bool,
+    /// True when Gaming Mode (1080p up to 240Hz zero-copy GPU + UDP) is enabled.
+    pub gaming_mode: bool,
+    /// True when direct encrypted `W2U`/`W2I` UDP channel is active.
+    pub udp_active: bool,
+    /// Latest receiver-reported packet loss in permille (`0..=1000`).
+    pub loss_permille: u16,
+    /// Active hardware acceleration pipeline label (e.g. `"DXGI+NVENC"` / `"Software"`).
+    pub hw_pipeline_label: String,
+    /// Negotiated Gaming Mode target FPS ceiling (e.g. `144` or `240`).
+    pub target_fps: u16,
 }
 
 impl Default for HostSnapshot {
@@ -143,6 +161,11 @@ impl Default for HostSnapshot {
             offline_answer_code: String::new(),
             host_direct_qr_code: String::new(),
             ipv6_listening: false,
+            gaming_mode: false,
+            udp_active: false,
+            loss_permille: 0,
+            hw_pipeline_label: String::new(),
+            target_fps: 120,
         }
     }
 }
@@ -197,6 +220,20 @@ pub struct ControllerSnapshot {
     pub status_text: String,
     pub offline_offer_code: String,
     pub last_diagnostic: Option<DiagnosticTriplet>,
+    /// True when Gaming Mode (1080p up to 240Hz) is enabled.
+    pub gaming_mode: bool,
+    /// True when direct encrypted `W2U`/`W2I` UDP channel is active.
+    pub udp_active: bool,
+    /// Live received media bitrate in kbps.
+    pub bitrate_kbps: f32,
+    /// Latest measured UDP loss in permille (`0..=1000`).
+    pub loss_permille: u16,
+    /// Active hardware decoder/viewer pipeline label.
+    pub hw_pipeline_label: String,
+    /// Negotiated target FPS ceiling.
+    pub target_fps: u16,
+    /// True while the dedicated Windows D3D11 Flip-Model fullscreen viewer window is open (`egui` at 0Hz).
+    pub d3d11_viewer_active: bool,
 }
 
 impl Default for ControllerSnapshot {
@@ -216,6 +253,13 @@ impl Default for ControllerSnapshot {
             status_text: "Disconnected".into(),
             offline_offer_code: String::new(),
             last_diagnostic: None,
+            gaming_mode: false,
+            udp_active: false,
+            bitrate_kbps: 0.0,
+            loss_permille: 0,
+            hw_pipeline_label: String::new(),
+            target_fps: 120,
+            d3d11_viewer_active: false,
         }
     }
 }
@@ -237,12 +281,14 @@ enum HostCommand {
     Accept { session_id: String, sas_code: String },
     Reject { reason: String },
     ImportOfflineOffer { code: String },
+    SetGamingMode(bool),
     Stop,
 }
 
 enum ControllerCommand {
     ApplyOfflineAnswer { code: String },
     SendControl(ControlMessage),
+    SetGamingMode(bool),
     Disconnect { reason: String },
 }
 
@@ -252,6 +298,27 @@ enum HostReaderEvent {
         controller_platform: Platform,
         sas_code: String,
         caps: u32,
+    },
+    DisplayCapabilities {
+        max_width: u16,
+        max_height: u16,
+        max_refresh_hz: u16,
+        supports_hevc: bool,
+        supports_hdr10: bool,
+    },
+    GamingChannelOffer {
+        udp_port: u16,
+        pubkey_sec1_b64: String,
+        preferred_codec: VideoCodec,
+        target_fps: u16,
+        target_bitrate_kbps: u32,
+        gaming_mode: bool,
+    },
+    GamingModeConfig {
+        enabled: bool,
+        target_fps: u16,
+        target_bitrate_kbps: u32,
+        preferred_codec: VideoCodec,
     },
     Disconnected(String),
 }
@@ -420,15 +487,42 @@ struct SharedState {
     latest_frame: Mutex<Option<Arc<DecodedRemoteFrame>>>,
     host_beacon_port: Mutex<Option<u16>>,
     egui_ctx: Mutex<Option<egui::Context>>,
+    lan_discovery_paused: Arc<AtomicBool>,
+    gaming_mode: AtomicBool,
+    d3d11_viewer_active: Arc<AtomicBool>,
+    ctrl_udp_input_tx: Mutex<Option<CtrlGamingInputTx>>,
+    #[cfg(target_os = "windows")]
+    d3d11_viewer: Mutex<Option<crate::gpu_win::D3d11GamingViewer>>,
     shutdown_flag: AtomicBool,
 }
 
 fn request_ui_repaint(shared: &SharedState) {
+    // Suspend egui repainting to 0 Hz while the dedicated D3D11 Flip-Model 240Hz viewer is active!
+    if shared.d3d11_viewer_active.load(Ordering::Acquire) {
+        return;
+    }
     if let Ok(guard) = shared.egui_ctx.lock() {
         if let Some(ctx) = guard.as_ref() {
             ctx.request_repaint();
         }
     }
+}
+
+fn update_lan_discovery_pause(shared: &SharedState) {
+    let gaming = shared.gaming_mode.load(Ordering::Relaxed);
+    let host_sharing = shared
+        .host
+        .lock()
+        .map(|h| h.phase == HostPhase::Sharing)
+        .unwrap_or(false);
+    let ctrl_connected = shared
+        .controller
+        .lock()
+        .map(|c| c.phase == ControllerPhase::Connected)
+        .unwrap_or(false);
+    shared
+        .lan_discovery_paused
+        .store(gaming && (host_sharing || ctrl_connected), Ordering::Relaxed);
 }
 
 /// Main desktop P2P coordinator owned by the UI (or headless runner).
@@ -483,6 +577,12 @@ impl DesktopEngine {
             latest_frame: Mutex::new(None),
             host_beacon_port: Mutex::new(None),
             egui_ctx: Mutex::new(None),
+            lan_discovery_paused: Arc::new(AtomicBool::new(false)),
+            gaming_mode: AtomicBool::new(false),
+            d3d11_viewer_active: Arc::new(AtomicBool::new(false)),
+            ctrl_udp_input_tx: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            d3d11_viewer: Mutex::new(None),
             shutdown_flag: AtomicBool::new(false),
         });
 
@@ -524,6 +624,116 @@ impl DesktopEngine {
             .store(enabled && is_h264_compiled(), Ordering::Relaxed);
     }
 
+    /// Returns `true` if Gaming Mode (1080p up to 240Hz zero-copy GPU + encrypted UDP) is enabled.
+    pub fn gaming_mode(&self) -> bool {
+        self.shared.gaming_mode.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable Gaming Mode (can be toggled before or during an active session).
+    pub fn set_gaming_mode(&self, enabled: bool) {
+        self.shared.gaming_mode.store(enabled, Ordering::Relaxed);
+        if let Ok(mut h) = self.shared.host.lock() {
+            h.gaming_mode = enabled;
+        }
+        if let Ok(mut c) = self.shared.controller.lock() {
+            c.gaming_mode = enabled;
+        }
+        if let Some(tx) = self.host_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(HostCommand::SetGamingMode(enabled));
+        }
+        if let Some(tx) = self.ctrl_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(ControllerCommand::SetGamingMode(enabled));
+        }
+        update_lan_discovery_pause(&self.shared);
+        log_info("gaming", format!("Gaming Mode toggled: enabled={enabled}"));
+        request_ui_repaint(&self.shared);
+    }
+
+    /// Returns `true` while the dedicated Windows D3D11 Flip-Model 240Hz viewer window is open.
+    pub fn is_d3d11_viewer_active(&self) -> bool {
+        self.shared.d3d11_viewer_active.load(Ordering::Acquire)
+    }
+
+    /// Launch the dedicated Windows D3D11 Flip-Model 240Hz fullscreen gaming window (`egui` suspended to 0 Hz).
+    pub fn open_d3d11_gaming_viewer(&self) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            if self.is_d3d11_viewer_active() {
+                return Ok(());
+            }
+            let remote_name = self.shared.controller.lock().unwrap().remote_name.clone();
+            let title = format!("w2w Gaming 240Hz — {remote_name}");
+            let shared_for_input = Arc::clone(&self.shared);
+            let ctrl_tx_fallback = self.ctrl_tx.lock().unwrap().clone();
+
+            let viewer = crate::gpu_win::D3d11GamingViewer::spawn(
+                title,
+                Arc::clone(&self.shared.d3d11_viewer_active),
+                move |pkt| {
+                    // Hot path: zero-alloc encrypted W2I UDP binary input!
+                    let sent_udp = shared_for_input
+                        .ctrl_udp_input_tx
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|tx| tx.send_input(&pkt).is_ok()))
+                        .unwrap_or(false);
+                    if !sent_udp {
+                        // Graceful fallback over reliable TCP/WebRTC control channel.
+                        if let Some(tx) = ctrl_tx_fallback.as_ref() {
+                            if let Some(msg) = gaming_input_to_fallback_control(&pkt) {
+                                let _ = tx.send(ControllerCommand::SendControl(msg));
+                            }
+                        }
+                    }
+                },
+            )?;
+            *self.shared.d3d11_viewer.lock().unwrap() = Some(viewer);
+            if let Ok(mut c) = self.shared.controller.lock() {
+                c.d3d11_viewer_active = true;
+            }
+            // Request an immediate IDR keyframe so the D3D11 HW decoder displays instantly.
+            self.send_control(ControlMessage::RequestKeyframe);
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("Fullscreen D3D11 240Hz Gaming Viewer is only available on Windows".into())
+        }
+    }
+
+    /// Close the dedicated Windows D3D11 Flip-Model 240Hz viewer window if open.
+    pub fn close_d3d11_gaming_viewer(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(mut viewer) = self.shared.d3d11_viewer.lock().unwrap().take() {
+                viewer.close();
+            }
+        }
+        self.shared
+            .d3d11_viewer_active
+            .store(false, Ordering::Release);
+        if let Ok(mut c) = self.shared.controller.lock() {
+            c.d3d11_viewer_active = false;
+        }
+        request_ui_repaint(&self.shared);
+    }
+
+    /// Send a binary `GamingInputPacket` over encrypted `W2I` UDP when active (else fallback).
+    pub fn send_gaming_input(&self, pkt: GamingInputPacket) {
+        let sent_udp = self
+            .shared
+            .ctrl_udp_input_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|tx| tx.send_input(&pkt).is_ok()))
+            .unwrap_or(false);
+        if !sent_udp {
+            if let Some(msg) = gaming_input_to_fallback_control(&pkt) {
+                self.send_control(msg);
+            }
+        }
+    }
+
     pub fn network_snapshot(&self) -> NetworkSnapshot {
         self.shared.network.lock().unwrap().clone()
     }
@@ -533,7 +743,9 @@ impl DesktopEngine {
     }
 
     pub fn controller_snapshot(&self) -> ControllerSnapshot {
-        self.shared.controller.lock().unwrap().clone()
+        let mut snap = self.shared.controller.lock().unwrap().clone();
+        snap.d3d11_viewer_active = self.shared.d3d11_viewer_active.load(Ordering::Acquire);
+        snap
     }
 
     pub fn latest_remote_frame(&self) -> Option<Arc<DecodedRemoteFrame>> {
@@ -629,7 +841,11 @@ impl DesktopEngine {
             let _ = handle.join();
         }
         *self.shared.host_beacon_port.lock().unwrap() = None;
-        *self.shared.host.lock().unwrap() = HostSnapshot::default();
+        let prev_gaming = self.shared.gaming_mode.load(Ordering::Relaxed);
+        let mut reset_snap = HostSnapshot::default();
+        reset_snap.gaming_mode = prev_gaming;
+        *self.shared.host.lock().unwrap() = reset_snap;
+        update_lan_discovery_pause(&self.shared);
         request_ui_repaint(&self.shared);
         if had_host {
             log_info("host", "Host listener stopped and all sockets closed");
@@ -1043,6 +1259,8 @@ impl DesktopEngine {
 
     /// Disconnect the active controller session cleanly.
     pub fn disconnect_controller(&self, reason: &str) {
+        self.close_d3d11_gaming_viewer();
+        *self.shared.ctrl_udp_input_tx.lock().unwrap() = None;
         let had_ctrl = self.ctrl_tx.lock().unwrap().is_some();
         if let Some(tx) = self.ctrl_tx.lock().unwrap().take() {
             let _ = tx.send(ControllerCommand::Disconnect {
@@ -1055,9 +1273,12 @@ impl DesktopEngine {
         *self.shared.latest_frame.lock().unwrap() = None;
         let mut ctrl = self.shared.controller.lock().unwrap();
         let prev_diag = ctrl.last_diagnostic.clone();
+        let prev_gaming = self.shared.gaming_mode.load(Ordering::Relaxed);
         *ctrl = ControllerSnapshot::default();
         ctrl.last_diagnostic = prev_diag;
+        ctrl.gaming_mode = prev_gaming;
         drop(ctrl);
+        update_lan_discovery_pause(&self.shared);
         request_ui_repaint(&self.shared);
         if had_ctrl {
             log_info("connect", format!("Controller disconnected (reason={reason})"));
@@ -1084,12 +1305,18 @@ fn run_discovery_loop(shared: Arc<SharedState>) {
     let device_id = shared.network.lock().unwrap().device_id.clone();
     let mut discoverer = LanDiscoverer::bind_default(&device_id)
         .or_else(|_| LanDiscoverer::bind_port(0, &device_id))
-        .ok();
+        .ok()
+        .map(|d| d.with_pause_flag(Arc::clone(&shared.lan_discovery_paused)));
 
     let mut last_broadcast = Instant::now() - Duration::from_secs(10);
     let mut last_iface_scan = Instant::now();
 
     while !shared.shutdown_flag.load(Ordering::Relaxed) {
+        // Completely suspend LAN UDP discovery & interface scans during active Gaming Mode!
+        if shared.lan_discovery_paused.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         if last_iface_scan.elapsed() >= Duration::from_secs(8) {
             last_iface_scan = Instant::now();
             let mut net = shared.network.lock().unwrap();
@@ -1187,6 +1414,51 @@ fn spawn_host_direct_threads(
                         }
                         ControlMessage::RequestKeyframe => {
                             keyframe_requested.store(true, Ordering::Release);
+                        }
+                        ControlMessage::DisplayCapabilities {
+                            max_width,
+                            max_height,
+                            max_refresh_hz,
+                            supports_hevc,
+                            supports_hdr10,
+                        } => {
+                            let _ = reader_tx_clone.send(HostReaderEvent::DisplayCapabilities {
+                                max_width,
+                                max_height,
+                                max_refresh_hz,
+                                supports_hevc,
+                                supports_hdr10,
+                            });
+                        }
+                        ControlMessage::GamingChannelOffer {
+                            udp_port,
+                            pubkey_sec1_b64,
+                            preferred_codec,
+                            target_fps,
+                            target_bitrate_kbps,
+                            gaming_mode,
+                        } => {
+                            let _ = reader_tx_clone.send(HostReaderEvent::GamingChannelOffer {
+                                udp_port,
+                                pubkey_sec1_b64,
+                                preferred_codec,
+                                target_fps,
+                                target_bitrate_kbps,
+                                gaming_mode,
+                            });
+                        }
+                        ControlMessage::GamingModeConfig {
+                            enabled,
+                            target_fps,
+                            target_bitrate_kbps,
+                            preferred_codec,
+                        } => {
+                            let _ = reader_tx_clone.send(HostReaderEvent::GamingModeConfig {
+                                enabled,
+                                target_fps,
+                                target_bitrate_kbps,
+                                preferred_codec,
+                            });
                         }
                         ControlMessage::Disconnect { reason } => {
                             let _ = reader_tx_clone.send(HostReaderEvent::Disconnected(format!(
@@ -1312,6 +1584,152 @@ fn spawn_host_direct_threads(
     }
 }
 
+struct HostGamingState {
+    enabled: bool,
+    target_fps: u16,
+    peer_max_refresh_hz: u16,
+    peer_supports_hevc: bool,
+    selected_codec: VideoCodec,
+    peer_ip: Option<IpAddr>,
+    udp_channel: Option<HostGamingUdpChannel>,
+    pacer: HighResPacer,
+    #[cfg(target_os = "windows")]
+    gpu_capturer: Option<crate::gpu_win::ZeroCopyDxgiCapturer>,
+    #[cfg(target_os = "windows")]
+    gpu_encoder: Option<crate::gpu_win::MfHwEncoder>,
+    #[cfg(target_os = "windows")]
+    gpu_bitstream: Vec<u8>,
+    #[cfg(target_os = "windows")]
+    gpu_failed_notice: Option<String>,
+}
+
+impl HostGamingState {
+    fn new(enabled: bool) -> Self {
+        let (_w, _h, local_hz) = detect_local_display_capabilities();
+        Self {
+            enabled,
+            target_fps: local_hz.clamp(60, 240),
+            peer_max_refresh_hz: 240,
+            peer_supports_hevc: false,
+            selected_codec: VideoCodec::H264,
+            peer_ip: None,
+            udp_channel: None,
+            pacer: HighResPacer::new(),
+            #[cfg(target_os = "windows")]
+            gpu_capturer: None,
+            #[cfg(target_os = "windows")]
+            gpu_encoder: None,
+            #[cfg(target_os = "windows")]
+            gpu_bitstream: Vec::with_capacity(512 * 1024),
+            #[cfg(target_os = "windows")]
+            gpu_failed_notice: None,
+        }
+    }
+
+    fn effective_target_fps(&self) -> u16 {
+        let (_w, _h, local_hz) = detect_local_display_capabilities();
+        local_hz.min(self.peer_max_refresh_hz).clamp(60, 240)
+    }
+
+    fn preferred_hw_codec(&self, effective_caps: u32) -> VideoCodec {
+        #[cfg(target_os = "windows")]
+        {
+            let hw = crate::gpu_win::probe_hw_video_capabilities();
+            if self.peer_supports_hevc
+                && (effective_caps & CAP_CODEC_HEVC) != 0
+                && hw.hevc_hw_enc
+            {
+                return VideoCodec::Hevc;
+            }
+            VideoCodec::H264
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = effective_caps;
+            VideoCodec::H264
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn drop_gpu_pipeline(&mut self) {
+        self.gpu_encoder = None;
+        self.gpu_capturer = None;
+        self.gpu_failed_notice = None;
+    }
+
+    fn reset(&mut self) {
+        if let Some(mut ch) = self.udp_channel.take() {
+            ch.shutdown();
+        }
+        self.peer_ip = None;
+        self.peer_max_refresh_hz = 240;
+        self.peer_supports_hevc = false;
+        self.selected_codec = VideoCodec::H264;
+        #[cfg(target_os = "windows")]
+        self.drop_gpu_pipeline();
+    }
+}
+
+fn local_display_capabilities_msg() -> ControlMessage {
+    let (w, h, hz) = detect_local_display_capabilities();
+    #[cfg(target_os = "windows")]
+    let (supports_hevc, supports_hdr10) = {
+        let caps = crate::gpu_win::probe_hw_video_capabilities();
+        (caps.hevc_hw_dec, true)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (supports_hevc, supports_hdr10) = (false, false);
+
+    ControlMessage::DisplayCapabilities {
+        max_width: w,
+        max_height: h,
+        max_refresh_hz: hz.clamp(30, 360),
+        supports_hevc,
+        supports_hdr10,
+    }
+}
+
+fn gaming_input_to_fallback_control(pkt: &GamingInputPacket) -> Option<ControlMessage> {
+    match *pkt {
+        GamingInputPacket::MouseAbs {
+            x_u16,
+            y_u16,
+            action,
+            button,
+            wheel_v,
+            ..
+        } => {
+            let act = match action {
+                1 => PointerAction::Down,
+                2 => PointerAction::Up,
+                3 => PointerAction::Scroll,
+                _ => PointerAction::Move,
+            };
+            Some(ControlMessage::PointerEvent {
+                action: act,
+                x_norm: (x_u16 as f32 / 65535.0).clamp(0.0, 1.0),
+                y_norm: (y_u16 as f32 / 65535.0).clamp(0.0, 1.0),
+                button,
+                delta_y: wheel_v as f32 / 120.0,
+            })
+        }
+        GamingInputPacket::KeyScan {
+            hid_usage,
+            pressed,
+            modifiers,
+            ..
+        } => {
+            let vk = hid_usage_to_win_vk(hid_usage) as u32;
+            (vk != 0).then_some(ControlMessage::KeyEvent {
+                key_code: vk,
+                pressed,
+                modifiers,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn run_host_worker(
     shared: Arc<SharedState>,
     rx: Receiver<HostCommand>,
@@ -1367,10 +1785,12 @@ fn run_host_worker(
     let mut active_transport: Option<HostTransport> = None;
     let mut active_session_id = String::new();
     let mut active_sas_expected: Option<String> = None;
+    let mut active_confirmed_sas = String::new();
     let mut active_transport_label = String::new();
     let mut active_remote_addr = String::new();
     let mut active_peer_platform: Option<Platform> = None;
     let mut effective_caps: u32 = 0;
+    let mut gaming = HostGamingState::new(shared.gaming_mode.load(Ordering::Relaxed));
 
     let mut capturer: Option<Box<dyn ScreenCapturer>> = None;
     let mut encoder: Option<Box<dyn VideoEncoder>> = None;
@@ -1390,11 +1810,33 @@ fn run_host_worker(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 HostCommand::Stop => {
+                    gaming.reset();
                     send_host_disconnect(&mut active_transport, "host_stopped");
                     *injector.lock().unwrap() = None;
                     guard.lock().unwrap().disconnect("host_stopped");
                     *shared.host_beacon_port.lock().unwrap() = None;
+                    update_lan_discovery_pause(&shared);
                     return;
+                }
+                HostCommand::SetGamingMode(enabled) => {
+                    gaming.enabled = enabled;
+                    gaming.target_fps = gaming.effective_target_fps();
+                    if enabled {
+                        set_gaming_thread_priority(false);
+                    } else {
+                        #[cfg(target_os = "windows")]
+                        gaming.drop_gpu_pipeline();
+                    }
+                    if let Ok(mut h) = shared.host.lock() {
+                        h.gaming_mode = enabled;
+                        h.target_fps = if enabled { gaming.target_fps } else { 120 };
+                        if !enabled {
+                            h.hw_pipeline_label.clear();
+                        }
+                    }
+                    keyframe_requested.store(true, Ordering::Release);
+                    update_lan_discovery_pause(&shared);
+                    request_ui_repaint(&shared);
                 }
                 HostCommand::ImportOfflineOffer { code } => {
                     match OfflineSignalExchange::decode_offer(&code) {
@@ -1463,7 +1905,17 @@ fn run_host_worker(
                         .confirm_by_local_user(&session_id, &sas_code);
                     match confirm_res {
                         Ok(decision) => {
+                            active_confirmed_sas = sas_code.clone();
                             let _ = send_host_control(&mut active_transport, &decision);
+                            let _ = send_host_control(
+                                &mut active_transport,
+                                &local_display_capabilities_msg(),
+                            );
+                            gaming.enabled = shared.gaming_mode.load(Ordering::Relaxed);
+                            gaming.target_fps = gaming.effective_target_fps();
+                            if gaming.enabled {
+                                set_gaming_thread_priority(false);
+                            }
                             let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
                                 Ok(c) => c,
                                 Err(err) => {
@@ -1543,7 +1995,10 @@ fn run_host_worker(
                             h.transport_label = active_transport_label.clone();
                             h.capture_backend = cap_name;
                             h.codec_label = codec_name;
+                            h.gaming_mode = gaming.enabled;
+                            h.target_fps = if gaming.enabled { gaming.target_fps } else { 120 };
                             drop(h);
+                            update_lan_discovery_pause(&shared);
                             request_ui_repaint(&shared);
                         }
                         Err(e) => {
@@ -1562,6 +2017,7 @@ fn run_host_worker(
                         &guard,
                         &injector,
                         &mut active_transport,
+                        &mut gaming,
                         &mut capturer,
                         &mut encoder,
                         &mut active_peer_platform,
@@ -1613,6 +2069,7 @@ fn run_host_worker(
                             "WebRTC (DTLS-SRTP)".into()
                         };
                         active_remote_addr = peer_addr.to_string();
+                        gaming.peer_ip = Some(peer_addr.ip());
                         active_transport = Some(HostTransport::WebRtc(Box::new(session)));
                         shared.host.lock().unwrap().status_text = format!(
                             "Establishing encrypted WebRTC channel with {}…",
@@ -1633,6 +2090,7 @@ fn run_host_worker(
                             "LAN/Overlay Direct Stream".into()
                         };
                         active_remote_addr = peer_addr.to_string();
+                        gaming.peer_ip = Some(peer_addr.ip());
                         let direct_handle = spawn_host_direct_threads(
                             writer,
                             reader,
@@ -1659,6 +2117,7 @@ fn run_host_worker(
         // 3. Poll transport events (DirectStream reader events OR WebRTC poll)
         let mut peer_disconnected: Option<String> = None;
         let mut pending_auth_requests: Vec<(String, Platform, String, u32)> = Vec::new();
+        let mut pending_gaming_offers: Vec<(u16, String, VideoCodec, u16, u32, bool)> = Vec::new();
         let mut webrtc_controls: Vec<ControlMessage> = Vec::new();
 
         if let Some(transport) = active_transport.as_mut() {
@@ -1678,6 +2137,83 @@ fn run_host_worker(
                                     sas_code,
                                     caps,
                                 ));
+                            }
+                            HostReaderEvent::DisplayCapabilities {
+                                max_width,
+                                max_height,
+                                max_refresh_hz,
+                                supports_hevc,
+                                supports_hdr10,
+                            } => {
+                                gaming.peer_max_refresh_hz = max_refresh_hz.clamp(30, 360);
+                                gaming.peer_supports_hevc = supports_hevc;
+                                gaming.target_fps = gaming.effective_target_fps();
+                                gaming.selected_codec = gaming.preferred_hw_codec(effective_caps);
+                                log_info(
+                                    "gaming",
+                                    format!(
+                                        "Received peer DisplayCapabilities ({max_width}x{max_height}@{max_refresh_hz}Hz, hevc={supports_hevc}, hdr10={supports_hdr10}) -> target_fps={}, codec={:?}",
+                                        gaming.target_fps, gaming.selected_codec
+                                    ),
+                                );
+                            }
+                            HostReaderEvent::GamingChannelOffer {
+                                udp_port,
+                                pubkey_sec1_b64,
+                                preferred_codec,
+                                target_fps,
+                                target_bitrate_kbps,
+                                gaming_mode,
+                            } => {
+                                pending_gaming_offers.push((
+                                    udp_port,
+                                    pubkey_sec1_b64,
+                                    preferred_codec,
+                                    target_fps,
+                                    target_bitrate_kbps,
+                                    gaming_mode,
+                                ));
+                            }
+                            HostReaderEvent::GamingModeConfig {
+                                enabled,
+                                target_fps,
+                                target_bitrate_kbps,
+                                preferred_codec,
+                            } => {
+                                gaming.enabled = enabled;
+                                shared.gaming_mode.store(enabled, Ordering::Relaxed);
+                                gaming.peer_max_refresh_hz = target_fps.clamp(30, 240);
+                                gaming.target_fps = gaming.effective_target_fps();
+                                if preferred_codec == VideoCodec::Hevc {
+                                    gaming.peer_supports_hevc = true;
+                                }
+                                gaming.selected_codec = gaming.preferred_hw_codec(effective_caps);
+                                if enabled {
+                                    set_gaming_thread_priority(false);
+                                    #[cfg(target_os = "windows")]
+                                    if let Some(mf_enc) = gaming.gpu_encoder.as_mut() {
+                                        mf_enc.set_bitrate_live(
+                                            target_bitrate_kbps.clamp(4_000, 80_000) * 1000,
+                                        );
+                                    }
+                                } else {
+                                    #[cfg(target_os = "windows")]
+                                    gaming.drop_gpu_pipeline();
+                                }
+                                log_info(
+                                    "gaming",
+                                    format!(
+                                        "Peer updated GamingModeConfig (enabled={enabled}, fps={}, target={}kbps, codec={:?})",
+                                        gaming.target_fps, target_bitrate_kbps, gaming.selected_codec
+                                    ),
+                                );
+                                if let Ok(mut h) = shared.host.lock() {
+                                    h.gaming_mode = enabled;
+                                    h.target_fps = if enabled { gaming.target_fps } else { 120 };
+                                }
+                                keyframe_requested.store(true, Ordering::Release);
+                                update_lan_discovery_pause(&shared);
+                                request_ui_repaint(&shared);
                             }
                             HostReaderEvent::Disconnected(reason) => {
                                 peer_disconnected = Some(reason);
@@ -1793,6 +2329,59 @@ fn run_host_worker(
                         }
                     }
                 }
+                ControlMessage::DisplayCapabilities {
+                    max_refresh_hz,
+                    supports_hevc,
+                    ..
+                } => {
+                    gaming.peer_max_refresh_hz = max_refresh_hz.clamp(30, 360);
+                    gaming.peer_supports_hevc = supports_hevc;
+                    gaming.target_fps = gaming.effective_target_fps();
+                    gaming.selected_codec = gaming.preferred_hw_codec(effective_caps);
+                }
+                ControlMessage::GamingChannelOffer {
+                    udp_port,
+                    pubkey_sec1_b64,
+                    preferred_codec,
+                    target_fps,
+                    target_bitrate_kbps,
+                    gaming_mode,
+                } => {
+                    pending_gaming_offers.push((
+                        udp_port,
+                        pubkey_sec1_b64,
+                        preferred_codec,
+                        target_fps,
+                        target_bitrate_kbps,
+                        gaming_mode,
+                    ));
+                }
+                ControlMessage::GamingModeConfig {
+                    enabled,
+                    target_fps,
+                    preferred_codec,
+                    ..
+                } => {
+                    gaming.enabled = enabled;
+                    shared.gaming_mode.store(enabled, Ordering::Relaxed);
+                    gaming.peer_max_refresh_hz = target_fps.clamp(30, 240);
+                    gaming.target_fps = gaming.effective_target_fps();
+                    if preferred_codec == VideoCodec::Hevc {
+                        gaming.peer_supports_hevc = true;
+                    }
+                    gaming.selected_codec = gaming.preferred_hw_codec(effective_caps);
+                    if !enabled {
+                        #[cfg(target_os = "windows")]
+                        gaming.drop_gpu_pipeline();
+                    }
+                    if let Ok(mut h) = shared.host.lock() {
+                        h.gaming_mode = enabled;
+                        h.target_fps = if enabled { gaming.target_fps } else { 120 };
+                    }
+                    keyframe_requested.store(true, Ordering::Release);
+                    update_lan_discovery_pause(&shared);
+                    request_ui_repaint(&shared);
+                }
                 _ => {}
             }
         }
@@ -1858,6 +2447,145 @@ fn run_host_worker(
             }
         }
 
+        // Negotiate GamingChannelOffer ONLY after local HostConsentGuard approval!
+        for (
+            peer_udp_port,
+            peer_pub_b64,
+            preferred_codec,
+            req_fps,
+            req_bitrate_kbps,
+            offer_gaming_mode,
+        ) in pending_gaming_offers
+        {
+            if !guard.lock().unwrap().can_send_media() || (effective_caps & CAP_UDP_MEDIA) == 0 {
+                continue;
+            }
+            let Some(peer_ip) = gaming.peer_ip else {
+                let _ = send_host_control(
+                    &mut active_transport,
+                    &ControlMessage::GamingChannelAccept {
+                        udp_port: 0,
+                        pubkey_sec1_b64: String::new(),
+                        selected_codec: VideoCodec::H264,
+                        accepted_fps: 60,
+                        accepted: false,
+                    },
+                );
+                continue;
+            };
+            if offer_gaming_mode {
+                gaming.enabled = true;
+                shared.gaming_mode.store(true, Ordering::Relaxed);
+                update_lan_discovery_pause(&shared);
+            }
+            gaming.peer_max_refresh_hz = req_fps.clamp(30, 240);
+            if preferred_codec == VideoCodec::Hevc {
+                gaming.peer_supports_hevc = true;
+            }
+            let selected_codec = gaming.preferred_hw_codec(effective_caps);
+            let accepted_fps = gaming.effective_target_fps();
+            gaming.selected_codec = selected_codec;
+            gaming.target_fps = accepted_fps;
+
+            let bind_addr: SocketAddr = if peer_ip.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let host_kp = GamingKeypair::generate();
+            match (
+                GamingUdpSocket::bind(bind_addr),
+                host_kp.diffie_hellman_b64(&peer_pub_b64),
+            ) {
+                (Ok(udp_sock), Ok((shared_secret, peer_pub_sec1))) => {
+                    let local_udp_port = udp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                    let keys = derive_gaming_keys(
+                        &shared_secret,
+                        &active_confirmed_sas,
+                        &host_kp.public_key_sec1(),
+                        &peer_pub_sec1,
+                    );
+                    let (mut host_tx, mut host_rx) = keys.host_ciphers();
+                    let _ = send_host_control(
+                        &mut active_transport,
+                        &ControlMessage::GamingChannelAccept {
+                            udp_port: local_udp_port,
+                            pubkey_sec1_b64: host_kp.public_key_sec1_b64(),
+                            selected_codec,
+                            accepted_fps,
+                            accepted: true,
+                        },
+                    );
+                    let peer_udp_addr = SocketAddr::new(peer_ip, peer_udp_port);
+                    match probe_udp_peer(
+                        udp_sock.inner(),
+                        peer_udp_addr,
+                        &mut host_tx,
+                        &mut host_rx,
+                        250,
+                    ) {
+                        Ok(rtt_us) => {
+                            let auth_flag = guard.lock().unwrap().authorized_flag();
+                            match HostGamingUdpChannel::start(
+                                udp_sock,
+                                peer_udp_addr,
+                                host_tx,
+                                host_rx,
+                                req_bitrate_kbps.clamp(4_000, 80_000),
+                                auth_flag,
+                                Arc::clone(&injector),
+                                Arc::clone(&keyframe_requested),
+                            ) {
+                                Ok(chan) => {
+                                    gaming.udp_channel = Some(chan);
+                                    keyframe_requested.store(true, Ordering::Release);
+                                    let mut h = shared.host.lock().unwrap();
+                                    h.udp_active = true;
+                                    h.gaming_mode = gaming.enabled;
+                                    h.target_fps = accepted_fps;
+                                    h.transport_label = format!(
+                                        "{} + W2U UDP ({:.1}ms)",
+                                        active_transport_label,
+                                        rtt_us as f32 / 1000.0
+                                    );
+                                    drop(h);
+                                    request_ui_repaint(&shared);
+                                    log_info(
+                                        "gaming_udp",
+                                        format!(
+                                            "Host Gaming UDP channel established with {peer_udp_addr} (rtt={rtt_us}us, codec={selected_codec:?}, fps={accepted_fps})"
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    log_warn("gaming_udp", format!("Host UDP channel start failed: {e}"));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log_warn(
+                                "gaming_udp",
+                                format!("Host UDP probe to {peer_udp_addr} failed ({e}); keeping TCP DirectStream"),
+                            );
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    log_warn("gaming_udp", format!("Host Gaming UDP setup failed: {e}"));
+                    let _ = send_host_control(
+                        &mut active_transport,
+                        &ControlMessage::GamingChannelAccept {
+                            udp_port: 0,
+                            pubkey_sec1_b64: String::new(),
+                            selected_codec: VideoCodec::H264,
+                            accepted_fps: 60,
+                            accepted: false,
+                        },
+                    );
+                }
+            }
+        }
+
         if let Some(reason) = peer_disconnected {
             log_info(
                 "host",
@@ -1868,6 +2596,7 @@ fn run_host_worker(
                 &guard,
                 &injector,
                 &mut active_transport,
+                &mut gaming,
                 &mut capturer,
                 &mut encoder,
                 &mut active_peer_platform,
@@ -1878,11 +2607,234 @@ fn run_host_worker(
             continue;
         }
 
-        // 4. Capture, encode, and stream at 120 FPS ceiling (8ms cadence) ONLY when HostConsentGuard permits!
+        // 4. Capture, encode, and stream ONLY when HostConsentGuard permits!
         let can_send_media = guard.lock().unwrap().can_send_media();
-        if can_send_media && Instant::now() >= next_capture_at {
-            next_capture_at = Instant::now() + HOST_CAPTURE_INTERVAL;
+        let target_interval = if gaming.enabled {
+            Duration::from_micros((1_000_000u64 / (gaming.target_fps.clamp(60, 240) as u64)).max(4_000))
+        } else {
+            HOST_CAPTURE_INTERVAL
+        };
 
+        if can_send_media && Instant::now() >= next_capture_at {
+            next_capture_at = Instant::now() + target_interval;
+
+            #[allow(unused_mut)]
+            let mut handled_win_gpu_gaming = false;
+
+            #[cfg(target_os = "windows")]
+            if gaming.enabled {
+                handled_win_gpu_gaming = true;
+                // Windows Zero-Copy Gaming Mode: DXGI DuplicateOutput1 -> VideoProcessorBlt NV12 -> HW MF Async MFT.
+                // NEVER silently fall back to GDI in Gaming Mode!
+                if gaming.gpu_capturer.is_none() && gaming.gpu_failed_notice.is_none() {
+                    match crate::gpu_win::ZeroCopyDxgiCapturer::new(1920, 1080) {
+                        Ok(zc) => {
+                            gaming.gpu_capturer = Some(zc);
+                            let mut h = shared.host.lock().unwrap();
+                            h.capture_backend = "win32-dxgi-nv12-0copy".into();
+                            h.hw_pipeline_label = "DXGI+MF HW".into();
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "Gaming Mode requires DXGI Zero-Copy GPU capture (GDI fallback disabled): {err}"
+                            );
+                            log_error("gpu_win", &msg);
+                            gaming.gpu_failed_notice = Some(msg.clone());
+                            shared.host.lock().unwrap().status_text = msg;
+                            request_ui_repaint(&shared);
+                        }
+                    }
+                }
+
+                let desired_codec = gaming.preferred_hw_codec(effective_caps);
+                let acquired = if let Some(zc) = gaming.gpu_capturer.as_mut() {
+                    let force_kf =
+                        frame_seq == 1 || keyframe_requested.swap(false, Ordering::AcqRel);
+                    let periodic_refresh =
+                        last_frame_sent.elapsed() >= HOST_STATIC_REFRESH_INTERVAL;
+                    let timeout_ms = (target_interval.as_millis() as u32).clamp(1, 4);
+
+                    let maybe_nv12 = match zc.acquire_nv12_frame(timeout_ms) {
+                        Ok(Some(f)) => Some(f),
+                        Ok(None) => {
+                            if force_kf || periodic_refresh {
+                                zc.last_nv12_frame()
+                            } else {
+                                None
+                            }
+                        }
+                        Err(err) => {
+                            log_warn("gpu_win", format!("Zero-copy DXGI acquire error: {err}"));
+                            None
+                        }
+                    };
+                    maybe_nv12.map(|nv12| (nv12, force_kf, zc.device().clone()))
+                } else {
+                    None
+                };
+
+                if let Some((nv12, force_kf, d3d_device)) = acquired {
+                    let need_new_enc = match gaming.gpu_encoder.as_ref() {
+                        None => true,
+                        Some(e) => {
+                            e.dimensions() != (nv12.width, nv12.height)
+                                || e.codec() != desired_codec
+                        }
+                    };
+                    if need_new_enc {
+                        let init_bps = gaming
+                            .udp_channel
+                            .as_ref()
+                            .map(|ch| ch.telemetry().target_bitrate_kbps * 1000)
+                            .unwrap_or(25_000_000);
+                        match crate::gpu_win::MfHwEncoder::new(
+                            &d3d_device,
+                            crate::gpu_win::MfEncoderConfig {
+                                codec: desired_codec,
+                                width: nv12.width,
+                                height: nv12.height,
+                                fps: gaming.target_fps as u32,
+                                bitrate_bps: init_bps,
+                            },
+                        ) {
+                            Ok(enc_hw) => {
+                                let pipe = format!("DXGI+{}", enc_hw.mft_name());
+                                let clabel = codec_display_name(enc_hw.codec()).to_string();
+                                gaming.gpu_encoder = Some(enc_hw);
+                                let mut h = shared.host.lock().unwrap();
+                                h.codec_label = clabel;
+                                h.hw_pipeline_label = pipe;
+                            }
+                            Err(err) => {
+                                log_error(
+                                    "gpu_win",
+                                    format!("MfHwEncoder init failed ({desired_codec:?}): {err}"),
+                                );
+                                gaming.gpu_failed_notice = Some(err);
+                            }
+                        }
+                    }
+
+                    if let Some(mf_enc) = gaming.gpu_encoder.as_mut() {
+                        if let Some(ch) = gaming.udp_channel.as_ref() {
+                            let tel = ch.telemetry();
+                            mf_enc.set_bitrate_live(tel.target_bitrate_kbps * 1000);
+                        }
+
+                        if let Ok(is_kf) = mf_enc.encode_vram_nv12(
+                            &nv12.texture,
+                            force_kf,
+                            &mut gaming.gpu_bitstream,
+                            ) {
+                                if !gaming.gpu_bitstream.is_empty() {
+                                    let dims = (nv12.width as u16, nv12.height as u16);
+                                    if last_sent_dims != Some(dims) {
+                                        last_sent_dims = Some(dims);
+                                        if (effective_caps & CAP_DISPLAY_INFO) != 0 {
+                                            if let Some(transport) = active_transport.as_mut() {
+                                                let info = ControlMessage::DisplayInfo {
+                                                    width: dims.0,
+                                                    height: dims.1,
+                                                    rotation_deg: 0,
+                                                    content_left: 0.0,
+                                                    content_top: 0.0,
+                                                    content_right: 1.0,
+                                                    content_bottom: 1.0,
+                                                };
+                                                let _ = send_host_control_ref(transport, &info);
+                                            }
+                                        }
+                                    }
+
+                                    let enc_codec = mf_enc.codec();
+                                    let frame_bytes = gaming.gpu_bitstream.len();
+                                    let flags = FRAME_FLAG_GAMING_MODE
+                                        | if is_kf { FRAME_FLAG_KEYFRAME } else { 0 };
+                                    let send_res: Result<(), String> =
+                                        if let Some(udp_ch) = gaming.udp_channel.as_mut() {
+                                            if guard.lock().unwrap().authorize_media_send().is_ok()
+                                            {
+                                                udp_ch.send_encoded_frame(
+                                                    frame_seq,
+                                                    enc_codec.as_u8(),
+                                                    flags,
+                                                    dims.0,
+                                                    dims.1,
+                                                    now_unix_us(),
+                                                    &gaming.gpu_bitstream,
+                                                )
+                                            } else {
+                                                Err("consent revoked".into())
+                                            }
+                                        } else if let Some(transport) = active_transport.as_mut() {
+                                            let header = MediaFrameHeader {
+                                                codec: enc_codec,
+                                                flags,
+                                                width: dims.0,
+                                                height: dims.1,
+                                                seq: frame_seq,
+                                                timestamp_ms: now_unix_ms(),
+                                                payload_len: frame_bytes as u32,
+                                            };
+                                            let mf = MediaFrame {
+                                                header,
+                                                payload: gaming.gpu_bitstream.clone(),
+                                            };
+                                            match transport {
+                                                HostTransport::WebRtc(rtc) => {
+                                                    let g = guard.lock().unwrap();
+                                                    rtc.send_media_frame_guarded(&mf, &g)
+                                                        .map_err(|e| e.to_string())
+                                                }
+                                                HostTransport::Direct(direct) => {
+                                                    match guard.lock().unwrap().authorize_media_send()
+                                                    {
+                                                        Ok(()) => {
+                                                            direct
+                                                                .outbound
+                                                                .push_media(mf, &keyframe_requested);
+                                                            Ok(())
+                                                        }
+                                                        Err(e) => Err(e.to_string()),
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            Err("no active transport".into())
+                                        };
+
+                                    if send_res.is_ok() {
+                                        last_frame_sent = Instant::now();
+                                        frame_seq = frame_seq.wrapping_add(1);
+                                        stat_frames += 1;
+                                        stat_bytes += frame_bytes;
+                                        let elapsed = stat_window_start.elapsed().as_secs_f32();
+                                        if elapsed >= 0.8 {
+                                            let fps = stat_frames as f32 / elapsed;
+                                            let kbps =
+                                                (stat_bytes as f32 * 8.0 / 1000.0) / elapsed;
+                                            let loss_pm = gaming
+                                                .udp_channel
+                                                .as_ref()
+                                                .map(|c| c.telemetry().loss_permille)
+                                                .unwrap_or(0);
+                                            let mut h = shared.host.lock().unwrap();
+                                            h.fps = fps;
+                                            h.bitrate_kbps = kbps;
+                                            h.loss_permille = loss_pm;
+                                            h.resolution = (dims.0 as u32, dims.1 as u32);
+                                            stat_frames = 0;
+                                            stat_bytes = 0;
+                                            stat_window_start = Instant::now();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+            if !handled_win_gpu_gaming {
             // Check sustained media queue drops for graceful bitrate step-down.
             if let Some(HostTransport::Direct(direct)) = active_transport.as_ref() {
                 drop_window_count = drop_window_count.saturating_add(direct.outbound.take_dropped_count());
@@ -1959,7 +2911,7 @@ fn run_host_worker(
                                 }
                             }
 
-                            if let Ok(media_frame) = MediaFrame::new(
+                            if let Ok(mut media_frame) = MediaFrame::new(
                                 pkt.codec,
                                 pkt.keyframe,
                                 pkt.width,
@@ -1968,23 +2920,42 @@ fn run_host_worker(
                                 now_unix_ms(),
                                 pkt.data,
                             ) {
+                                if gaming.enabled {
+                                    media_frame.header.flags |= FRAME_FLAG_GAMING_MODE;
+                                }
                                 let frame_bytes = media_frame.payload.len();
-                                let send_res = match transport {
-                                    HostTransport::WebRtc(rtc) => {
-                                        let g = guard.lock().unwrap();
-                                        rtc.send_media_frame_guarded(&media_frame, &g)
-                                            .map_err(|e| e.to_string())
+                                let send_res = if let Some(udp_ch) = gaming.udp_channel.as_mut() {
+                                    match guard.lock().unwrap().authorize_media_send() {
+                                        Ok(()) => udp_ch.send_encoded_frame(
+                                            frame_seq,
+                                            media_frame.header.codec.as_u8(),
+                                            media_frame.header.flags,
+                                            media_frame.header.width,
+                                            media_frame.header.height,
+                                            now_unix_us(),
+                                            &media_frame.payload,
+                                        ),
+                                        Err(e) => Err(e.to_string()),
                                     }
-                                    HostTransport::Direct(direct) => {
-                                        let auth = guard.lock().unwrap().authorize_media_send();
-                                        match auth {
-                                            Ok(()) => {
-                                                direct
-                                                    .outbound
-                                                    .push_media(media_frame, &keyframe_requested);
-                                                Ok(())
+                                } else {
+                                    match transport {
+                                        HostTransport::WebRtc(rtc) => {
+                                            let g = guard.lock().unwrap();
+                                            rtc.send_media_frame_guarded(&media_frame, &g)
+                                                .map_err(|e| e.to_string())
+                                        }
+                                        HostTransport::Direct(direct) => {
+                                            let auth = guard.lock().unwrap().authorize_media_send();
+                                            match auth {
+                                                Ok(()) => {
+                                                    direct.outbound.push_media(
+                                                        media_frame,
+                                                        &keyframe_requested,
+                                                    );
+                                                    Ok(())
+                                                }
+                                                Err(e) => Err(e.to_string()),
                                             }
-                                            Err(e) => Err(e.to_string()),
                                         }
                                     }
                                 };
@@ -1999,9 +2970,15 @@ fn run_host_worker(
                                     if elapsed >= 1.0 {
                                         let fps = stat_frames as f32 / elapsed;
                                         let kbps = (stat_bytes as f32 * 8.0 / 1000.0) / elapsed;
+                                        let loss_pm = gaming
+                                            .udp_channel
+                                            .as_ref()
+                                            .map(|c| c.telemetry().loss_permille)
+                                            .unwrap_or(0);
                                         let mut h = shared.host.lock().unwrap();
                                         h.fps = fps;
                                         h.bitrate_kbps = kbps;
+                                        h.loss_permille = loss_pm;
                                         h.resolution = (pkt.width as u32, pkt.height as u32);
                                         stat_frames = 0;
                                         stat_bytes = 0;
@@ -2013,6 +2990,7 @@ fn run_host_worker(
                                         &guard,
                                         &injector,
                                         &mut active_transport,
+                                        &mut gaming,
                                         &mut capturer,
                                         &mut encoder,
                                         &mut active_peer_platform,
@@ -2026,14 +3004,20 @@ fn run_host_worker(
                     }
                 }
             }
+            }
         }
 
-        // Tight sleep when actively sharing (1ms), relaxed sleep when idle listening (10ms).
+        // High-resolution pacing in Gaming Mode (no timeBeginPeriod!), tight sleep in Standard Mode.
         if can_send_media {
             let now = Instant::now();
             if next_capture_at > now {
-                let wait = (next_capture_at - now).min(Duration::from_millis(2));
-                thread::sleep(wait);
+                if gaming.enabled {
+                    let wait_us = (next_capture_at - now).as_micros().min(2_000) as u64;
+                    gaming.pacer.sleep_us(wait_us);
+                } else {
+                    let wait = (next_capture_at - now).min(Duration::from_millis(2));
+                    thread::sleep(wait);
+                }
             }
         } else if active_transport.is_some() {
             thread::sleep(Duration::from_millis(4));
@@ -2042,9 +3026,11 @@ fn run_host_worker(
         }
     }
 
+    gaming.reset();
     send_host_disconnect(&mut active_transport, "shutdown");
     *injector.lock().unwrap() = None;
     *shared.host_beacon_port.lock().unwrap() = None;
+    update_lan_discovery_pause(&shared);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2053,6 +3039,7 @@ fn reset_host_to_listening(
     guard: &Arc<Mutex<HostConsentGuard>>,
     injector: &Arc<Mutex<Option<Box<dyn InputInjector>>>>,
     active_transport: &mut Option<HostTransport>,
+    gaming: &mut HostGamingState,
     capturer: &mut Option<Box<dyn ScreenCapturer>>,
     encoder: &mut Option<Box<dyn VideoEncoder>>,
     active_peer_platform: &mut Option<Platform>,
@@ -2060,6 +3047,7 @@ fn reset_host_to_listening(
     listen_port: u16,
     status: &str,
 ) {
+    gaming.reset();
     *injector.lock().unwrap() = None;
     if let Some(t) = active_transport.take() {
         match t {
@@ -2086,9 +3074,13 @@ fn reset_host_to_listening(
     h.active_sas_code = None;
     h.fps = 0.0;
     h.bitrate_kbps = 0.0;
+    h.loss_permille = 0;
+    h.udp_active = false;
+    h.hw_pipeline_label.clear();
     h.resolution = (0, 0);
     h.status_text = status.to_string();
     drop(h);
+    update_lan_discovery_pause(shared);
     request_ui_repaint(shared);
 }
 
@@ -2565,7 +3557,8 @@ fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<Controll
                 rtc.disconnect();
                 return;
             }
-            Ok(ControllerCommand::SendControl(_)) => {}
+            Ok(ControllerCommand::SendControl(_))
+            | Ok(ControllerCommand::SetGamingMode(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = rtc.poll();
             }
@@ -2608,6 +3601,260 @@ fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<Controll
     );
 }
 
+struct PendingCtrlGamingOffer {
+    keypair: GamingKeypair,
+    socket: GamingUdpSocket,
+    peer_ip: IpAddr,
+}
+
+fn local_preferred_gaming_codec() -> VideoCodec {
+    #[cfg(target_os = "windows")]
+    {
+        if crate::gpu_win::probe_hw_video_capabilities().hevc_hw_dec {
+            return VideoCodec::Hevc;
+        }
+    }
+    VideoCodec::H264
+}
+
+fn prepare_ctrl_gaming_offer(
+    shared: &SharedState,
+    peer_ip: IpAddr,
+) -> Option<(PendingCtrlGamingOffer, ControlMessage)> {
+    let bind_addr: SocketAddr = if peer_ip.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let socket = GamingUdpSocket::bind(bind_addr).ok()?;
+    let udp_port = socket.local_addr().ok()?.port();
+    let keypair = GamingKeypair::generate();
+    let (_w, _h, local_hz) = detect_local_display_capabilities();
+    let offer_msg = ControlMessage::GamingChannelOffer {
+        udp_port,
+        pubkey_sec1_b64: keypair.public_key_sec1_b64(),
+        preferred_codec: local_preferred_gaming_codec(),
+        target_fps: local_hz.clamp(60, 240),
+        target_bitrate_kbps: 30_000,
+        gaming_mode: shared.gaming_mode.load(Ordering::Relaxed),
+    };
+    Some((
+        PendingCtrlGamingOffer {
+            keypair,
+            socket,
+            peer_ip,
+        },
+        offer_msg,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_ctrl_gaming_accept(
+    shared: &Arc<SharedState>,
+    pending: PendingCtrlGamingOffer,
+    sas_code: &str,
+    host_udp_port: u16,
+    host_pub_b64: &str,
+    selected_codec: VideoCodec,
+    accepted_fps: u16,
+    last_rx_ms: Option<Arc<AtomicU64>>,
+) -> Option<CtrlGamingUdpChannel> {
+    let (shared_secret, host_pub_sec1) = pending.keypair.diffie_hellman_b64(host_pub_b64).ok()?;
+    let keys = derive_gaming_keys(
+        &shared_secret,
+        sas_code,
+        &host_pub_sec1,
+        &pending.keypair.public_key_sec1(),
+    );
+    let (mut ctrl_tx, mut ctrl_rx) = keys.controller_ciphers();
+    let host_udp_addr = SocketAddr::new(pending.peer_ip, host_udp_port);
+
+    let rtt_us = match probe_udp_peer(
+        pending.socket.inner(),
+        host_udp_addr,
+        &mut ctrl_tx,
+        &mut ctrl_rx,
+        250,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            log_warn(
+                "gaming_udp",
+                format!(
+                    "Controller UDP probe to {host_udp_addr} failed ({e}); keeping reliable TCP/WebRTC stream"
+                ),
+            );
+            return None;
+        }
+    };
+
+    let cb_shared = Arc::clone(shared);
+    let mut decoder = AutoVideoDecoder::new();
+    let mut frame_seq: u64 = 0;
+    let mut fps_window_start = Instant::now();
+    let mut fps_frames: u32 = 0;
+    let mut byte_accum: usize = 0;
+
+    let chan = CtrlGamingUdpChannel::start(
+        pending.socket,
+        host_udp_addr,
+        ctrl_tx,
+        ctrl_rx,
+        rtt_us,
+        move |meta, bytes| {
+            if let Some(rx_ts) = last_rx_ms.as_ref() {
+                rx_ts.store(now_unix_ms(), Ordering::Relaxed);
+            }
+            let Ok(codec) = VideoCodec::try_from(meta.codec) else {
+                return;
+            };
+            let rot_deg = match (meta.flags & w2w_proto::FRAME_FLAG_ROTATION_MASK) >> 1 {
+                1 => 90,
+                2 => 180,
+                3 => 270,
+                _ => 0,
+            };
+            byte_accum += bytes.len();
+            deliver_controller_encoded_frame(
+                &cb_shared,
+                &mut decoder,
+                &mut frame_seq,
+                &mut fps_frames,
+                &mut fps_window_start,
+                &mut byte_accum,
+                codec,
+                rot_deg,
+                meta.width,
+                meta.height,
+                bytes,
+            );
+        },
+    )
+    .ok()?;
+
+    *shared.ctrl_udp_input_tx.lock().unwrap() = Some(chan.input_tx());
+    {
+        let mut c = shared.controller.lock().unwrap();
+        c.udp_active = true;
+        c.rtt_ms = Some(((rtt_us + 500) / 1000) as u32);
+        c.target_fps = accepted_fps;
+        c.codec_label = codec_display_name(selected_codec).into();
+        c.hw_pipeline_label = if cfg!(target_os = "windows") {
+            "MF HW / D3D11".into()
+        } else {
+            "W2U UDP".into()
+        };
+    }
+    update_lan_discovery_pause(shared);
+    request_ui_repaint(shared);
+    log_info(
+        "gaming_udp",
+        format!(
+            "Controller Gaming UDP channel active with {host_udp_addr} (rtt={rtt_us}us, codec={selected_codec:?}, fps={accepted_fps})"
+        ),
+    );
+    Some(chan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_controller_encoded_frame(
+    shared: &Arc<SharedState>,
+    decoder: &mut AutoVideoDecoder,
+    frame_seq: &mut u64,
+    fps_frames: &mut u32,
+    fps_window_start: &mut Instant,
+    byte_accum: &mut usize,
+    codec: VideoCodec,
+    rot_deg: u16,
+    width: u16,
+    height: u16,
+    payload: &[u8],
+) {
+    // Zero-copy fast path: when Windows D3D11 Flip-Model 240Hz viewer is active, feed Annex-B directly!
+    #[cfg(target_os = "windows")]
+    if shared.d3d11_viewer_active.load(Ordering::Acquire)
+        && matches!(codec, VideoCodec::H264 | VideoCodec::Hevc)
+    {
+        if let Ok(guard) = shared.d3d11_viewer.lock() {
+            if let Some(viewer) = guard.as_ref() {
+                viewer.push_encoded_frame(crate::gpu_win::ViewerEncodedFrame {
+                    codec,
+                    width,
+                    height,
+                    payload: payload.to_vec(),
+                });
+                *fps_frames += 1;
+                let elapsed = fps_window_start.elapsed().as_secs_f32();
+                if elapsed >= 0.8 {
+                    let fps = viewer.presented_fps().max(*fps_frames as f32 / elapsed);
+                    let kbps = (*byte_accum as f32 * 8.0 / 1000.0) / elapsed;
+                    let mut c = shared.controller.lock().unwrap();
+                    c.fps = fps;
+                    c.bitrate_kbps = kbps;
+                    c.resolution = (width as u32, height as u32);
+                    c.codec_label = codec_display_name(codec).into();
+                    *fps_frames = 0;
+                    *byte_accum = 0;
+                    *fps_window_start = Instant::now();
+                }
+                return;
+            }
+        }
+    }
+
+    let media = MediaFrame {
+        header: MediaFrameHeader {
+            codec,
+            flags: 0,
+            width,
+            height,
+            seq: (*frame_seq as u32).wrapping_add(1),
+            timestamp_ms: now_unix_ms(),
+            payload_len: payload.len() as u32,
+        },
+        payload: payload.to_vec(),
+    };
+    if let Ok(Some(decoded)) = decoder.decode(&media) {
+        *frame_seq += 1;
+        *fps_frames += 1;
+        let w = decoded.width;
+        let h = decoded.height;
+        *shared.latest_frame.lock().unwrap() = Some(Arc::new(DecodedRemoteFrame {
+            seq: *frame_seq,
+            width: w,
+            height: h,
+            rotation_deg: rot_deg,
+            codec,
+            rgba: decoded.rgba,
+        }));
+
+        let elapsed = fps_window_start.elapsed().as_secs_f32();
+        if elapsed >= 0.8 {
+            let fps = *fps_frames as f32 / elapsed;
+            let kbps = (*byte_accum as f32 * 8.0 / 1000.0) / elapsed;
+            let mut c = shared.controller.lock().unwrap();
+            c.fps = fps;
+            if kbps > 0.0 {
+                c.bitrate_kbps = kbps;
+            }
+            c.resolution = (w, h);
+            c.codec_label = codec_display_name(codec).into();
+            *fps_frames = 0;
+            *byte_accum = 0;
+            *fps_window_start = Instant::now();
+        } else {
+            let mut c = shared.controller.lock().unwrap();
+            if c.resolution != (w, h) {
+                c.resolution = (w, h);
+            }
+            if c.codec_label.is_empty() {
+                c.codec_label = codec_display_name(codec).into();
+            }
+        }
+        request_ui_repaint(shared);
+    }
+}
+
 /// Active DirectStream Controller: 2-thread architecture with pure blocking reader (`read_timeout=None`),
 /// instant UI repaint on decoded frame, immediate <1-2ms control dispatch, and 15s dead-peer watchdog.
 fn drive_controller_direct_session(
@@ -2618,6 +3865,7 @@ fn drive_controller_direct_session(
     remote_platform: Option<Platform>,
     transport_label: String,
 ) {
+    let peer_ip = probed.target.ip();
     let remote_addr = probed.target.to_string();
     let sas_code = probed.sas_code;
     let writer = probed.writer;
@@ -2633,6 +3881,10 @@ fn drive_controller_direct_session(
         c.transport_label = transport_label.clone();
         c.sas_code = sas_code.clone();
         c.remote_display_info = None;
+        c.gaming_mode = shared.gaming_mode.load(Ordering::Relaxed);
+        c.udp_active = false;
+        c.bitrate_kbps = 0.0;
+        c.loss_permille = 0;
         c.status_text = format!(
             "Connected to {remote_name} — verify SAS {sas_code} on host and wait for Accept"
         );
@@ -2642,6 +3894,7 @@ fn drive_controller_direct_session(
     let approved = Arc::new(AtomicBool::new(false));
     let session_closed = Arc::new(AtomicBool::new(false));
     let last_rx_ms = Arc::new(AtomicU64::new(now_unix_ms()));
+    let udp_channel_holder: Arc<Mutex<Option<CtrlGamingUdpChannel>>> = Arc::new(Mutex::new(None));
 
     // Thread 1: dedicated blocking `w2w-ctrl-reader` (read_timeout = None, zero polling sleep!)
     let reader_shared = Arc::clone(&shared);
@@ -2649,6 +3902,7 @@ fn drive_controller_direct_session(
     let reader_approved = Arc::clone(&approved);
     let reader_closed = Arc::clone(&session_closed);
     let reader_last_rx = Arc::clone(&last_rx_ms);
+    let reader_udp_holder = Arc::clone(&udp_channel_holder);
     let reader_remote_name = remote_name.clone();
     let reader_remote_addr = remote_addr.clone();
     let reader_transport_label = transport_label.clone();
@@ -2662,7 +3916,9 @@ fn drive_controller_direct_session(
             let mut frame_seq: u64 = 0;
             let mut fps_window_start = Instant::now();
             let mut fps_frames: u32 = 0;
+            let mut byte_accum: usize = 0;
             let mut pending_first = Some(first_packet);
+            let mut pending_offer: Option<PendingCtrlGamingOffer> = None;
 
             loop {
                 let pkt = if let Some(first) = pending_first.take() {
@@ -2722,7 +3978,19 @@ fn drive_controller_direct_session(
                                         "Connected to {reader_remote_name} (SAS {reader_sas})"
                                     );
                                 }
+                                update_lan_discovery_pause(&reader_shared);
                                 request_ui_repaint(&reader_shared);
+
+                                // Exchange DisplayCapabilities & offer encrypted W2U/W2I UDP channel when peer supports CAP_UDP_MEDIA!
+                                let _ = reader_writer.send_control(&local_display_capabilities_msg());
+                                if (effective_caps & CAP_UDP_MEDIA) != 0 {
+                                    if let Some((offer_state, offer_msg)) =
+                                        prepare_ctrl_gaming_offer(&reader_shared, peer_ip)
+                                    {
+                                        pending_offer = Some(offer_state);
+                                        let _ = reader_writer.send_control(&offer_msg);
+                                    }
+                                }
 
                                 // Request immediate IDR keyframe if supported by peer.
                                 if (effective_caps & CAP_KEYFRAME_REQUEST) != 0 {
@@ -2782,6 +4050,32 @@ fn drive_controller_direct_session(
                                 });
                             request_ui_repaint(&reader_shared);
                         }
+                        ControlMessage::GamingChannelAccept {
+                            udp_port,
+                            pubkey_sec1_b64,
+                            selected_codec,
+                            accepted_fps,
+                            accepted,
+                        } => {
+                            if accepted {
+                                if let Some(offer_state) = pending_offer.take() {
+                                    if let Some(chan) = complete_ctrl_gaming_accept(
+                                        &reader_shared,
+                                        offer_state,
+                                        &reader_sas,
+                                        udp_port,
+                                        &pubkey_sec1_b64,
+                                        selected_codec,
+                                        accepted_fps,
+                                        Some(Arc::clone(&reader_last_rx)),
+                                    ) {
+                                        *reader_udp_holder.lock().unwrap() = Some(chan);
+                                    }
+                                }
+                            } else {
+                                pending_offer = None;
+                            }
+                        }
                         ControlMessage::Disconnect { reason } => {
                             let text = format!("Host ended session: {reason}");
                             log_info(
@@ -2800,45 +4094,20 @@ fn drive_controller_direct_session(
                         _ => {}
                     },
                     DirectPacket::Media(media) => {
-                        let codec = media.header.codec;
-                        let rot_deg = media.header.rotation_deg();
-                        if let Ok(Some(decoded)) = decoder.decode(&media) {
-                            frame_seq += 1;
-                            fps_frames += 1;
-                            let w = decoded.width;
-                            let h = decoded.height;
-                            *reader_shared.latest_frame.lock().unwrap() =
-                                Some(Arc::new(DecodedRemoteFrame {
-                                    seq: frame_seq,
-                                    width: w,
-                                    height: h,
-                                    rotation_deg: rot_deg,
-                                    codec,
-                                    rgba: decoded.rgba,
-                                }));
-
-                            let elapsed = fps_window_start.elapsed().as_secs_f32();
-                            if elapsed >= 0.8 {
-                                let fps = fps_frames as f32 / elapsed;
-                                let mut c = reader_shared.controller.lock().unwrap();
-                                c.fps = fps;
-                                c.resolution = (w, h);
-                                c.codec_label = codec_display_name(codec).into();
-                                fps_frames = 0;
-                                fps_window_start = Instant::now();
-                            } else {
-                                let mut c = reader_shared.controller.lock().unwrap();
-                                if c.resolution != (w, h) {
-                                    c.resolution = (w, h);
-                                }
-                                if c.codec_label.is_empty() {
-                                    c.codec_label = codec_display_name(codec).into();
-                                }
-                            }
-
-                            // Immediately wake egui repaint with zero 16ms polling lag!
-                            request_ui_repaint(&reader_shared);
-                        }
+                        byte_accum += media.payload.len();
+                        deliver_controller_encoded_frame(
+                            &reader_shared,
+                            &mut decoder,
+                            &mut frame_seq,
+                            &mut fps_frames,
+                            &mut fps_window_start,
+                            &mut byte_accum,
+                            media.header.codec,
+                            media.header.rotation_deg(),
+                            media.header.width,
+                            media.header.height,
+                            &media.payload,
+                        );
                     }
                 }
             }
@@ -2864,12 +4133,37 @@ fn drive_controller_direct_session(
                     }
                 }
             }
+            Ok(ControllerCommand::SetGamingMode(enabled)) => {
+                if approved.load(Ordering::Acquire) {
+                    let (_w, _h, local_hz) = detect_local_display_capabilities();
+                    let _ = writer.send_control(&ControlMessage::GamingModeConfig {
+                        enabled,
+                        target_fps: local_hz.clamp(60, 240),
+                        target_bitrate_kbps: if enabled { 30_000 } else { 4_500 },
+                        preferred_codec: local_preferred_gaming_codec(),
+                    });
+                }
+            }
             Ok(ControllerCommand::ApplyOfflineAnswer { .. }) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
         if approved.load(Ordering::Acquire) {
+            // Sync live UDP telemetry (loss_permille, bitrate) into ControllerSnapshot.
+            if let Ok(guard_udp) = udp_channel_holder.lock() {
+                if let Some(ch) = guard_udp.as_ref() {
+                    let tel = ch.telemetry();
+                    let mut c = shared.controller.lock().unwrap();
+                    c.loss_permille = tel.loss_permille;
+                    if tel.bitrate_kbps > 0.0 {
+                        c.bitrate_kbps = tel.bitrate_kbps;
+                    }
+                    if let Some(ms) = tel.rtt_ms {
+                        c.rtt_ms = Some(ms);
+                    }
+                }
+            }
             if last_ping.elapsed() >= CONTROLLER_PING_INTERVAL {
                 last_ping = Instant::now();
                 let seq = ping_seq;
@@ -2900,10 +4194,15 @@ fn drive_controller_direct_session(
     }
 
     session_closed.store(true, Ordering::Release);
+    *shared.ctrl_udp_input_tx.lock().unwrap() = None;
+    if let Some(mut ch) = udp_channel_holder.lock().unwrap().take() {
+        ch.shutdown();
+    }
     writer.close();
     if let Some(h) = reader_handle {
         let _ = h.join();
     }
+    update_lan_discovery_pause(&shared);
 }
 
 /// Active WebRTC Controller session loop (str0m DTLS-SRTP).
@@ -2939,12 +4238,16 @@ fn drive_controller_webrtc_session(
     let mut approved = false;
     let mut decoder = AutoVideoDecoder::new();
     let mut frame_seq: u64 = 0;
+    let mut byte_accum: usize = 0;
     let mut ping_seq: u64 = 1;
     let mut last_ping = Instant::now();
     let mut last_rx = Instant::now();
     let mut fps_window_start = Instant::now();
     let mut fps_frames: u32 = 0;
     let handshake_deadline = Instant::now() + Duration::from_secs(15);
+    let peer_ip_opt: Option<IpAddr> = remote_addr.parse::<SocketAddr>().ok().map(|a| a.ip());
+    let mut pending_offer: Option<PendingCtrlGamingOffer> = None;
+    let mut udp_channel: Option<CtrlGamingUdpChannel> = None;
 
     while !shared.shutdown_flag.load(Ordering::Relaxed) {
         if !auth_sent {
@@ -2974,8 +4277,13 @@ fn drive_controller_webrtc_session(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 ControllerCommand::Disconnect { reason } => {
+                    *shared.ctrl_udp_input_tx.lock().unwrap() = None;
+                    if let Some(mut ch) = udp_channel.take() {
+                        ch.shutdown();
+                    }
                     let _ = rtc.send_control(&ControlMessage::Disconnect { reason });
                     rtc.disconnect();
+                    update_lan_discovery_pause(&shared);
                     return;
                 }
                 ControllerCommand::SendControl(msg) => {
@@ -2983,7 +4291,31 @@ fn drive_controller_webrtc_session(
                         let _ = rtc.send_control(&msg);
                     }
                 }
+                ControllerCommand::SetGamingMode(enabled) => {
+                    if approved {
+                        let (_w, _h, local_hz) = detect_local_display_capabilities();
+                        let _ = rtc.send_control(&ControlMessage::GamingModeConfig {
+                            enabled,
+                            target_fps: local_hz.clamp(60, 240),
+                            target_bitrate_kbps: if enabled { 30_000 } else { 4_500 },
+                            preferred_codec: local_preferred_gaming_codec(),
+                        });
+                    }
+                }
                 ControllerCommand::ApplyOfflineAnswer { .. } => {}
+            }
+        }
+
+        if let Some(ch) = udp_channel.as_ref() {
+            let tel = ch.telemetry();
+            if let Ok(mut c) = shared.controller.lock() {
+                c.loss_permille = tel.loss_permille;
+                if tel.bitrate_kbps > 0.0 {
+                    c.bitrate_kbps = tel.bitrate_kbps;
+                }
+                if let Some(ms) = tel.rtt_ms {
+                    c.rtt_ms = Some(ms);
+                }
             }
         }
 
@@ -3031,11 +4363,24 @@ fn drive_controller_webrtc_session(
                                     {
                                         let mut c = shared.controller.lock().unwrap();
                                         c.phase = ControllerPhase::Connected;
+                                        c.gaming_mode = shared.gaming_mode.load(Ordering::Relaxed);
                                         c.status_text = format!(
                                             "Connected to {remote_name} (SAS {sas_code})"
                                         );
                                     }
+                                    update_lan_discovery_pause(&shared);
                                     request_ui_repaint(&shared);
+                                    let _ = rtc.send_control(&local_display_capabilities_msg());
+                                    if (effective_caps & CAP_UDP_MEDIA) != 0 {
+                                        if let Some(pip) = peer_ip_opt {
+                                            if let Some((offer_state, offer_msg)) =
+                                                prepare_ctrl_gaming_offer(&shared, pip)
+                                            {
+                                                pending_offer = Some(offer_state);
+                                                let _ = rtc.send_control(&offer_msg);
+                                            }
+                                        }
+                                    }
                                     if (effective_caps & CAP_KEYFRAME_REQUEST) != 0 {
                                         let _ = rtc.send_control(&ControlMessage::RequestKeyframe);
                                     }
@@ -3087,49 +4432,52 @@ fn drive_controller_webrtc_session(
                                     });
                                 request_ui_repaint(&shared);
                             }
+                            ControlMessage::GamingChannelAccept {
+                                udp_port,
+                                pubkey_sec1_b64,
+                                selected_codec,
+                                accepted_fps,
+                                accepted,
+                            } => {
+                                if accepted {
+                                    if let Some(offer_state) = pending_offer.take() {
+                                        if let Some(chan) = complete_ctrl_gaming_accept(
+                                            &shared,
+                                            offer_state,
+                                            &sas_code,
+                                            udp_port,
+                                            &pubkey_sec1_b64,
+                                            selected_codec,
+                                            accepted_fps,
+                                            None,
+                                        ) {
+                                            udp_channel = Some(chan);
+                                        }
+                                    }
+                                } else {
+                                    pending_offer = None;
+                                }
+                            }
                             ControlMessage::Disconnect { reason } => {
                                 disconnect_reason = Some(format!("Host ended session: {reason}"));
                             }
                             _ => {}
                         },
                         RtcSessionEvent::MediaFrame(media) => {
-                            let codec = media.header.codec;
-                            let rot_deg = media.header.rotation_deg();
-                            if let Ok(Some(decoded)) = decoder.decode(&media) {
-                                frame_seq += 1;
-                                fps_frames += 1;
-                                let w = decoded.width;
-                                let h = decoded.height;
-                                *shared.latest_frame.lock().unwrap() =
-                                    Some(Arc::new(DecodedRemoteFrame {
-                                        seq: frame_seq,
-                                        width: w,
-                                        height: h,
-                                        rotation_deg: rot_deg,
-                                        codec,
-                                        rgba: decoded.rgba,
-                                    }));
-
-                                let elapsed = fps_window_start.elapsed().as_secs_f32();
-                                if elapsed >= 0.8 {
-                                    let fps = fps_frames as f32 / elapsed;
-                                    let mut c = shared.controller.lock().unwrap();
-                                    c.fps = fps;
-                                    c.resolution = (w, h);
-                                    c.codec_label = codec_display_name(codec).into();
-                                    fps_frames = 0;
-                                    fps_window_start = Instant::now();
-                                } else {
-                                    let mut c = shared.controller.lock().unwrap();
-                                    if c.resolution != (w, h) {
-                                        c.resolution = (w, h);
-                                    }
-                                    if c.codec_label.is_empty() {
-                                        c.codec_label = codec_display_name(codec).into();
-                                    }
-                                }
-                                request_ui_repaint(&shared);
-                            }
+                            byte_accum += media.payload.len();
+                            deliver_controller_encoded_frame(
+                                &shared,
+                                &mut decoder,
+                                &mut frame_seq,
+                                &mut fps_frames,
+                                &mut fps_window_start,
+                                &mut byte_accum,
+                                media.header.codec,
+                                media.header.rotation_deg(),
+                                media.header.width,
+                                media.header.height,
+                                &media.payload,
+                            );
                         }
                         RtcSessionEvent::Disconnected => {
                             disconnect_reason = Some("WebRTC session disconnected".into());
@@ -3157,7 +4505,12 @@ fn drive_controller_webrtc_session(
         thread::sleep(Duration::from_millis(1));
     }
 
+    *shared.ctrl_udp_input_tx.lock().unwrap() = None;
+    if let Some(mut ch) = udp_channel.take() {
+        ch.shutdown();
+    }
     rtc.disconnect();
+    update_lan_discovery_pause(&shared);
 }
 
 fn set_controller_failure(
@@ -3615,6 +4968,8 @@ fn now_unix_ms() -> u64 {
 pub fn codec_display_name(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::H264 => "H.264",
+        VideoCodec::Hevc => "HEVC",
+        VideoCodec::Av1 => "AV1",
         VideoCodec::Jpeg => "JPEG",
         VideoCodec::Rgba => "RGBA",
     }

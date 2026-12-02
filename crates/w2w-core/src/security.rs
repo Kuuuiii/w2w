@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -45,9 +47,19 @@ pub enum ConsentState {
 ///    with matching `session_id` and 4-digit `sas_code`.
 /// 3. Media frame emission (`authorize_media_send`) and input injection (`authorize_input_event`)
 ///    are only permitted while in [`ConsentState::Approved`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct HostConsentGuard {
     state: ConsentState,
+    authorized_fast: Arc<AtomicBool>,
+}
+
+impl Clone for HostConsentGuard {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            authorized_fast: Arc::new(AtomicBool::new(self.can_send_media())),
+        }
+    }
 }
 
 impl Default for HostConsentGuard {
@@ -61,7 +73,18 @@ impl HostConsentGuard {
     pub fn new() -> Self {
         Self {
             state: ConsentState::Idle,
+            authorized_fast: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Lock-free authorization check for hot-path 1000Hz Gaming Mode input injection.
+    pub fn is_authorized_fast(&self) -> bool {
+        self.authorized_fast.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared handle to the lock-free authorization atomic updated on every state change.
+    pub fn authorized_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.authorized_fast)
     }
 
     /// Inspect current consent state.
@@ -94,6 +117,7 @@ impl HostConsentGuard {
             | ConsentState::Rejected { .. }
             | ConsentState::Disconnected { .. } => {
                 self.state = ConsentState::ListeningForRequest;
+                self.authorized_fast.store(false, Ordering::Release);
                 Ok(())
             }
             ConsentState::ListeningForRequest => Ok(()),
@@ -148,6 +172,7 @@ impl HostConsentGuard {
         self.state = ConsentState::AwaitingUserConfirm {
             request: request.clone(),
         };
+        self.authorized_fast.store(false, Ordering::Release);
         Ok(request)
     }
 
@@ -178,6 +203,7 @@ impl HostConsentGuard {
             controller_name: pending.controller_name,
             sas_code: pending.sas_code,
         };
+        self.authorized_fast.store(true, Ordering::Release);
 
         Ok(ControlMessage::AuthDecision {
             accepted: true,
@@ -192,6 +218,7 @@ impl HostConsentGuard {
         self.state = ConsentState::Rejected {
             reason: reason_str.clone(),
         };
+        self.authorized_fast.store(false, Ordering::Release);
         ControlMessage::AuthDecision {
             accepted: false,
             reason: Some(reason_str),
@@ -204,11 +231,13 @@ impl HostConsentGuard {
         self.state = ConsentState::Disconnected {
             reason: reason.into(),
         };
+        self.authorized_fast.store(false, Ordering::Release);
     }
 
     /// Return guard back to [`ConsentState::Idle`] after sockets are closed.
     pub fn reset_to_idle(&mut self) {
         self.state = ConsentState::Idle;
+        self.authorized_fast.store(false, Ordering::Release);
     }
 
     /// Gatekeeper called before encoding/transmitting any screen frame.

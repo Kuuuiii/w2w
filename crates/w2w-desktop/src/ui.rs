@@ -357,9 +357,13 @@ impl eframe::App for W2wDesktopApp {
         }
 
         // Decoded video frames and session transitions immediately invoke `ctx.request_repaint()`
-        // from background threads (zero 16ms polling lag); keep a lightweight 120ms safety timer
-        // for discovery peer updates and HUD telemetry refresh.
-        ctx.request_repaint_after(Duration::from_millis(120));
+        // from background threads (zero 16ms polling lag). When the dedicated Windows D3D11 240Hz
+        // fullscreen viewer is active, suspend egui repainting to preserve 100% GPU/CPU headroom.
+        if !ctrl.d3d11_viewer_active {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         // 1. NON-HIDEABLE PERSISTENT RED STATUS BAR WHILE HOSTING/SHARING SCREEN
         if host.phase == HostPhase::Sharing {
@@ -383,16 +387,21 @@ impl eframe::App for W2wDesktopApp {
                             .as_deref()
                             .unwrap_or_else(|| lang.remote_controller_fallback());
                         let sas = host.active_sas_code.as_deref().unwrap_or("----");
+                        let mode_tag = lang.gaming_mode_badge(host.gaming_mode);
+                        let link_tag = if host.udp_active { "UDP" } else { "TCP" };
+                        let mbps = host.bitrate_kbps / 1000.0;
+                        let loss_pct = host.loss_permille as f32 / 10.0;
                         ui.label(
                             RichText::new(format!(
-                                "{}: {peer_name}  |  {}: {sas}  |  {}x{}  |  {:.1} fps  |  {:.0} kbps ({} / {})",
+                                "{}: {peer_name}  |  {}: {sas}  |  {mode_tag} · {link_tag} · {}  |  {}x{} @ {:.1} fps  |  {:.1} Mbps  |  Loss {:.1}% ({})",
                                 lang.banner_peer_label(),
                                 lang.sas_label(),
+                                host.codec_label,
                                 host.resolution.0,
                                 host.resolution.1,
                                 host.fps,
-                                host.bitrate_kbps,
-                                host.codec_label,
+                                mbps,
+                                loss_pct,
                                 host.capture_backend
                             ))
                             .color(Color32::from_rgb(254, 226, 226)),
@@ -1045,7 +1054,7 @@ impl W2wDesktopApp {
                 );
                 ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(lang.label_video_codec());
                     if is_h264_compiled() {
                         if ui
@@ -1062,6 +1071,17 @@ impl W2wDesktopApp {
                     {
                         self.prefer_h264 = false;
                         self.engine.set_prefer_h264(false);
+                    }
+                    ui.separator();
+                    let mut gaming_on = self.engine.gaming_mode();
+                    if ui
+                        .checkbox(&mut gaming_on, lang.gaming_mode_toggle())
+                        .changed()
+                    {
+                        self.engine.set_gaming_mode(gaming_on);
+                    }
+                    if !host.hw_pipeline_label.is_empty() {
+                        badge(ui, &host.hw_pipeline_label, Color32::from_rgb(21, 128, 61));
                     }
                 });
 
@@ -1391,7 +1411,9 @@ impl W2wDesktopApp {
                         badge(ui, p.as_str(), Color32::from_rgb(51, 65, 85));
                     }
 
-                    // Live HUD telemetry pill (FPS | RTT ms | codec / transport)
+                    // Live HUD telemetry pill (Gaming/Std · UDP/TCP · Codec · FPS · RTT ms · Mbps · Loss %)
+                    let mode_tag = lang.gaming_mode_badge(ctrl.gaming_mode);
+                    let link_tag = if ctrl.udp_active { "UDP" } else { "TCP" };
                     let rtt_text = ctrl
                         .rtt_ms
                         .map(|ms| format!("{ms} ms"))
@@ -1401,9 +1423,11 @@ impl W2wDesktopApp {
                     } else {
                         ctrl.codec_label.as_str()
                     };
+                    let mbps = ctrl.bitrate_kbps / 1000.0;
+                    let loss_pct = ctrl.loss_permille as f32 / 10.0;
                     let telemetry = format!(
-                        "{:.1} FPS · RTT {rtt_text} · {}x{} · {codec_txt} · {}",
-                        ctrl.fps, ctrl.resolution.0, ctrl.resolution.1, ctrl.transport_label
+                        "{mode_tag} · {link_tag} · {codec_txt} · {:.1} FPS · RTT {rtt_text} · {:.1} Mbps · Loss {:.1}% · {}x{}",
+                        ctrl.fps, mbps, loss_pct, ctrl.resolution.0, ctrl.resolution.1
                     );
                     egui::Frame::none()
                         .fill(Color32::from_rgb(15, 23, 42))
@@ -1418,6 +1442,46 @@ impl W2wDesktopApp {
                                     .color(Color32::from_rgb(186, 230, 253)),
                             );
                         });
+
+                    ui.separator();
+
+                    // Gaming Mode (1080p 240Hz) toggle & Windows Fullscreen D3D11 240Hz launcher
+                    let mut gaming_on = self.engine.gaming_mode();
+                    if ui
+                        .toggle_value(&mut gaming_on, lang.gaming_mode_toggle())
+                        .changed()
+                    {
+                        self.engine.set_gaming_mode(gaming_on);
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        if ctrl.d3d11_viewer_active {
+                            if ui.small_button(lang.btn_close_d3d11()).clicked() {
+                                self.engine.close_d3d11_gaming_viewer();
+                            }
+                        } else {
+                            let d3d_btn = egui::Button::new(
+                                RichText::new(lang.btn_fullscreen_d3d11())
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(21, 128, 61));
+                            if ui.add(d3d_btn).clicked() {
+                                if !self.engine.gaming_mode() {
+                                    self.engine.set_gaming_mode(true);
+                                }
+                                if let Err(err) = self.engine.open_d3d11_gaming_viewer() {
+                                    log_error("gpu_win", format!("Open D3D11 viewer failed: {err}"));
+                                }
+                            }
+                        }
+                        ui.label(
+                            RichText::new(lang.pointer_lock_hint())
+                                .size(11.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
 
                     ui.separator();
 

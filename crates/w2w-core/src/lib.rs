@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod error;
 #[cfg(feature = "android-jni")]
 pub mod ffi;
+pub mod gaming_udp;
 pub mod rtc;
 pub mod security;
 
@@ -16,11 +17,20 @@ pub use direct_signal::{DirectSignalClient, DirectSignalHost, OfflineSignalExcha
 pub use discovery::{
     build_binding_request, build_binding_response, classify_interface_ip, classify_nat,
     compute_directed_broadcast_v4, is_cgnat_overlay_v4, is_lan_broadcast_candidate,
-    is_overlay_interface_name, is_tailscale_ipv6, parse_binding_response, AddressKind,
-    DiscoveredPeer, LanDiscoverer, LocalInterfaceInfo, OverlayScanner, StunClient, StunProbeReport,
-    DEFAULT_PEER_TTL, DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
+    is_overlay_interface_name, is_tailscale_ipv6, parse_binding_response, start_lan_discovery,
+    start_lan_discovery_with_pause, AddressKind, DiscoveredPeer, LanDiscoverer,
+    LocalInterfaceInfo, OverlayScanner, StunClient, StunProbeReport, DEFAULT_PEER_TTL,
+    DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
 };
 pub use error::CoreError;
+pub use gaming_udp::{
+    decode_pubkey_sec1_b64, derive_gaming_keys, handle_probe_ping, probe_udp_peer, CcDecision,
+    CompletedFrameMeta, DelayGradientCC, FecStripeBuilder, GamingCipher, GamingKeypair,
+    GamingSessionKeys, GamingUdpSocket, HighResPacer, ReassemblyAction, RetransmitFrameMeta,
+    UdpMediaReassembler, UdpRetransmitRing, DEFAULT_RETRANSMIT_SLOT_CAPACITY,
+    DEFAULT_SLOT_CAPACITY, GAMING_UDP_SOCKET_BUF_BYTES, MAX_PARITY_SHARDS, MAX_SHARDS_PER_FRAME,
+    NACK_RTT_THRESHOLD_US, REASSEMBLER_SLOTS, RETRANSMIT_RING_SLOTS,
+};
 pub use rtc::{
     RtcRole, RtcSessionEvent, W2wRtcSession, CONTROL_CHANNEL_LABEL, MAX_DC_CHUNK_PAYLOAD,
     MAX_MEDIA_QUEUE_CHUNKS, MEDIA_CHANNEL_LABEL,
@@ -95,6 +105,91 @@ mod tests {
         guard.disconnect("user clicked stop");
         assert!(!guard.can_send_media());
         assert!(guard.authorize_input_event(&click).is_err());
+    }
+
+    #[test]
+    fn host_consent_guard_lock_free_authorized_flag_tracks_all_transitions() {
+        use std::sync::atomic::Ordering;
+
+        let mut guard = HostConsentGuard::new();
+        let fast_flag = guard.authorized_flag();
+        assert!(!guard.is_authorized_fast());
+        assert!(!fast_flag.load(Ordering::Acquire));
+
+        guard.arm_listening().unwrap();
+        assert!(!fast_flag.load(Ordering::Acquire));
+
+        guard
+            .submit_remote_request("s-fast", "Gamer", Platform::Windows, "1357")
+            .unwrap();
+        assert!(!fast_flag.load(Ordering::Acquire));
+
+        guard.confirm_by_local_user("s-fast", "1357").unwrap();
+        assert!(guard.is_authorized_fast());
+        assert!(fast_flag.load(Ordering::Acquire));
+
+        guard.disconnect("session ended");
+        assert!(!guard.is_authorized_fast());
+        assert!(!fast_flag.load(Ordering::Acquire));
+
+        // Rejection path also stays false
+        guard.arm_listening().unwrap();
+        guard
+            .submit_remote_request("s-fast-2", "Gamer", Platform::Android, "2468")
+            .unwrap();
+        let _ = guard.reject_by_local_user("declined");
+        assert!(!guard.is_authorized_fast());
+        assert!(!fast_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn lan_discoverer_pause_suspends_beacons_and_polling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let paused = Arc::new(AtomicBool::new(true));
+        let mut receiver = LanDiscoverer::bind_port(0, "dev-recv-pause")
+            .unwrap()
+            .with_pause_flag(Arc::clone(&paused));
+        let sender = LanDiscoverer::bind_port(0, "dev-send-pause").unwrap();
+        let target: SocketAddr = format!("127.0.0.1:{}", receiver.local_port())
+            .parse()
+            .unwrap();
+
+        let beacon = LanBeacon::new(
+            "dev-send-pause",
+            "GamingHost",
+            Platform::Windows,
+            49111,
+            true,
+            vec![],
+        );
+        sender.send_beacon_to(&beacon, target).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        // While paused, poll_incoming does zero socket work and returns 0
+        assert!(receiver.is_paused());
+        assert_eq!(receiver.poll_incoming().unwrap(), 0);
+        assert!(receiver.peers().is_empty());
+
+        // Resume -> pending beacon is drained immediately
+        paused.store(false, Ordering::Relaxed);
+        assert_eq!(receiver.poll_incoming().unwrap(), 1);
+        assert_eq!(receiver.peers().len(), 1);
+
+        // Background worker start_lan_discovery_with_pause stops cleanly
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_paused = Arc::new(AtomicBool::new(true));
+        let worker = start_lan_discovery_with_pause(
+            receiver,
+            || None,
+            |_peers| {},
+            Arc::clone(&stop),
+            Arc::clone(&bg_paused),
+        );
+        thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
     }
 
     #[test]

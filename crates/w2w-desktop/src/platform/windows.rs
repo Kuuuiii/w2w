@@ -7,20 +7,23 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use w2w_proto::{AndroidNavButton, PointerAction};
+use w2w_proto::{
+    hid_usage_to_win_scancode, AndroidNavButton, GamingInputPacket, KeyState6Kro, PointerAction,
+};
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplaySettingsW,
+    GdiFlush, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW,
+    DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_LEFT,
-    VK_LWIN, VK_MENU, VK_SHIFT, VK_TAB,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -976,12 +979,18 @@ impl ScreenCapturer for WinScreenCapturer {
 // Win32 SendInput Mouse & Keyboard Injector
 // =============================================================================
 
-/// Win32 `SendInput`-based mouse and keyboard injector.
-pub struct WinInputInjector;
+/// Win32 `SendInput`-based mouse and keyboard injector with zero-allocation Gaming Mode fast path.
+pub struct WinInputInjector {
+    key_state: KeyState6Kro,
+    held_modifiers: u8,
+}
 
 impl WinInputInjector {
     pub fn new() -> Self {
-        Self
+        Self {
+            key_state: KeyState6Kro::new(),
+            held_modifiers: 0,
+        }
     }
 
     fn send_inputs(inputs: &[INPUT]) -> Result<(), PlatformError> {
@@ -1033,6 +1042,212 @@ impl WinInputInjector {
                 },
             },
         }
+    }
+
+    fn scancode_input(scancode: u16, extended: bool, pressed: bool) -> INPUT {
+        let mut flags = KEYEVENTF_SCANCODE;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scancode,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    /// Build a zero-allocation stack batch of Win32 `INPUT` records for a binary Gaming Mode packet.
+    /// Returns the number of populated entries in `out[..len]`.
+    pub(crate) fn build_gaming_input_batch(
+        &mut self,
+        pkt: &GamingInputPacket,
+        out: &mut [INPUT; 16],
+    ) -> usize {
+        let mut len = 0usize;
+        let mut push = |inp: INPUT| {
+            if len < out.len() {
+                out[len] = inp;
+                len += 1;
+            }
+        };
+
+        match *pkt {
+            GamingInputPacket::MouseRel {
+                dx,
+                dy,
+                buttons_mask,
+                changed_mask,
+                wheel_v,
+                wheel_h,
+                ..
+            } => {
+                // Relative raw delta (NO MOUSEEVENTF_ABSOLUTE -> native 3D FPS camera look!)
+                if dx != 0 || dy != 0 {
+                    push(Self::mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE));
+                }
+                if (changed_mask & (1 << 0)) != 0 {
+                    let f = if (buttons_mask & (1 << 0)) != 0 {
+                        MOUSEEVENTF_LEFTDOWN
+                    } else {
+                        MOUSEEVENTF_LEFTUP
+                    };
+                    push(Self::mouse_input(0, 0, 0, f));
+                }
+                if (changed_mask & (1 << 1)) != 0 {
+                    let f = if (buttons_mask & (1 << 1)) != 0 {
+                        MOUSEEVENTF_RIGHTDOWN
+                    } else {
+                        MOUSEEVENTF_RIGHTUP
+                    };
+                    push(Self::mouse_input(0, 0, 0, f));
+                }
+                if (changed_mask & (1 << 2)) != 0 {
+                    let f = if (buttons_mask & (1 << 2)) != 0 {
+                        MOUSEEVENTF_MIDDLEDOWN
+                    } else {
+                        MOUSEEVENTF_MIDDLEUP
+                    };
+                    push(Self::mouse_input(0, 0, 0, f));
+                }
+                if (changed_mask & (1 << 3)) != 0 {
+                    let f = if (buttons_mask & (1 << 3)) != 0 {
+                        MOUSEEVENTF_XDOWN
+                    } else {
+                        MOUSEEVENTF_XUP
+                    };
+                    push(Self::mouse_input(0, 0, 0x0001, f));
+                }
+                if (changed_mask & (1 << 4)) != 0 {
+                    let f = if (buttons_mask & (1 << 4)) != 0 {
+                        MOUSEEVENTF_XDOWN
+                    } else {
+                        MOUSEEVENTF_XUP
+                    };
+                    push(Self::mouse_input(0, 0, 0x0002, f));
+                }
+                if wheel_v != 0 {
+                    push(Self::mouse_input(0, 0, wheel_v as i32 as u32, MOUSEEVENTF_WHEEL));
+                }
+                if wheel_h != 0 {
+                    push(Self::mouse_input(0, 0, wheel_h as i32 as u32, MOUSEEVENTF_HWHEEL));
+                }
+            }
+            GamingInputPacket::MouseAbs {
+                x_u16,
+                y_u16,
+                action,
+                button,
+                wheel_v,
+                ..
+            } => {
+                let x = x_u16 as f32 / 65535.0;
+                let y = y_u16 as f32 / 65535.0;
+                let (pw, ph) = primary_screen_size();
+                let (vx, vy, vw, vh) = virtual_screen_rect();
+                let abs_x = if vw > 1 {
+                    let px = (x * (pw.max(1) - 1) as f32) - vx as f32;
+                    ((px / (vw - 1) as f32).clamp(0.0, 1.0) * 65535.0).round() as i32
+                } else {
+                    x_u16 as i32
+                };
+                let abs_y = if vh > 1 {
+                    let py = (y * (ph.max(1) - 1) as f32) - vy as f32;
+                    ((py / (vh - 1) as f32).clamp(0.0, 1.0) * 65535.0).round() as i32
+                } else {
+                    y_u16 as i32
+                };
+                let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                push(Self::mouse_input(abs_x, abs_y, 0, move_flags));
+                match action {
+                    1 => {
+                        let f = match button {
+                            1 => MOUSEEVENTF_RIGHTDOWN,
+                            2 => MOUSEEVENTF_MIDDLEDOWN,
+                            _ => MOUSEEVENTF_LEFTDOWN,
+                        };
+                        push(Self::mouse_input(abs_x, abs_y, 0, f));
+                    }
+                    2 => {
+                        let f = match button {
+                            1 => MOUSEEVENTF_RIGHTUP,
+                            2 => MOUSEEVENTF_MIDDLEUP,
+                            _ => MOUSEEVENTF_LEFTUP,
+                        };
+                        push(Self::mouse_input(abs_x, abs_y, 0, f));
+                    }
+                    3 if wheel_v != 0 => {
+                        push(Self::mouse_input(
+                            abs_x,
+                            abs_y,
+                            wheel_v as i32 as u32,
+                            MOUSEEVENTF_WHEEL,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            GamingInputPacket::KeyScan {
+                hid_usage,
+                pressed,
+                modifiers,
+                active_count,
+                active_keys,
+                ..
+            } => {
+                // Reconcile 6-KRO active non-modifier keys (self-heals dropped UDP key-up packets!).
+                let delta = self.key_state.reconcile(active_count, &active_keys);
+                let mut emitted_primary = false;
+                for ch in delta.as_slice() {
+                    if ch.hid_usage == hid_usage {
+                        emitted_primary = true;
+                    }
+                    let (sc, ext) = hid_usage_to_win_scancode(ch.hid_usage);
+                    if sc != 0 {
+                        push(Self::scancode_input(sc, ext, ch.pressed));
+                    }
+                }
+                // Handle modifier keys (HID 0xE0..=0xE7) or primary key if not in 6-KRO delta.
+                if !emitted_primary && hid_usage != 0 {
+                    let (sc, ext) = hid_usage_to_win_scancode(hid_usage);
+                    if sc != 0 {
+                        push(Self::scancode_input(sc, ext, pressed));
+                    }
+                }
+                // Reconcile modifier bitmask changes if a modifier key-up packet was lost.
+                let mod_diff = self.held_modifiers ^ modifiers;
+                if mod_diff != 0 && !(0xE0..=0xE7).contains(&hid_usage) {
+                    let pairs = [
+                        (MOD_SHIFT, 0xE1u8),
+                        (MOD_CTRL, 0xE0u8),
+                        (MOD_ALT, 0xE2u8),
+                        (MOD_META, 0xE3u8),
+                    ];
+                    for (bit, mod_hid) in pairs {
+                        if (mod_diff & bit) != 0 {
+                            let down = (modifiers & bit) != 0;
+                            let (sc, ext) = hid_usage_to_win_scancode(mod_hid);
+                            if sc != 0 {
+                                push(Self::scancode_input(sc, ext, down));
+                            }
+                        }
+                    }
+                }
+                self.held_modifiers = modifiers;
+            }
+            GamingInputPacket::GamepadState { .. } => {}
+        }
+
+        len
     }
 }
 
@@ -1178,9 +1393,64 @@ impl InputInjector for WinInputInjector {
         Self::send_inputs(&batch)
     }
 
+    fn inject_gaming_input(&mut self, pkt: &GamingInputPacket) -> Result<(), PlatformError> {
+        // Zero-allocation stack batch (`[INPUT; 16]`) for 1000Hz Gaming Mode input injection.
+        let mut stack_buf: [INPUT; 16] = unsafe { std::mem::zeroed() };
+        let count = self.build_gaming_input_batch(pkt, &mut stack_buf);
+        if count == 0 {
+            return Ok(());
+        }
+        Self::send_inputs(&stack_buf[..count])
+    }
+
     fn backend_name(&self) -> &'static str {
         "win32-sendinput"
     }
+}
+
+/// Elevate the current Windows thread priority for Gaming Mode workers.
+pub fn set_gaming_thread_priority(is_input: bool) {
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+    }
+
+    let prio = if is_input {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
+/// Query primary monitor `(width, height, refresh_hz)` via `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`.
+pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+            let w = dm.dmPelsWidth.clamp(320, u16::MAX as u32) as u16;
+            let h = dm.dmPelsHeight.clamp(240, u16::MAX as u32) as u16;
+            let hz = if dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 1000 {
+                dm.dmDisplayFrequency as u16
+            } else {
+                60
+            };
+            return (w, h, hz);
+        }
+    }
+    let (w, h) = primary_screen_size();
+    (
+        w.clamp(320, u16::MAX as i32) as u16,
+        h.clamp(240, u16::MAX as i32) as u16,
+        60,
+    )
 }
 
 fn primary_screen_size() -> (i32, i32) {
@@ -1195,5 +1465,107 @@ fn virtual_screen_rect() -> (i32, i32, i32, i32) {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_gaming_input_zero_alloc_batch_mouse_rel_and_6kro_keyscan() {
+        let mut inj = WinInputInjector::new();
+        let mut buf: [INPUT; 16] = unsafe { std::mem::zeroed() };
+
+        // 1. Relative mouse move + Left button down + wheel
+        let pkt = GamingInputPacket::MouseRel {
+            input_seq: 1,
+            ts_us_low: 100,
+            dx: -15,
+            dy: 22,
+            buttons_mask: 0x01,
+            changed_mask: 0x01,
+            wheel_v: 120,
+            wheel_h: 0,
+        };
+        let n = inj.build_gaming_input_batch(&pkt, &mut buf);
+        assert_eq!(n, 3);
+        unsafe {
+            assert_eq!(buf[0].r#type, INPUT_MOUSE);
+            assert_eq!(buf[0].Anonymous.mi.dx, -15);
+            assert_eq!(buf[0].Anonymous.mi.dy, 22);
+            assert_eq!(buf[0].Anonymous.mi.dwFlags, MOUSEEVENTF_MOVE);
+            assert_eq!(buf[1].Anonymous.mi.dwFlags, MOUSEEVENTF_LEFTDOWN);
+            assert_eq!(buf[2].Anonymous.mi.dwFlags, MOUSEEVENTF_WHEEL);
+            assert_eq!(buf[2].Anonymous.mi.mouseData as i32, 120);
+        }
+
+        // 2. KeyScan press W (HID 0x1A -> scancode 0x11) + Space (HID 0x2C -> scancode 0x39)
+        let k_down = GamingInputPacket::KeyScan {
+            input_seq: 2,
+            ts_us_low: 200,
+            hid_usage: 0x1A,
+            pressed: true,
+            modifiers: 0,
+            active_count: 2,
+            active_keys: [0x1A, 0x2C, 0, 0, 0, 0],
+        };
+        let kn = inj.build_gaming_input_batch(&k_down, &mut buf);
+        assert_eq!(kn, 2);
+        unsafe {
+            assert_eq!(buf[0].r#type, INPUT_KEYBOARD);
+            assert_eq!(buf[0].Anonymous.ki.wScan, 0x11);
+            assert_eq!(buf[0].Anonymous.ki.dwFlags, KEYEVENTF_SCANCODE);
+            assert_eq!(buf[1].Anonymous.ki.wScan, 0x39);
+            assert_eq!(buf[1].Anonymous.ki.dwFlags, KEYEVENTF_SCANCODE);
+        }
+
+        // 3. Simulate lost Space-up packet: next snapshot only has W active -> Space auto-released!
+        let k_heal = GamingInputPacket::KeyScan {
+            input_seq: 3,
+            ts_us_low: 300,
+            hid_usage: 0x1A,
+            pressed: true,
+            modifiers: 0,
+            active_count: 1,
+            active_keys: [0x1A, 0, 0, 0, 0, 0],
+        };
+        let hn = inj.build_gaming_input_batch(&k_heal, &mut buf);
+        assert!(hn >= 1);
+        unsafe {
+            assert_eq!(buf[0].Anonymous.ki.wScan, 0x39);
+            assert_eq!(
+                buf[0].Anonymous.ki.dwFlags,
+                KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
+            );
+        }
+
+        // 4. Extended key (RightArrow HID 0x4F -> scancode 0x4D, extended=true)
+        let k_ext = GamingInputPacket::KeyScan {
+            input_seq: 4,
+            ts_us_low: 400,
+            hid_usage: 0x4F,
+            pressed: true,
+            modifiers: 0,
+            active_count: 1,
+            active_keys: [0x4F, 0, 0, 0, 0, 0],
+        };
+        let en = inj.build_gaming_input_batch(&k_ext, &mut buf);
+        assert_eq!(en, 2); // W up + RightArrow down
+        unsafe {
+            assert_eq!(buf[1].Anonymous.ki.wScan, 0x4D);
+            assert_eq!(
+                buf[1].Anonymous.ki.dwFlags,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
+            );
+        }
+    }
+
+    #[test]
+    fn detect_windows_display_capabilities_returns_valid_mode() {
+        let (w, h, hz) = detect_local_display_capabilities();
+        assert!(w >= 320);
+        assert!(h >= 240);
+        assert!(hz >= 24);
     }
 }

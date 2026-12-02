@@ -1,7 +1,7 @@
 //! Cross-platform screen capture and input injection abstractions for Windows, Linux, and macOS.
 
 use thiserror::Error;
-use w2w_proto::{AndroidNavButton, PointerAction};
+use w2w_proto::{hid_usage_to_win_vk, AndroidNavButton, GamingInputPacket, PointerAction};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -217,6 +217,74 @@ pub trait InputInjector: Send {
     /// Execute an Android-style navigation action mapped onto desktop shortcuts.
     fn inject_android_nav(&mut self, action: AndroidNavButton) -> Result<(), PlatformError>;
 
+    /// Inject a binary v1.1.0 Gaming Mode input packet (`W2I` UDP fast path).
+    ///
+    /// Default fallback maps `MouseAbs` and `KeyScan` onto [`Self::inject_pointer`] and
+    /// [`Self::inject_key`] for non-Windows platforms.
+    fn inject_gaming_input(&mut self, pkt: &GamingInputPacket) -> Result<(), PlatformError> {
+        match *pkt {
+            GamingInputPacket::MouseRel {
+                buttons_mask,
+                changed_mask,
+                wheel_v,
+                ..
+            } => {
+                for bit in 0..3u8 {
+                    let mask = 1u8 << bit;
+                    if (changed_mask & mask) != 0 {
+                        let action = if (buttons_mask & mask) != 0 {
+                            PointerAction::Down
+                        } else {
+                            PointerAction::Up
+                        };
+                        self.inject_pointer(action, 0.5, 0.5, bit, 0.0)?;
+                    }
+                }
+                if wheel_v != 0 {
+                    self.inject_pointer(
+                        PointerAction::Scroll,
+                        0.5,
+                        0.5,
+                        0,
+                        wheel_v as f32 / 120.0,
+                    )?;
+                }
+                Ok(())
+            }
+            GamingInputPacket::MouseAbs {
+                x_u16,
+                y_u16,
+                action,
+                button,
+                wheel_v,
+                ..
+            } => {
+                let x = (x_u16 as f32) / 65535.0;
+                let y = (y_u16 as f32) / 65535.0;
+                let act = match action {
+                    1 => PointerAction::Down,
+                    2 => PointerAction::Up,
+                    3 => PointerAction::Scroll,
+                    _ => PointerAction::Move,
+                };
+                self.inject_pointer(act, x, y, button, wheel_v as f32 / 120.0)
+            }
+            GamingInputPacket::KeyScan {
+                hid_usage,
+                pressed,
+                modifiers,
+                ..
+            } => {
+                let vk = hid_usage_to_win_vk(hid_usage) as u32;
+                if vk != 0 {
+                    self.inject_key(vk, pressed, modifiers)?;
+                }
+                Ok(())
+            }
+            GamingInputPacket::GamepadState { .. } => Ok(()),
+        }
+    }
+
     /// Human-readable backend identifier.
     fn backend_name(&self) -> &'static str;
 }
@@ -360,6 +428,41 @@ pub fn platform_host_notice() -> Option<String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
+    }
+}
+
+/// Elevate the current Gaming Mode worker thread priority on Windows:
+/// - `is_input = true`: `THREAD_PRIORITY_HIGHEST` (+2) for sub-millisecond `W2I` input receive.
+/// - `is_input = false`: `THREAD_PRIORITY_ABOVE_NORMAL` (+1) for capture/encode/tx.
+/// No-op on non-Windows platforms.
+pub fn set_gaming_thread_priority(is_input: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_gaming_thread_priority(is_input);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = is_input;
+    }
+}
+
+/// Detect the local primary display's native `(width, height, refresh_hz)`.
+pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::detect_local_display_capabilities()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect_local_display_capabilities()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_local_display_capabilities()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        (1920, 1080, 60)
     }
 }
 

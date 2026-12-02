@@ -36,6 +36,9 @@ pub enum CoreError {
 
     #[error("operation timed out: {0}")]
     Timeout(String),
+
+    #[error("crypto error: {0}")]
+    Crypto(String),
 }
 
 impl CoreError {
