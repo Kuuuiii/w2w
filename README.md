@@ -40,7 +40,7 @@ All `v1.2.0` builds, protocols, and GPU/audio pipelines were verified on the fol
 | **Windows Desktop (Live Host & Controller)** | Windows 10/11 x86_64 · Rust 1.78+ (`x86_64-pc-windows-gnu` & CI `msvc`) | **NVIDIA GeForce RTX 5060 Ti** · `1920×1080 @ 144 Hz` · DXGI 1.5 · HW H.264/HEVC MFT encoder & DXVA H.264 decoder · WASAPI Loopback & Render | Zero-copy 240 FPS GPU MFT benchmark, live WASAPI loopback/render test, headless `str0m` DTLS-SRTP self-test, 80 workspace Rust tests |
 | **Android Device (Live USB QA)** | **Android 16** (`API 36`) · JDK 17+ / Gradle · `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` | **realme RMX3888** · `1264×2780 @ 144 Hz` OLED · Qualcomm `c2.qti.hevc.decoder.low_latency` · `AudioPlaybackCapture` + Low-Latency `AudioTrack` | Release APK (`versionCode=7`, `1.2.0`) cold-boot & runtime stability, 40 unit tests (incl. bit-exact Rust↔Kotlin HKDF-SHA256 & IMA-ADPCM vectors), `lintDebug` + `lintVitalRelease` |
 | **Linux (x86_64)** | Static `x86_64-unknown-linux-musl` + CI `ubuntu-latest` (`gnu`) | X11 (`XShm`/`XTest`), Wayland (`xdg-desktop-portal` + PipeWire), `parec`/`pacat` audio | Full Release binary build + `clippy -D warnings` |
-| **macOS (Apple Silicon / Intel)** | `aarch64-apple-darwin` cross-check + CI `macos-14` | CoreGraphics / ScreenCaptureKit / `w2w.app` bundle (`Info.plist`) | Zero-warning compile check + `Info.plist` hygiene verification |
+| **macOS (Apple Silicon / Intel)** | `aarch64-apple-darwin` cross-check + CI `macos-15` | CoreGraphics / ScreenCaptureKit / `w2w.app` bundle (`Info.plist`) | Zero-warning compile check + `Info.plist` hygiene verification |
 
 **Measured Gaming Mode Pipeline (`1920×1080 → 1920×1080`, Windows x86_64 Release, RTX 5060 Ti)**:
 

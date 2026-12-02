@@ -40,7 +40,7 @@
 | **Windows 桌面端（实机主控 & 被控）** | Windows 10/11 x86_64 · Rust 1.78+（`x86_64-pc-windows-gnu` 与 CI `msvc`） | **NVIDIA GeForce RTX 5060 Ti** · `1920×1080 @ 144 Hz` · DXGI 1.5 · 硬件 H.264/HEVC MFT 编码 & DXVA H.264 解码 · WASAPI Loopback/Render | 1080p@240fps 零拷贝 GPU MFT 实测基准、本机 WASAPI 环回/播放实时音频测试、无头 `str0m` DTLS-SRTP 自测、全工作区 **80 项 Rust 单元测试**全通过 |
 | **Android 真机（USB 实机验证）** | **Android 16**（`API 36`）· JDK 17+ / Gradle · `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` | **realme RMX3888** · `1264×2780 @ 144 Hz` 高刷屏 · 高通 `c2.qti.hevc.decoder.low_latency` 硬解 · `AudioPlaybackCapture` + 低延迟 `AudioTrack` | Release APK（`versionCode=7`, `1.2.0`）真机安装冷启动零崩溃、**40 项 Kotlin 单元测试**（含 Rust↔Kotlin 逐字节一致的 HKDF-SHA256 与 IMA-ADPCM 向量）、`lintDebug` + `lintVitalRelease` 零错误 |
 | **Linux（x86_64）** | 静态 `x86_64-unknown-linux-musl` + CI `ubuntu-latest`（`gnu`） | X11（`XShm`/`XTest`）、Wayland（`xdg-desktop-portal` + PipeWire）、`parec`/`pacat` 音频 | 完整 Release 二进制交叉编译通过 + `clippy -D warnings` 零警告 |
-| **macOS（Apple Silicon / Intel）** | `aarch64-apple-darwin` 交叉检查 + CI `macos-14` | CoreGraphics / ScreenCaptureKit / `w2w.app`（完整 `Info.plist`） | 零警告编译检查 + `Info.plist` 合规卫生检查 |
+| **macOS（Apple Silicon / Intel）** | `aarch64-apple-darwin` 交叉检查 + CI `macos-15` | CoreGraphics / ScreenCaptureKit / `w2w.app`（完整 `Info.plist`） | 零警告编译检查 + `Info.plist` 合规校验 |
 
 **Gaming Mode 全链路实测基准（`1920×1080 → 1920×1080`，Windows x86_64 Release，RTX 5060 Ti）**：
 
@@ -292,7 +292,7 @@ cd android
 ./gradlew :app:assembleRelease
 ```
 
-### 卫生检查与发版打包
+### 发布前规范检查与打包
 
 ```bash
 # 检查零硬编码绝对路径、无敏感隐私文件入库、macOS Info.plist 合法性
