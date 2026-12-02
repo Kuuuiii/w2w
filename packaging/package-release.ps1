@@ -288,6 +288,14 @@ try {
         $linuxInstallSh = Join-Path $RepoRoot "packaging\linux\install.sh"
         if (Test-Path $linuxDesktopFile) { Copy-Item -Path $linuxDesktopFile -Destination (Join-Path $linuxRootFolder "w2w.desktop") -Force }
         if (Test-Path $linuxInstallSh) { Copy-Item -Path $linuxInstallSh -Destination (Join-Path $linuxRootFolder "install.sh") -Force }
+        $linuxIconsDir = Join-Path $linuxRootFolder "icons"
+        foreach ($iconName in @("w2w-icon-256.png", "w2w-icon-512.png")) {
+            $iconSrc = Join-Path $RepoRoot ("assets\icons\" + $iconName)
+            if (Test-Path $iconSrc) {
+                New-Item -ItemType Directory -Path $linuxIconsDir -Force | Out-Null
+                Copy-Item -Path $iconSrc -Destination (Join-Path $linuxIconsDir $iconName) -Force
+            }
+        }
         Copy-CommonDocs -DestDir $linuxRootFolder
 
         Assert-PrivacyClean -DirectoryPath $linuxStage -Label "linux-x86_64"
@@ -356,6 +364,10 @@ try {
         if ($macNetcheckBin) {
             Copy-Item -Path $macNetcheckBin -Destination (Join-Path $appMacOS "w2w-netcheck") -Force
         }
+        $macIcns = Join-Path $RepoRoot "assets\icons\w2w.icns"
+        if (Test-Path $macIcns) {
+            Copy-Item -Path $macIcns -Destination (Join-Path $appRes "w2w.icns") -Force
+        }
         Copy-CommonDocs -DestDir $appRes
         Copy-CommonDocs -DestDir $macStage
 
@@ -390,6 +402,10 @@ try {
         Copy-Item -Path (Join-Path $RepoRoot "packaging\macos\package-macos.sh") -Destination (Join-Path $pkgScriptsDir "package-macos.sh") -Force
         if (Test-Path (Join-Path $RepoRoot "packaging\macos\build-dmg.sh")) {
             Copy-Item -Path (Join-Path $RepoRoot "packaging\macos\build-dmg.sh") -Destination (Join-Path $pkgScriptsDir "build-dmg.sh") -Force
+        }
+        $macIcns = Join-Path $RepoRoot "assets\icons\w2w.icns"
+        if (Test-Path $macIcns) {
+            Copy-Item -Path $macIcns -Destination (Join-Path $appRes "w2w.icns") -Force
         }
         Copy-CommonDocs -DestDir $appRes
         Copy-CommonDocs -DestDir $tplRoot

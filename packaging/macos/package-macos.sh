@@ -167,7 +167,10 @@ To build the runnable macOS application on a Mac (or via GitHub Actions macos-14
 EOF
 fi
 
-# 3. 拷贝文档与许可证
+# 3. 拷贝应用图标、文档与许可证
+if [[ -f "${REPO_ROOT}/assets/icons/w2w.icns" ]]; then
+  cp "${REPO_ROOT}/assets/icons/w2w.icns" "${RESOURCES_DIR}/w2w.icns"
+fi
 for doc in README.md LICENSE-MIT LICENSE-APACHE; do
   if [[ -f "${REPO_ROOT}/${doc}" ]]; then
     cp "${REPO_ROOT}/${doc}" "${RESOURCES_DIR}/${doc}"

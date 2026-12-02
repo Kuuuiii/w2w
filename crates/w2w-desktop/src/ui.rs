@@ -13,7 +13,10 @@ use w2w_proto::{
 };
 
 use crate::codec::is_h264_compiled;
-use crate::platform::{platform_host_notice, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
+use crate::i18n::{install_cjk_fonts, load_embedded_window_icon, Language};
+#[cfg(not(target_os = "macos"))]
+use crate::platform::platform_host_notice;
+use crate::platform::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
 use crate::session::{
     ControllerPhase, DesktopEngine, HostPhase, TransportMode,
 };
@@ -28,6 +31,7 @@ enum ActiveTab {
 /// Top-level `eframe::App` state.
 pub struct W2wDesktopApp {
     engine: DesktopEngine,
+    lang: Language,
     active_tab: ActiveTab,
     manual_target: String,
     transport_mode: TransportMode,
@@ -48,10 +52,15 @@ impl W2wDesktopApp {
         preferred_port: u16,
     ) -> Self {
         apply_dark_theme(&cc.egui_ctx);
+        install_cjk_fonts(&cc.egui_ctx);
+        let lang = Language::load_or_detect();
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Title(lang.window_title().to_string()));
         let engine = DesktopEngine::new(device_name, preferred_port);
         let prefer_h264 = engine.prefer_h264();
         Self {
             engine,
+            lang,
             active_tab: ActiveTab::Connect,
             manual_target: String::new(),
             transport_mode: TransportMode::Auto,
@@ -72,6 +81,7 @@ impl eframe::App for W2wDesktopApp {
         let host = self.engine.host_snapshot();
         let ctrl = self.engine.controller_snapshot();
         let net = self.engine.network_snapshot();
+        let lang = self.lang;
 
         // Auto-switch to Viewer tab when controller transitions to Connected.
         let is_connected = ctrl.phase == ControllerPhase::Connected;
@@ -99,7 +109,7 @@ impl eframe::App for W2wDesktopApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("● SCREEN SHARING ACTIVE")
+                            RichText::new(lang.banner_sharing_active())
                                 .strong()
                                 .color(Color32::WHITE)
                                 .size(14.0),
@@ -108,11 +118,13 @@ impl eframe::App for W2wDesktopApp {
                         let peer_name = host
                             .active_peer_name
                             .as_deref()
-                            .unwrap_or("Remote Controller");
+                            .unwrap_or_else(|| lang.remote_controller_fallback());
                         let sas = host.active_sas_code.as_deref().unwrap_or("----");
                         ui.label(
                             RichText::new(format!(
-                                "Peer: {peer_name}  |  SAS: {sas}  |  {}x{}  |  {:.1} fps  |  {:.0} kbps ({})",
+                                "{}: {peer_name}  |  {}: {sas}  |  {}x{}  |  {:.1} fps  |  {:.0} kbps ({})",
+                                lang.banner_peer_label(),
+                                lang.sas_label(),
                                 host.resolution.0,
                                 host.resolution.1,
                                 host.fps,
@@ -124,7 +136,7 @@ impl eframe::App for W2wDesktopApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let disconnect_btn = egui::Button::new(
-                                RichText::new("Disconnect")
+                                RichText::new(lang.btn_disconnect())
                                     .strong()
                                     .color(Color32::from_rgb(153, 27, 27)),
                             )
@@ -155,22 +167,42 @@ impl eframe::App for W2wDesktopApp {
                             .color(Color32::from_rgb(96, 165, 250)),
                     );
                     ui.label(
-                        RichText::new("P2P Remote Desktop")
+                        RichText::new(lang.app_subtitle())
                             .size(13.0)
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
                     ui.add_space(16.0);
 
-                    tab_button(ui, &mut self.active_tab, ActiveTab::Connect, "Connect / Discover");
-                    tab_button(ui, &mut self.active_tab, ActiveTab::Host, "Host / Share Screen");
+                    tab_button(ui, &mut self.active_tab, ActiveTab::Connect, lang.tab_connect());
+                    tab_button(ui, &mut self.active_tab, ActiveTab::Host, lang.tab_host());
                     let viewer_label = if is_connected {
-                        format!("Remote Viewer ({})", ctrl.remote_name)
+                        lang.tab_viewer_with_name(&ctrl.remote_name)
                     } else {
-                        "Remote Viewer".into()
+                        lang.tab_viewer().into()
                     };
                     tab_button(ui, &mut self.active_tab, ActiveTab::Viewer, &viewer_label);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let prev_lang = self.lang;
+                        egui::ComboBox::from_id_salt("w2w_lang_combo")
+                            .width(94.0)
+                            .selected_text(self.lang.native_name())
+                            .show_ui(ui, |ui| {
+                                for candidate in Language::ALL {
+                                    ui.selectable_value(
+                                        &mut self.lang,
+                                        candidate,
+                                        candidate.native_name(),
+                                    );
+                                }
+                            });
+                        if self.lang != prev_lang {
+                            self.lang.save();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                self.lang.window_title().to_string(),
+                            ));
+                        }
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new(format!(
                                 "{} ({}) · DTLS-SRTP E2EE",
@@ -200,7 +232,7 @@ impl eframe::App for W2wDesktopApp {
         // 4. MANDATORY HOST LOCAL CONFIRMATION MODAL (4-DIGIT SAS VERIFICATION)
         if host.phase == HostPhase::AwaitingConfirm {
             if let Some(req) = &host.pending_approval {
-                egui::Window::new("Incoming Remote Assistance Request")
+                egui::Window::new(lang.modal_incoming_title())
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -209,7 +241,7 @@ impl eframe::App for W2wDesktopApp {
                     .show(ctx, |ui| {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("A remote device is requesting screen access and control.")
+                            RichText::new(lang.modal_incoming_desc())
                                 .size(14.0)
                                 .color(Color32::WHITE),
                         );
@@ -220,14 +252,14 @@ impl eframe::App for W2wDesktopApp {
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::same(12.0))
                             .show(ui, |ui| {
-                                ui.label(format!("Device: {}", req.controller_name));
-                                ui.label(format!("Platform: {}", req.controller_platform));
-                                ui.label(format!("Address: {}", req.remote_addr));
-                                ui.label(format!("Channel: {}", req.transport_label));
+                                ui.label(format!("{}: {}", lang.label_device(), req.controller_name));
+                                ui.label(format!("{}: {}", lang.label_platform(), req.controller_platform));
+                                ui.label(format!("{}: {}", lang.label_address(), req.remote_addr));
+                                ui.label(format!("{}: {}", lang.label_channel(), req.transport_label));
                                 ui.add_space(10.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("4-Digit SAS Verification Code")
+                                        RichText::new(lang.sas_code_title())
                                             .size(12.0)
                                             .color(Color32::from_rgb(148, 163, 184)),
                                     );
@@ -238,11 +270,9 @@ impl eframe::App for W2wDesktopApp {
                                             .color(Color32::from_rgb(96, 165, 250)),
                                     );
                                     ui.label(
-                                        RichText::new(
-                                            "Verify this 4-digit code matches the remote controller before accepting.",
-                                        )
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
+                                        RichText::new(lang.sas_code_hint())
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(148, 163, 184)),
                                     );
                                 });
                             });
@@ -250,7 +280,7 @@ impl eframe::App for W2wDesktopApp {
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             let reject_btn = egui::Button::new(
-                                RichText::new("Reject").strong().color(Color32::WHITE),
+                                RichText::new(lang.btn_reject()).strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(153, 27, 27))
                             .min_size(Vec2::new(140.0, 34.0));
@@ -260,7 +290,7 @@ impl eframe::App for W2wDesktopApp {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let accept_btn = egui::Button::new(
-                                    RichText::new("Accept & Share")
+                                    RichText::new(lang.btn_accept_share())
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
@@ -284,13 +314,19 @@ impl W2wDesktopApp {
         net: &crate::session::NetworkSnapshot,
         ctrl: &crate::session::ControllerSnapshot,
     ) {
+        let lang = self.lang;
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Active status banner if connecting or awaiting approval
             if ctrl.phase != ControllerPhase::Disconnected {
                 card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let status_line = lang.localized_controller_status(
+                            &ctrl.phase,
+                            &ctrl.remote_name,
+                            &ctrl.status_text,
+                        );
                         ui.label(
-                            RichText::new(&ctrl.status_text)
+                            RichText::new(status_line)
                                 .strong()
                                 .color(Color32::from_rgb(96, 165, 250)),
                         );
@@ -298,16 +334,16 @@ impl W2wDesktopApp {
                             ui.add_space(10.0);
                             badge(
                                 ui,
-                                &format!("SAS: {}", ctrl.sas_code),
+                                &format!("{}: {}", lang.sas_label(), ctrl.sas_code),
                                 Color32::from_rgb(30, 58, 138),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Cancel / Disconnect").clicked() {
+                            if ui.button(lang.btn_cancel_disconnect()).clicked() {
                                 self.engine.disconnect_controller("user_cancelled");
                             }
                             if ctrl.phase == ControllerPhase::Connected
-                                && ui.button("Open Viewer").clicked()
+                                && ui.button(lang.btn_open_viewer()).clicked()
                             {
                                 self.active_tab = ActiveTab::Viewer;
                             }
@@ -321,33 +357,29 @@ impl W2wDesktopApp {
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Nearby Devices (LAN / Overlay Auto-Discovery)")
+                        RichText::new(lang.section_nearby_devices())
                             .strong()
                             .size(15.0)
                             .color(Color32::WHITE),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("transport_mode_combo")
-                            .selected_text(match self.transport_mode {
-                                TransportMode::Auto => "Transport: Auto",
-                                TransportMode::WebRtc => "Transport: WebRTC (E2EE)",
-                                TransportMode::DirectStream => "Transport: Direct Stream (Android)",
-                            })
+                            .selected_text(lang.transport_selected(self.transport_mode))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.transport_mode,
                                     TransportMode::Auto,
-                                    "Auto (WebRTC Desktop / Direct Android)",
+                                    lang.transport_option(TransportMode::Auto),
                                 );
                                 ui.selectable_value(
                                     &mut self.transport_mode,
                                     TransportMode::WebRtc,
-                                    "WebRTC (DTLS-SRTP)",
+                                    lang.transport_option(TransportMode::WebRtc),
                                 );
                                 ui.selectable_value(
                                     &mut self.transport_mode,
                                     TransportMode::DirectStream,
-                                    "Direct Stream (Android P2P)",
+                                    lang.transport_option(TransportMode::DirectStream),
                                 );
                             });
                     });
@@ -356,10 +388,8 @@ impl W2wDesktopApp {
 
                 if net.peers.is_empty() {
                     ui.label(
-                        RichText::new(
-                            "Listening on UDP 47820 for nearby w2w devices. Enable Hosting on the target device to connect with one click.",
-                        )
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        RichText::new(lang.nearby_empty_hint())
+                            .color(Color32::from_rgb(148, 163, 184)),
                     );
                 } else {
                     for peer in &net.peers {
@@ -402,9 +432,9 @@ impl W2wDesktopApp {
                                             let enabled = peer.beacon.host_ready
                                                 && peer.beacon.signal_port > 0;
                                             let label = if enabled {
-                                                "Connect"
+                                                lang.btn_connect()
                                             } else {
-                                                "Host Off"
+                                                lang.btn_host_off()
                                             };
                                             if ui
                                                 .add_enabled(enabled, egui::Button::new(label))
@@ -426,7 +456,7 @@ impl W2wDesktopApp {
             // Section 2: Manual Direct IP:Port Connect
             card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Direct IP:Port Connection (LAN / Overlay / IPv6)")
+                    RichText::new(lang.section_direct_ip())
                         .strong()
                         .size(15.0)
                         .color(Color32::WHITE),
@@ -435,10 +465,12 @@ impl W2wDesktopApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.manual_target)
-                            .hint_text("e.g. 192.168.1.25:47821 or 100.64.0.10:47821")
+                            .hint_text(lang.direct_ip_hint())
                             .desired_width(340.0),
                     );
-                    if ui.button("Connect").clicked() && !self.manual_target.trim().is_empty() {
+                    if ui.button(lang.btn_connect()).clicked()
+                        && !self.manual_target.trim().is_empty()
+                    {
                         let target = self.manual_target.clone();
                         self.engine.connect_manual(&target, self.transport_mode);
                     }
@@ -450,26 +482,24 @@ impl W2wDesktopApp {
             // Section 3: Serverless Offline Code Exchange (w2w1:...)
             card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Serverless Offline Code Exchange (WAN / Cross-Network)")
+                    RichText::new(lang.section_offline_exchange())
                         .strong()
                         .size(15.0)
                         .color(Color32::WHITE),
                 );
                 ui.label(
-                    RichText::new(
-                        "Exchange compact w2w1: Offer/Answer codes out-of-band to establish direct DTLS-SRTP encrypted WebRTC without any relay server.",
-                    )
-                    .size(12.0)
-                    .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new(lang.offline_exchange_desc())
+                        .size(12.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
                 );
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    if ui.button("1. Generate Offer Code").clicked() {
+                    if ui.button(lang.btn_generate_offer()).clicked() {
                         self.engine.controller_generate_offline_offer();
                     }
                     if !ctrl.offline_offer_code.is_empty()
-                        && ui.button("Copy Offer Code").clicked()
+                        && ui.button(lang.btn_copy_offer()).clicked()
                     {
                         ui.ctx().copy_text(ctrl.offline_offer_code.clone());
                     }
@@ -487,7 +517,7 @@ impl W2wDesktopApp {
                 }
 
                 ui.add_space(8.0);
-                ui.label("2. Paste Host Answer Code (w2w1:...):");
+                ui.label(lang.label_paste_answer());
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.controller_answer_input)
@@ -497,7 +527,7 @@ impl W2wDesktopApp {
                     let can_apply = ctrl.phase == ControllerPhase::WaitingOfflineAnswer
                         && !self.controller_answer_input.trim().is_empty();
                     if ui
-                        .add_enabled(can_apply, egui::Button::new("Apply Answer & Connect"))
+                        .add_enabled(can_apply, egui::Button::new(lang.btn_apply_answer()))
                         .clicked()
                     {
                         let code = self.controller_answer_input.trim().to_string();
@@ -512,16 +542,16 @@ impl W2wDesktopApp {
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Network Profile & Diagnostics")
+                        RichText::new(lang.section_network_diag())
                             .strong()
                             .size(15.0)
                             .color(Color32::WHITE),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let probe_label = if net.stun_probing {
-                            "Probing NAT…"
+                            lang.btn_probing_nat()
                         } else {
-                            "Probe NAT (STUN)"
+                            lang.btn_probe_nat()
                         };
                         if ui
                             .add_enabled(!net.stun_probing, egui::Button::new(probe_label))
@@ -529,17 +559,21 @@ impl W2wDesktopApp {
                         {
                             self.engine.trigger_stun_probe();
                         }
-                        if ui.button("Refresh Interfaces").clicked() {
+                        if ui.button(lang.btn_refresh_interfaces()).clicked() {
                             self.engine.refresh_network_interfaces();
                         }
                     });
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!("Local Profile: {}", net.profile.summary()))
-                        .monospace()
-                        .size(12.5)
-                        .color(Color32::from_rgb(203, 213, 225)),
+                    RichText::new(format!(
+                        "{}: {}",
+                        lang.label_local_profile(),
+                        net.profile.summary()
+                    ))
+                    .monospace()
+                    .size(12.5)
+                    .color(Color32::from_rgb(203, 213, 225)),
                 );
 
                 ui.add_space(6.0);
@@ -547,7 +581,7 @@ impl W2wDesktopApp {
                     .last_diagnostic
                     .as_ref()
                     .unwrap_or(&net.preflight_diagnostic);
-                render_diagnostic_card(ui, diag);
+                render_diagnostic_card(ui, diag, lang);
             });
         });
     }
@@ -558,12 +592,13 @@ impl W2wDesktopApp {
         net: &crate::session::NetworkSnapshot,
         host: &crate::session::HostSnapshot,
     ) {
+        let lang = self.lang;
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Host control card
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Host / Share This Screen")
+                        RichText::new(lang.section_host_title())
                             .strong()
                             .size(16.0)
                             .color(Color32::WHITE),
@@ -571,7 +606,7 @@ impl W2wDesktopApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if host.phase == HostPhase::Idle {
                             let start_btn = egui::Button::new(
-                                RichText::new("Start Hosting")
+                                RichText::new(lang.btn_start_hosting())
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -583,7 +618,7 @@ impl W2wDesktopApp {
                             }
                         } else {
                             let stop_btn = egui::Button::new(
-                                RichText::new("Stop Hosting")
+                                RichText::new(lang.btn_stop_hosting())
                                     .strong()
                                     .color(Color32::WHITE),
                             )
@@ -597,14 +632,20 @@ impl W2wDesktopApp {
                 });
 
                 ui.add_space(6.0);
+                let host_status_line = lang.localized_host_status(
+                    &host.phase,
+                    host.listen_port,
+                    host.active_peer_name.as_deref(),
+                    &host.status_text,
+                );
                 ui.label(
-                    RichText::new(&host.status_text)
+                    RichText::new(host_status_line)
                         .color(Color32::from_rgb(203, 213, 225)),
                 );
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    ui.label("Video Codec:");
+                    ui.label(lang.label_video_codec());
                     if is_h264_compiled() {
                         if ui
                             .selectable_label(self.prefer_h264, "H.264 (OpenH264)")
@@ -615,7 +656,7 @@ impl W2wDesktopApp {
                         }
                     }
                     if ui
-                        .selectable_label(!self.prefer_h264, "JPEG Fast Frame")
+                        .selectable_label(!self.prefer_h264, lang.codec_jpeg_fast())
                         .clicked()
                     {
                         self.prefer_h264 = false;
@@ -623,7 +664,12 @@ impl W2wDesktopApp {
                     }
                 });
 
-                if let Some(notice) = platform_host_notice() {
+                #[cfg(target_os = "macos")]
+                let notice = Some(lang.macos_host_notice().to_string());
+                #[cfg(not(target_os = "macos"))]
+                let notice = platform_host_notice();
+
+                if let Some(notice) = notice {
                     ui.add_space(8.0);
                     egui::Frame::none()
                         .fill(Color32::from_rgb(49, 46, 20))
@@ -644,7 +690,7 @@ impl W2wDesktopApp {
             // Reachable local addresses card
             card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Local Reachable Addresses")
+                    RichText::new(lang.section_local_addresses())
                         .strong()
                         .size(15.0)
                         .color(Color32::WHITE),
@@ -679,14 +725,14 @@ impl W2wDesktopApp {
                                 RichText::new(format!("{}  ({})", addr_text, iface.name))
                                     .monospace(),
                             );
-                            if port > 0 && ui.small_button("Copy").clicked() {
+                            if port > 0 && ui.small_button(lang.btn_copy()).clicked() {
                                 ui.ctx().copy_text(addr_text);
                             }
                         });
                     }
                 }
                 if !shown {
-                    ui.label("No active LAN, Overlay, or Global IPv6 interface detected.");
+                    ui.label(lang.no_active_interface());
                 }
             });
 
@@ -695,20 +741,20 @@ impl W2wDesktopApp {
             // Offline Offer -> Answer card for Host
             card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new("Accept Offline Offer Code (Serverless WAN)")
+                    RichText::new(lang.section_host_offline_offer())
                         .strong()
                         .size(15.0)
                         .color(Color32::WHITE),
                 );
                 ui.add_space(6.0);
-                ui.label("Paste Controller Offer Code (w2w1:...):");
+                ui.label(lang.label_paste_offer());
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.host_offer_input)
                             .hint_text("w2w1:...")
                             .desired_width(420.0),
                     );
-                    if ui.button("Generate Answer Code").clicked()
+                    if ui.button(lang.btn_generate_answer()).clicked()
                         && !self.host_offer_input.trim().is_empty()
                     {
                         let code = self.host_offer_input.trim().to_string();
@@ -719,8 +765,8 @@ impl W2wDesktopApp {
                 if !host.offline_answer_code.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label("Send this Answer Code back to Controller:");
-                        if ui.button("Copy Answer Code").clicked() {
+                        ui.label(lang.label_send_answer_back());
+                        if ui.button(lang.btn_copy_answer()).clicked() {
                             ui.ctx().copy_text(host.offline_answer_code.clone());
                         }
                     });
@@ -742,18 +788,23 @@ impl W2wDesktopApp {
         ui: &mut egui::Ui,
         ctrl: &crate::session::ControllerSnapshot,
     ) {
+        let lang = self.lang;
         if ctrl.phase != ControllerPhase::Connected {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("No active remote session")
+                        RichText::new(lang.viewer_no_session())
                             .size(18.0)
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
                     ui.add_space(8.0);
-                    ui.label(&ctrl.status_text);
+                    ui.label(lang.localized_controller_status(
+                        &ctrl.phase,
+                        &ctrl.remote_name,
+                        &ctrl.status_text,
+                    ));
                     ui.add_space(12.0);
-                    if ui.button("Go to Connect / Discover").clicked() {
+                    if ui.button(lang.btn_go_to_connect()).clicked() {
                         self.active_tab = ActiveTab::Connect;
                     }
                 });
@@ -806,33 +857,35 @@ impl W2wDesktopApp {
                         || self.show_android_nav_override;
                     if is_android {
                         ui.separator();
-                        if ui.small_button("◀ Back").clicked() {
+                        if ui.small_button(lang.nav_back()).clicked() {
                             self.engine.send_control(ControlMessage::AndroidNavAction {
                                 action: AndroidNavButton::Back,
                             });
                         }
-                        if ui.small_button("● Home").clicked() {
+                        if ui.small_button(lang.nav_home()).clicked() {
                             self.engine.send_control(ControlMessage::AndroidNavAction {
                                 action: AndroidNavButton::Home,
                             });
                         }
-                        if ui.small_button("■ Recents").clicked() {
+                        if ui.small_button(lang.nav_recents()).clicked() {
                             self.engine.send_control(ControlMessage::AndroidNavAction {
                                 action: AndroidNavButton::Recents,
                             });
                         }
-                        if ui.small_button("Notifications").clicked() {
+                        if ui.small_button(lang.nav_notifications()).clicked() {
                             self.engine.send_control(ControlMessage::AndroidNavAction {
                                 action: AndroidNavButton::Notifications,
                             });
                         }
-                    } else if ui.small_button("Android Nav").clicked() {
+                    } else if ui.small_button(lang.btn_android_nav()).clicked() {
                         self.show_android_nav_override = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let disc_btn = egui::Button::new(
-                            RichText::new("Disconnect").strong().color(Color32::WHITE),
+                            RichText::new(lang.btn_disconnect())
+                                .strong()
+                                .color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(185, 28, 28));
                         if ui.add(disc_btn).clicked() {
@@ -887,7 +940,7 @@ impl W2wDesktopApp {
             ui.painter().text(
                 canvas_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Waiting for first video keyframe…",
+                lang.viewer_waiting_keyframe(),
                 FontId::proportional(16.0),
                 Color32::from_rgb(148, 163, 184),
             );
@@ -1024,11 +1077,17 @@ impl W2wDesktopApp {
 
 /// Launch the native `eframe` desktop window.
 pub fn run_gui(device_name: Option<String>, preferred_port: u16) -> Result<(), eframe::Error> {
+    let initial_lang = Language::load_or_detect();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(initial_lang.window_title())
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([760.0, 520.0]);
+    if let Some(icon) = load_embedded_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("w2w — P2P Remote Desktop")
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([760.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -1083,25 +1142,23 @@ fn tab_button(ui: &mut egui::Ui, current: &mut ActiveTab, target: ActiveTab, lab
     }
 }
 
-fn render_diagnostic_card(ui: &mut egui::Ui, diag: &DiagnosticTriplet) {
-    let (bg, border, title_color, label) = match diag.severity {
+fn render_diagnostic_card(ui: &mut egui::Ui, diag: &DiagnosticTriplet, lang: Language) {
+    let label = lang.diag_severity(diag.severity);
+    let (bg, border, title_color) = match diag.severity {
         DiagnosticSeverity::Info => (
             Color32::from_rgb(17, 35, 30),
             Color32::from_rgb(21, 128, 61),
             Color32::from_rgb(134, 239, 172),
-            "INFO",
         ),
         DiagnosticSeverity::Warning => (
             Color32::from_rgb(46, 37, 15),
             Color32::from_rgb(202, 138, 4),
             Color32::from_rgb(253, 224, 71),
-            "WARNING",
         ),
         DiagnosticSeverity::Error => (
             Color32::from_rgb(48, 20, 22),
             Color32::from_rgb(185, 28, 28),
             Color32::from_rgb(252, 165, 165),
-            "ERROR",
         ),
     };
 
@@ -1119,14 +1176,17 @@ fn render_diagnostic_card(ui: &mut egui::Ui, diag: &DiagnosticTriplet) {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "Local: {}  |  Remote: {}",
-                    diag.local_net, diag.remote_net
+                    "{}: {}  |  {}: {}",
+                    lang.diag_local(),
+                    diag.local_net,
+                    lang.diag_remote(),
+                    diag.remote_net
                 ))
                 .size(12.0)
                 .color(Color32::from_rgb(203, 213, 225)),
             );
             ui.label(
-                RichText::new(format!("Action: {}", diag.suggested_action))
+                RichText::new(format!("{}: {}", lang.diag_action(), diag.suggested_action))
                     .size(12.5)
                     .color(Color32::WHITE),
             );

@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">w2w 远程协助</string>
+    <string name="accessibility_service_label">w2w 远程触控协助</string>
+    <string name="accessibility_service_description">仅在您本机手动开启协助并核对 4 位安全码点击「允许」后，执行远端传入的点击、滑动与系统导航指令；断开共享后立即失效。</string>
+    <string name="notification_channel_sharing_name">屏幕共享状态</string>
+    <string name="notification_channel_sharing_desc">屏幕共享期间常驻显示，可一键停止共享。</string>
+
+    <!-- Navigation & Language -->
+    <string name="topbar_home">w2w · 连接与发现</string>
+    <string name="topbar_host">w2w · 被控协助</string>
+    <string name="topbar_viewer">w2w · 远程控制</string>
+    <string name="nav_home">连接发现</string>
+    <string name="nav_host">被控协助</string>
+    <string name="nav_viewer">观看控制</string>
+    <string name="cd_language_switch">切换语言</string>
+    <string name="lang_system">跟随系统</string>
+    <string name="lang_en">English</string>
+    <string name="lang_zh">简体中文</string>
+    <string name="lang_ja">日本語</string>
+
+    <!-- Common -->
+    <string name="action_copy">复制</string>
+    <string name="action_paste">粘贴</string>
+    <string name="action_refresh_network">刷新网络</string>
+    <string name="msg_clipboard_empty">剪贴板为空</string>
+    <string name="msg_copied_local_code">已复制本机离线连接码</string>
+    <string name="msg_notif_not_needed">当前系统版本无需额外申请通知权限</string>
+    <string name="msg_host_started">已开启协助监听（端口 %1$d）并生成本机连接码</string>
+    <string name="msg_host_stopped">已停止协助并关闭端口</string>
+    <string name="msg_enter_offline_code_first">请先粘贴或输入 w2w1: 连接码</string>
+    <string name="device_default_name">Android 设备</string>
+
+    <!-- Home Screen -->
+    <string name="home_cellular_hint_title">移动网络通道提示</string>
+    <string name="home_diag_title">连接诊断详情</string>
+    <string name="home_offline_title">离线连接码（无服务器跨网直连）</string>
+    <string name="home_offline_desc">粘贴对端提供的 w2w1: 连接码即可直连，或生成本机连接码分享给主控端。</string>
+    <string name="home_offline_input_label">输入或粘贴 w2w1:… 连接码</string>
+    <string name="home_btn_connect_peer">连接对端</string>
+    <string name="home_btn_generate_code">生成本机码</string>
+    <string name="home_nearby_title">附近与 Overlay 发现的设备 (%1$d)</string>
+    <string name="home_nearby_empty_title">暂未发现同局域网或 Overlay 设备</string>
+    <string name="home_nearby_empty_desc">在另一台 Windows / macOS / Linux / Android 设备打开 w2w 后将自动出现在此列表。</string>
+    <string name="home_engine_summary">引擎：%1$s · 通道优先级：%2$s</string>
+    <string name="home_btn_direct_connect">直连</string>
+    <string name="home_btn_try_connect">尝试连接</string>
+
+    <!-- Diagnostics Card -->
+    <string name="diag_local">本机网络：%1$s</string>
+    <string name="diag_remote">对端目标：%1$s</string>
+    <string name="diag_reason">原因：%1$s</string>
+    <string name="diag_action">建议：%1$s</string>
+
+    <!-- Channel & Network Profile -->
+    <string name="channel_overlay">Overlay 组网</string>
+    <string name="channel_lan">局域网 LAN</string>
+    <string name="channel_ipv6">IPv6 直连</string>
+    <string name="channel_cellular">蜂窝移动网</string>
+    <string name="channel_unknown">离线/未知</string>
+    <string name="net_summary_wifi_overlay">WiFi + Overlay (%1$s)</string>
+    <string name="net_summary_cell_overlay">蜂窝 + Overlay 自动借道 (%1$s)</string>
+    <string name="net_summary_overlay">Overlay (%1$s)</string>
+    <string name="net_summary_wifi_lan">WiFi 局域网 (%1$s)</string>
+    <string name="net_summary_cell_ipv6">蜂窝移动网（IPv6 可用，无 Overlay）</string>
+    <string name="net_summary_cell_cgnat">蜂窝移动网（CGNAT，无 Overlay）</string>
+    <string name="net_summary_none">未检测到可用局域网或 Overlay</string>
+    <string name="net_pending_peer">待连接对端</string>
+    <string name="net_cell_reason">当前处于 4G/5G 蜂窝移动网络（运营商级 CGNAT），且未检测到本机 Overlay 虚拟网口（tun0/Tailscale/EasyTier）。</string>
+    <string name="net_cell_action">作为被控端在纯蜂窝网下 P2P 直连可能被运营商 NAT 阻断；建议连接同一 WiFi，或先打开您本机已安装的 Tailscale / EasyTier / ZeroTier（w2w 将自动借道，不抢占 VPN 槽位）。</string>
+
+    <!-- Host Screen -->
+    <string name="host_cellular_hint_title">蜂窝移动网被控提示</string>
+    <string name="host_banner_sharing">正在共享屏幕</string>
+    <string name="host_banner_peer">主控方：%1$s (%2$s) · 校验码 %3$s</string>
+    <string name="host_banner_stats">已推流 %1$d 帧 · RTT %2$s</string>
+    <string name="host_btn_stop_now">立即停止共享</string>
+    <string name="host_card_title">本机被控协助</string>
+    <string name="host_btn_start">开启被控协助</string>
+    <string name="host_btn_stop">停止协助并关闭监听</string>
+    <string name="host_local_code_label">本机离线连接码（发送给主控端）：</string>
+    <string name="host_perm_title">系统权限快捷配置</string>
+    <string name="host_perm_step1_title">1. Android 13+ 允许受限设置</string>
+    <string name="host_perm_step1_desc">直接安装 APK 后若系统禁用无障碍开关，请前往「应用信息 → 右上角菜单 → 允许受限设置」。</string>
+    <string name="host_perm_step1_btn">打开应用信息</string>
+    <string name="host_perm_step2_title">2. 开启无障碍触控服务</string>
+    <string name="host_perm_step2_desc">用于接收远端点击、滑动与返回/主页导航操作；仅在每次手动批准共享后生效。</string>
+    <string name="host_perm_step2_enabled">已开启</string>
+    <string name="host_perm_step2_open">前往开启</string>
+    <string name="host_perm_step3_title">3. 通知权限与后台保活</string>
+    <string name="host_perm_step3_desc">确保屏幕共享状态通知常驻显示（含一键停止按钮）且不被系统后台回收。</string>
+    <string name="host_perm_step3_notif">授予通知权限</string>
+    <string name="host_perm_step3_battery">电池优化设置</string>
+
+    <!-- Incoming Confirmation Dialog -->
+    <string name="confirm_dialog_title">确认远程协助连接</string>
+    <string name="confirm_dialog_source">来源地址：%1$s</string>
+    <string name="confirm_dialog_sas_hint">请与主控端核对 4 位连接校验码</string>
+    <string name="confirm_dialog_reject">拒绝</string>
+    <string name="confirm_dialog_approve">允许本次连接</string>
+
+    <!-- Host Status & Notification -->
+    <string name="host_status_idle">未开启协助（默认关闭监听，保护设备安全）</string>
+    <string name="host_status_listening">已开启按需协助监听（端口 %1$d），等待主控端请求…</string>
+    <string name="host_status_disconnected">连接已断开：%1$s</string>
+    <string name="host_status_incoming">收到来自 %1$s 的协助请求，请核对 4 位安全码</string>
+    <string name="host_status_peer_ended">对方主动结束协助（%1$s）</string>
+    <string name="host_status_sharing">正在与 %1$s 共享屏幕（安全码 %2$s）</string>
+    <string name="host_status_auth_send_failed">发送授权确认失败，连接已断开</string>
+    <string name="host_status_projection_cancelled">本机取消了录屏授权</string>
+    <string name="host_status_projection_unavailable">无法调起系统录屏授权界面</string>
+    <string name="host_status_rejected_default">被控端用户拒绝了本次连接请求</string>
+    <string name="host_status_stopped_default">已停止被控协助并关闭监听端口</string>
+    <string name="host_status_still_listening">%1$s（端口 %2$d 仍在按需等待中）</string>
+    <string name="host_status_stopped_notif">已通过通知栏一键停止屏幕共享</string>
+    <string name="host_status_stopped_system">系统已停止屏幕共享</string>
+    <string name="host_remote_controller_fallback">远端主控</string>
+    <string name="host_unknown_peer">未知</string>
+    <string name="notif_sharing_title">正在共享本机屏幕（安全码 %1$s）</string>
+    <string name="notif_sharing_text">当前协助方：%1$s · 点击下方按钮可随时立即切断</string>
+    <string name="notif_sharing_stop">立即停止共享</string>
+
+    <!-- Controller / Viewer Screen -->
+    <string name="viewer_unconnected_title">未连接远程设备</string>
+    <string name="viewer_cd_toggle_toolbar">工具栏开关</string>
+    <string name="viewer_btn_disconnect">断开</string>
+    <string name="viewer_state_connecting">正在建立直连…</string>
+    <string name="viewer_state_awaiting">等待对端确认连接</string>
+    <string name="viewer_state_disconnected">当前未连接会话</string>
+    <string name="viewer_sas_label">4 位连接校验码</string>
+    <string name="viewer_btn_back_home">返回首页</string>
+    <string name="viewer_text_input_placeholder">输入 ASCII 文本发送至远端</string>
+    <string name="viewer_cd_send">发送</string>
+    <string name="viewer_mode_touchpad">触控板</string>
+    <string name="viewer_mode_direct">直触</string>
+    <string name="viewer_key_right_click">右键</string>
+    <string name="viewer_key_keyboard">软键盘</string>
+    <string name="viewer_nav_back">返回</string>
+    <string name="viewer_nav_home">主页</string>
+    <string name="viewer_nav_recents">多任务</string>
+    <string name="viewer_nav_notifications">通知栏</string>
+    <string name="viewer_nav_power">电源</string>
+
+    <!-- Controller Status & Transport Diagnostics -->
+    <string name="ctrl_status_disconnected">未连接</string>
+    <string name="ctrl_status_code_parse_failed">连接码解析失败</string>
+    <string name="ctrl_diag_remote_offline">离线连接码</string>
+    <string name="ctrl_diag_code_invalid">连接码格式不正确</string>
+    <string name="ctrl_diag_code_action">请完整复制以 w2w1: 开头的离线连接码，不要遗漏首尾字符。</string>
+    <string name="ctrl_status_connecting">正在连接 %1$s…</string>
+    <string name="ctrl_status_connect_failed">连接失败</string>
+    <string name="ctrl_diag_connect_action">请检查双方网络是否互通，并确认被控端已开启协助。</string>
+    <string name="ctrl_status_awaiting">已连上 %1$s，等待对方核对安全码 %2$s 并点击「允许」…</string>
+    <string name="ctrl_status_session_ended">会话已结束：%1$s</string>
+    <string name="ctrl_status_connected">已连接（安全码 %1$s）</string>
+    <string name="ctrl_status_rejected_default">被控端拒绝了本次请求</string>
+    <string name="ctrl_diag_rejected_action">请与对方核对 4 位安全码后重新发起连接。</string>
+    <string name="ctrl_status_host_ended">被控端已结束共享（%1$s）</string>
+    <string name="p2p_no_candidates_remote">无候选地址</string>
+    <string name="p2p_no_candidates_reason">对端未提供任何可达的 IP/端口候选地址。</string>
+    <string name="p2p_no_candidates_action">请确认被控端已点击「开启被控协助」，并重新复制最新连接码或在局域网刷新发现列表。</string>
+    <string name="p2p_connect_failed_reason">直连所有候选地址超时或被拒：%1$s</string>
+    <string name="p2p_connect_failed_cell_action">本机当前为蜂窝移动网且无 Overlay，建议切至同一 WiFi，或双端开启 Tailscale / EasyTier 后重试。</string>
+    <string name="p2p_connect_failed_lan_action">请确认双方处于同一局域网或同一 Overlay 虚拟网，且被控端已开启协助、防火墙未拦截端口。</string>
+</resources>

@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">w2w リモートデスクトップ</string>
+    <string name="accessibility_service_label">w2w リモートタッチ補助</string>
+    <string name="accessibility_service_description">手動で共有を開始し、4 桁の確認コード (SAS) を照合して「許可」をタップした場合のみ、リモートからのタップ・スワイプ・ナビ操作を実行します。共有停止時に即座に無効化されます。</string>
+    <string name="notification_channel_sharing_name">画面共有ステータス</string>
+    <string name="notification_channel_sharing_desc">画面共有中に常時表示され、ワンタップで共有を停止できます。</string>
+
+    <!-- Navigation & Language -->
+    <string name="topbar_home">w2w · 接続と検出</string>
+    <string name="topbar_host">w2w · ホスト共有</string>
+    <string name="topbar_viewer">w2w · リモート操作</string>
+    <string name="nav_home">接続・検出</string>
+    <string name="nav_host">画面共有</string>
+    <string name="nav_viewer">リモート画面</string>
+    <string name="cd_language_switch">言語を切り替え</string>
+    <string name="lang_system">システムに従う</string>
+    <string name="lang_en">English</string>
+    <string name="lang_zh">简体中文</string>
+    <string name="lang_ja">日本語</string>
+
+    <!-- Common -->
+    <string name="action_copy">コピー</string>
+    <string name="action_paste">貼り付け</string>
+    <string name="action_refresh_network">ネットワーク更新</string>
+    <string name="msg_clipboard_empty">クリップボードは空です</string>
+    <string name="msg_copied_local_code">この端末のオフラインコードをコピーしました</string>
+    <string name="msg_notif_not_needed">この Android バージョンでは追加の通知権限は不要です</string>
+    <string name="msg_host_started">待機を開始しました（ポート %1$d）。接続コードを生成しました</string>
+    <string name="msg_host_stopped">画面共有の待機を停止し、ポートを閉じました</string>
+    <string name="msg_enter_offline_code_first">先に w2w1: 接続コードを貼り付けるか入力してください</string>
+    <string name="device_default_name">Android デバイス</string>
+
+    <!-- Home Screen -->
+    <string name="home_cellular_hint_title">モバイル回線に関する注意</string>
+    <string name="home_diag_title">接続診断の詳細</string>
+    <string name="home_offline_title">オフライン接続コード（サーバーレス直結）</string>
+    <string name="home_offline_desc">相手側の w2w1: コードを貼り付けて直接接続するか、この端末のコードを生成して操作側へ共有できます。</string>
+    <string name="home_offline_input_label">w2w1:… コードを入力または貼り付け</string>
+    <string name="home_btn_connect_peer">相手に接続</string>
+    <string name="home_btn_generate_code">自端末コード生成</string>
+    <string name="home_nearby_title">LAN / Overlay で検出されたデバイス (%1$d)</string>
+    <string name="home_nearby_empty_title">同じ LAN または Overlay 上のデバイスが見つかりません</string>
+    <string name="home_nearby_empty_desc">別の Windows / macOS / Linux / Android 端末で w2w を起動すると自動的にここへ表示されます。</string>
+    <string name="home_engine_summary">エンジン: %1$s · 優先チャネル: %2$s</string>
+    <string name="home_btn_direct_connect">直接接続</string>
+    <string name="home_btn_try_connect">接続を試行</string>
+
+    <!-- Diagnostics Card -->
+    <string name="diag_local">自端末：%1$s</string>
+    <string name="diag_remote">接続先：%1$s</string>
+    <string name="diag_reason">原因：%1$s</string>
+    <string name="diag_action">対処：%1$s</string>
+
+    <!-- Channel & Network Profile -->
+    <string name="channel_overlay">Overlay</string>
+    <string name="channel_lan">LAN</string>
+    <string name="channel_ipv6">IPv6 直結</string>
+    <string name="channel_cellular">モバイル回線</string>
+    <string name="channel_unknown">オフライン/不明</string>
+    <string name="net_summary_wifi_overlay">Wi-Fi + Overlay (%1$s)</string>
+    <string name="net_summary_cell_overlay">モバイル + Overlay 自動経由 (%1$s)</string>
+    <string name="net_summary_overlay">Overlay (%1$s)</string>
+    <string name="net_summary_wifi_lan">Wi-Fi LAN (%1$s)</string>
+    <string name="net_summary_cell_ipv6">モバイル回線（IPv6 利用可、Overlay なし）</string>
+    <string name="net_summary_cell_cgnat">モバイル回線（CGNAT、Overlay なし）</string>
+    <string name="net_summary_none">利用可能な LAN / Overlay が見つかりません</string>
+    <string name="net_pending_peer">接続先未指定</string>
+    <string name="net_cell_reason">現在 4G/5G モバイル回線（キャリア CGNAT）であり、Overlay 仮想インターフェース（tun0/Tailscale/EasyTier）が検出されません。</string>
+    <string name="net_cell_action">モバイル回線単独でのホスト受信はキャリア NAT により遮断される場合があります。同じ Wi-Fi に接続するか、端末の Tailscale / EasyTier / ZeroTier を有効にしてください（w2w が自動で経由します）。</string>
+
+    <!-- Host Screen -->
+    <string name="host_cellular_hint_title">モバイル回線ホストに関する注意</string>
+    <string name="host_banner_sharing">画面を共有中</string>
+    <string name="host_banner_peer">操作側：%1$s (%2$s) · 確認コード %3$s</string>
+    <string name="host_banner_stats">送信済み %1$d フレーム · RTT %2$s</string>
+    <string name="host_btn_stop_now">今すぐ共有を停止</string>
+    <string name="host_card_title">この端末をホストとして共有</string>
+    <string name="host_btn_start">画面共有の待機を開始</string>
+    <string name="host_btn_stop">共有を停止してポートを閉じる</string>
+    <string name="host_local_code_label">この端末のオフラインコード（操作側へ送信）：</string>
+    <string name="host_perm_title">Android システム権限のクイック設定</string>
+    <string name="host_perm_step1_title">1. 制限付き設定を許可（Android 13 以降）</string>
+    <string name="host_perm_step1_desc">APK を直接インストールしてユーザー補助が無効になっている場合は、「アプリ情報 → 右上メニュー → 制限付き設定を許可」を開いてください。</string>
+    <string name="host_perm_step1_btn">アプリ情報を開く</string>
+    <string name="host_perm_step2_title">2. ユーザー補助タッチサービスを有効化</string>
+    <string name="host_perm_step2_desc">リモートからのタップ・スワイプ・戻る/ホーム操作に使用します。手動で承認したセッション中のみ有効です。</string>
+    <string name="host_perm_step2_enabled">有効済み</string>
+    <string name="host_perm_step2_open">設定を開く</string>
+    <string name="host_perm_step3_title">3. 通知権限とバックグラウンド維持</string>
+    <string name="host_perm_step3_desc">共有中の常駐通知（ワンタップ停止ボタン付き）を表示し、システムによる強制終了を防ぎます。</string>
+    <string name="host_perm_step3_notif">通知を許可</string>
+    <string name="host_perm_step3_battery">バッテリー最適化</string>
+
+    <!-- Incoming Confirmation Dialog -->
+    <string name="confirm_dialog_title">リモート接続の確認</string>
+    <string name="confirm_dialog_source">接続元：%1$s</string>
+    <string name="confirm_dialog_sas_hint">操作側と 4 桁の確認コードが一致するか確認してください</string>
+    <string name="confirm_dialog_reject">拒否</string>
+    <string name="confirm_dialog_approve">今回のみ許可</string>
+
+    <!-- Host Status & Notification -->
+    <string name="host_status_idle">共有停止中（デフォルトではポートを開放しません）</string>
+    <string name="host_status_listening">オンデマンド待機中（ポート %1$d）。接続リクエストを待っています…</string>
+    <string name="host_status_disconnected">切断されました：%1$s</string>
+    <string name="host_status_incoming">%1$s から接続リクエストが届きました。4 桁の確認コードを確認してください</string>
+    <string name="host_status_peer_ended">操作側がセッションを終了しました（%1$s）</string>
+    <string name="host_status_sharing">%1$s と画面を共有中（確認コード %2$s）</string>
+    <string name="host_status_auth_send_failed">許可応答の送信に失敗したため切断しました</string>
+    <string name="host_status_projection_cancelled">画面収録の許可がキャンセルされました</string>
+    <string name="host_status_projection_unavailable">システム画面収録ダイアログを開けませんでした</string>
+    <string name="host_status_rejected_default">ホスト側ユーザーが接続リクエストを拒否しました</string>
+    <string name="host_status_stopped_default">ホスト共有を停止し、待機ポートを閉じました</string>
+    <string name="host_status_still_listening">%1$s（ポート %2$d で引き続き待機中）</string>
+    <string name="host_status_stopped_notif">通知バーから画面共有を停止しました</string>
+    <string name="host_status_stopped_system">システムにより画面共有が停止されました</string>
+    <string name="host_remote_controller_fallback">リモート操作側</string>
+    <string name="host_unknown_peer">不明</string>
+    <string name="notif_sharing_title">画面を共有中（確認コード %1$s）</string>
+    <string name="notif_sharing_text">操作側：%1$s · 下のボタンでいつでも即座に切断できます</string>
+    <string name="notif_sharing_stop">今すぐ共有を停止</string>
+
+    <!-- Controller / Viewer Screen -->
+    <string name="viewer_unconnected_title">リモート端末未接続</string>
+    <string name="viewer_cd_toggle_toolbar">ツールバー切替</string>
+    <string name="viewer_btn_disconnect">切断</string>
+    <string name="viewer_state_connecting">直接接続を確立中…</string>
+    <string name="viewer_state_awaiting">ホスト側の承認を待機中</string>
+    <string name="viewer_state_disconnected">アクティブなセッションはありません</string>
+    <string name="viewer_sas_label">4 桁の確認コード</string>
+    <string name="viewer_btn_back_home">ホームに戻る</string>
+    <string name="viewer_text_input_placeholder">送信する ASCII テキストを入力</string>
+    <string name="viewer_cd_send">送信</string>
+    <string name="viewer_mode_touchpad">タッチパッド</string>
+    <string name="viewer_mode_direct">直接タッチ</string>
+    <string name="viewer_key_right_click">右クリック</string>
+    <string name="viewer_key_keyboard">キーボード</string>
+    <string name="viewer_nav_back">戻る</string>
+    <string name="viewer_nav_home">ホーム</string>
+    <string name="viewer_nav_recents">履歴</string>
+    <string name="viewer_nav_notifications">通知</string>
+    <string name="viewer_nav_power">電源</string>
+
+    <!-- Controller Status & Transport Diagnostics -->
+    <string name="ctrl_status_disconnected">未接続</string>
+    <string name="ctrl_status_code_parse_failed">接続コードの解析に失敗</string>
+    <string name="ctrl_diag_remote_offline">オフラインコード</string>
+    <string name="ctrl_diag_code_invalid">接続コードの形式が正しくありません</string>
+    <string name="ctrl_diag_code_action">w2w1: で始まる接続コード全体を欠けずにコピーしてください。</string>
+    <string name="ctrl_status_connecting">%1$s に接続中…</string>
+    <string name="ctrl_status_connect_failed">接続に失敗しました</string>
+    <string name="ctrl_diag_connect_action">双方のネットワークが到達可能であり、相手側で共有待機が有効になっているか確認してください。</string>
+    <string name="ctrl_status_awaiting">%1$s に接続しました。相手側で確認コード %2$s を承認するのを待っています…</string>
+    <string name="ctrl_status_session_ended">セッション終了：%1$s</string>
+    <string name="ctrl_status_connected">接続済み（確認コード %1$s）</string>
+    <string name="ctrl_status_rejected_default">ホスト側が接続を拒否しました</string>
+    <string name="ctrl_diag_rejected_action">相手側と 4 桁の確認コードを照合して再度接続してください。</string>
+    <string name="ctrl_status_host_ended">ホスト側が共有を終了しました（%1$s）</string>
+    <string name="p2p_no_candidates_remote">候補アドレスなし</string>
+    <string name="p2p_no_candidates_reason">相手側から到達可能な IP/ポート候補が提供されていません。</string>
+    <string name="p2p_no_candidates_action">相手側で「画面共有の待機を開始」を有効にしてから、新しい接続コードをコピーするか LAN 検出を更新してください。</string>
+    <string name="p2p_connect_failed_reason">すべての直接接続候補がタイムアウトまたは拒否されました：%1$s</string>
+    <string name="p2p_connect_failed_cell_action">現在モバイル回線（Overlay なし）です。同じ Wi-Fi に切り替えるか、両端末で Tailscale / EasyTier を有効にして再試行してください。</string>
+    <string name="p2p_connect_failed_lan_action">両端末が同じ LAN または Overlay ネットワークにあり、ホスト共有が有効でファイアウォールがポートを遮断していないか確認してください。</string>
+</resources>

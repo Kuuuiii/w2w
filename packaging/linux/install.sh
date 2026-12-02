@@ -54,22 +54,30 @@ while [[ $# -gt 0 ]]; do
 done
 
 BIN_DIR="${PREFIX}/bin"
-APP_DIR="${XDG_DATA_HOME:-${PREFIX}/share}/applications"
-DOC_DIR="${XDG_DATA_HOME:-${PREFIX}/share}/doc/w2w"
+SHARE_DIR="${XDG_DATA_HOME:-${PREFIX}/share}"
+APP_DIR="${SHARE_DIR}/applications"
+ICON_DIR="${SHARE_DIR}/icons/hicolor"
+DOC_DIR="${SHARE_DIR}/doc/w2w"
 
 # 若用户显式传了非默认 --prefix，桌面入口跟随该前缀的 share 目录
 if [[ "${PREFIX}" != "${HOME}/.local" ]]; then
-  APP_DIR="${PREFIX}/share/applications"
-  DOC_DIR="${PREFIX}/share/doc/w2w"
+  SHARE_DIR="${PREFIX}/share"
+  APP_DIR="${SHARE_DIR}/applications"
+  ICON_DIR="${SHARE_DIR}/icons/hicolor"
+  DOC_DIR="${SHARE_DIR}/doc/w2w"
 fi
 
 if [[ "${UNINSTALL}" -eq 1 ]]; then
   echo "[w2w] Uninstalling from ${PREFIX} ..."
   rm -f "${BIN_DIR}/w2w-desktop" "${BIN_DIR}/w2w-netcheck"
   rm -f "${APP_DIR}/w2w.desktop"
+  rm -f "${ICON_DIR}/256x256/apps/w2w.png" "${ICON_DIR}/512x512/apps/w2w.png"
   rm -rf "${DOC_DIR}"
   if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APP_DIR}" ]]; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -d "${ICON_DIR}" ]]; then
+    gtk-update-icon-cache -f -t "${ICON_DIR}" >/dev/null 2>&1 || true
   fi
   echo "[w2w] Uninstall complete."
   exit 0
@@ -132,6 +140,27 @@ if [[ -n "${DESKTOP_FILE}" ]]; then
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
   fi
+fi
+
+ICON_256="$(resolve_source_file "w2w-icon-256.png" \
+  "${SCRIPT_DIR}/icons/w2w-icon-256.png" \
+  "${SCRIPT_DIR}/w2w-icon-256.png" \
+  "${REPO_ROOT}/assets/icons/w2w-icon-256.png" || true)"
+ICON_512="$(resolve_source_file "w2w-icon-512.png" \
+  "${SCRIPT_DIR}/icons/w2w-icon-512.png" \
+  "${SCRIPT_DIR}/w2w-icon-512.png" \
+  "${REPO_ROOT}/assets/icons/w2w-icon-512.png" || true)"
+
+if [[ -n "${ICON_256}" ]]; then
+  mkdir -p "${ICON_DIR}/256x256/apps"
+  install -m 0644 "${ICON_256}" "${ICON_DIR}/256x256/apps/w2w.png"
+fi
+if [[ -n "${ICON_512}" ]]; then
+  mkdir -p "${ICON_DIR}/512x512/apps"
+  install -m 0644 "${ICON_512}" "${ICON_DIR}/512x512/apps/w2w.png"
+fi
+if [[ -n "${ICON_256}" || -n "${ICON_512}" ]] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "${ICON_DIR}" >/dev/null 2>&1 || true
 fi
 
 for doc in README.md LICENSE-MIT LICENSE-APACHE; do

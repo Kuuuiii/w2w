@@ -1,6 +1,10 @@
 package com.w2w.app.controller
 
+import android.content.Context
 import android.view.Surface
+import androidx.annotation.StringRes
+import com.w2w.app.R
+import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.DiscoveredPeer
 import com.w2w.app.network.LocalNetworkProfile
@@ -38,20 +42,22 @@ data class ControllerSessionSnapshot(
     val fps: Int = 0,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
-    val statusText: String = "未连接",
+    val statusText: String = "",
     val lastDiagnostic: DiagnosticTriplet? = null
 )
 
-/**
- * 主控端（Controller）会话引擎：负责直连/离线码连接、SAS 握手、视频帧硬解调度与键鼠/导航指令发送。
- */
 class ControllerSessionManager(
+    private val appContext: Context,
     private val localDeviceName: String
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val renderer = VideoDecoderRenderer()
 
-    private val _snapshot = MutableStateFlow(ControllerSessionSnapshot())
+    private val _snapshot = MutableStateFlow(
+        ControllerSessionSnapshot(
+            statusText = LocaleHelper.getString(appContext, R.string.ctrl_status_disconnected)
+        )
+    )
     val snapshot: StateFlow<ControllerSessionSnapshot> = _snapshot.asStateFlow()
 
     @Volatile
@@ -62,6 +68,24 @@ class ControllerSessionManager(
 
     private var frameCountWindow = 0
     private var windowStartMs = System.currentTimeMillis()
+
+    private fun s(@StringRes resId: Int, vararg args: Any): String =
+        LocaleHelper.getString(appContext, resId, *args)
+
+    fun refreshLocalizedStatus() {
+        val current = _snapshot.value
+        val msg = when (current.state) {
+            ControllerConnState.DISCONNECTED -> s(R.string.ctrl_status_disconnected)
+            ControllerConnState.CONNECTING -> s(R.string.ctrl_status_connecting, current.remoteName)
+            ControllerConnState.AWAITING_HOST_APPROVAL -> s(
+                R.string.ctrl_status_awaiting,
+                current.remoteName,
+                current.sasCode
+            )
+            ControllerConnState.CONNECTED -> s(R.string.ctrl_status_connected, current.sasCode)
+        }
+        _snapshot.value = current.copy(statusText = msg)
+    }
 
     fun attachSurface(surface: Surface?) {
         renderer.attachSurface(surface)
@@ -94,12 +118,12 @@ class ControllerSessionManager(
         val signal = runCatching { W2wProtocol.decodeOfflineCode(code) }.getOrElse { err ->
             _snapshot.value = ControllerSessionSnapshot(
                 state = ControllerConnState.DISCONNECTED,
-                statusText = "连接码解析失败",
+                statusText = s(R.string.ctrl_status_code_parse_failed),
                 lastDiagnostic = DiagnosticTriplet(
                     localNet = localProfile.summaryLabel,
-                    remoteNet = "离线连接码",
-                    failureReason = err.message ?: "连接码格式不正确",
-                    suggestedAction = "请完整复制以 w2w1: 开头的离线连接码，不要遗漏首尾字符。",
+                    remoteNet = s(R.string.ctrl_diag_remote_offline),
+                    failureReason = err.message ?: s(R.string.ctrl_diag_code_invalid),
+                    suggestedAction = s(R.string.ctrl_diag_code_action),
                     severity = DiagnosticSeverity.ERROR
                 )
             )
@@ -128,24 +152,24 @@ class ControllerSessionManager(
             remoteName = remoteName,
             remotePlatform = remotePlatform,
             sasCode = sasCode,
-            statusText = "正在连接 $remoteName…"
+            statusText = s(R.string.ctrl_status_connecting, remoteName)
         )
 
         scope.launch {
-            val result = P2pTransport.connectToTarget(candidates, localProfile)
+            val result = P2pTransport.connectToTarget(candidates, localProfile, context = appContext)
             result.onFailure { err ->
                 val diag = (err as? P2pDiagnosticException)?.diagnostic ?: DiagnosticTriplet(
                     localNet = localProfile.summaryLabel,
                     remoteNet = remoteName,
-                    failureReason = err.message ?: "连接失败",
-                    suggestedAction = "请检查双方网络是否互通，并确认被控端已开启协助。",
+                    failureReason = err.message ?: s(R.string.ctrl_status_connect_failed),
+                    suggestedAction = s(R.string.ctrl_diag_connect_action),
                     severity = DiagnosticSeverity.ERROR
                 )
                 _snapshot.value = ControllerSessionSnapshot(
                     state = ControllerConnState.DISCONNECTED,
                     remoteName = remoteName,
                     remotePlatform = remotePlatform,
-                    statusText = "连接失败",
+                    statusText = s(R.string.ctrl_status_connect_failed),
                     lastDiagnostic = diag
                 )
             }.onSuccess { session ->
@@ -157,7 +181,7 @@ class ControllerSessionManager(
                     remoteAddress = session.remoteAddress,
                     channelKind = session.channelKind,
                     sasCode = sasCode,
-                    statusText = "已连上 $remoteName，等待对方核对安全码 $sasCode 并点击「允许」…"
+                    statusText = s(R.string.ctrl_status_awaiting, remoteName, sasCode)
                 )
 
                 sessionJobs = session.startLoops(
@@ -174,7 +198,7 @@ class ControllerSessionManager(
                         if (activeSession === session) {
                             _snapshot.value = _snapshot.value.copy(
                                 state = ControllerConnState.DISCONNECTED,
-                                statusText = "会话已结束：$reason"
+                                statusText = s(R.string.ctrl_status_session_ended, reason)
                             )
                             activeSession = null
                         }
@@ -198,11 +222,11 @@ class ControllerSessionManager(
                 if (message.accepted) {
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.CONNECTED,
-                        statusText = "已连接（安全码 ${_snapshot.value.sasCode}）",
+                        statusText = s(R.string.ctrl_status_connected, _snapshot.value.sasCode),
                         lastDiagnostic = null
                     )
                 } else {
-                    val reason = message.reason ?: "被控端拒绝了本次请求"
+                    val reason = message.reason ?: s(R.string.ctrl_status_rejected_default)
                     disconnect("host_rejected")
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.DISCONNECTED,
@@ -211,7 +235,7 @@ class ControllerSessionManager(
                             localNet = localProfile.summaryLabel,
                             remoteNet = _snapshot.value.remoteName,
                             failureReason = reason,
-                            suggestedAction = "请与对方核对 4 位安全码后重新发起连接。",
+                            suggestedAction = s(R.string.ctrl_diag_rejected_action),
                             severity = DiagnosticSeverity.WARNING
                         )
                     )
@@ -222,7 +246,7 @@ class ControllerSessionManager(
                 disconnect("remote_disconnect")
                 _snapshot.value = _snapshot.value.copy(
                     state = ControllerConnState.DISCONNECTED,
-                    statusText = "被控端已结束共享（${message.reason}）"
+                    statusText = s(R.string.ctrl_status_host_ended, message.reason)
                 )
             }
 
@@ -310,6 +334,7 @@ class ControllerSessionManager(
         if (reason != "reconnect") {
             _snapshot.value = _snapshot.value.copy(
                 state = ControllerConnState.DISCONNECTED,
+                statusText = s(R.string.ctrl_status_disconnected),
                 rttMs = -1L,
                 fps = 0
             )

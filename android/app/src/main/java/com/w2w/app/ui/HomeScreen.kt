@@ -1,5 +1,8 @@
 package com.w2w.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,14 +47,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.w2w.app.R
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.DiscoveredPeer
 import com.w2w.app.network.LocalNetworkProfile
@@ -95,21 +96,24 @@ fun HomeScreen(
             )
         }
 
-        // 蜂窝网且无 Overlay 黄牌提示条
         networkProfile.yellowCardWarning?.let { warning ->
             item {
-                DiagnosticCard(title = "移动网络通道提示", diagnostic = warning)
+                DiagnosticCard(
+                    title = context.getString(R.string.home_cellular_hint_title),
+                    diagnostic = warning
+                )
             }
         }
 
-        // 最近连接诊断三元组
         if (lastDiagnostic != null) {
             item {
-                DiagnosticCard(title = "连接诊断详情", diagnostic = lastDiagnostic)
+                DiagnosticCard(
+                    title = context.getString(R.string.home_diag_title),
+                    diagnostic = lastDiagnostic
+                )
             }
         }
 
-        // 离线连接码区
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -117,13 +121,13 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "离线连接码（无服务器跨网直连）",
+                        text = context.getString(R.string.home_offline_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "粘贴对端提供的 w2w1: 连接码即可直连，或生成本机连接码分享给主控端。",
+                        text = context.getString(R.string.home_offline_desc),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -132,7 +136,7 @@ fun HomeScreen(
                         value = remoteCodeInput,
                         onValueChange = { remoteCodeInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("输入或粘贴 w2w1:... 连接码") },
+                        label = { Text(context.getString(R.string.home_offline_input_label)) },
                         singleLine = true,
                         trailingIcon = {
                             IconButton(onClick = {
@@ -141,10 +145,13 @@ fun HomeScreen(
                                 if (text.isNotBlank()) {
                                     remoteCodeInput = text.trim()
                                 } else {
-                                    onShowMessage("剪贴板为空")
+                                    onShowMessage(context.getString(R.string.msg_clipboard_empty))
                                 }
                             }) {
-                                Icon(Icons.Default.ContentPaste, contentDescription = "粘贴")
+                                Icon(
+                                    Icons.Default.ContentPaste,
+                                    contentDescription = context.getString(R.string.action_paste)
+                                )
                             }
                         }
                     )
@@ -157,13 +164,13 @@ fun HomeScreen(
                             onClick = { onConnectOfflineCode(remoteCodeInput) },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("连接对端")
+                            Text(context.getString(R.string.home_btn_connect_peer))
                         }
                         FilledTonalButton(
                             onClick = onGenerateMyOfflineCode,
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("生成本机码")
+                            Text(context.getString(R.string.home_btn_generate_code))
                         }
                     }
 
@@ -189,9 +196,12 @@ fun HomeScreen(
                                 IconButton(onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     cm?.setPrimaryClip(ClipData.newPlainText("w2w_code", localOfflineCode))
-                                    onShowMessage("已复制本机离线连接码")
+                                    onShowMessage(context.getString(R.string.msg_copied_local_code))
                                 }) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = "复制")
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = context.getString(R.string.action_copy)
+                                    )
                                 }
                             }
                         }
@@ -200,7 +210,6 @@ fun HomeScreen(
             }
         }
 
-        // 局域网 / Overlay 自动发现设备列表
         item {
             Row(
                 modifier = Modifier
@@ -210,7 +219,7 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "附近与 Overlay 发现的设备 (${peers.size})",
+                    text = context.getString(R.string.home_nearby_title, peers.size),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -245,13 +254,13 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "暂未发现同局域网或 Overlay 设备",
+                            text = context.getString(R.string.home_nearby_empty_title),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "在另一台 Windows / macOS / Linux / Android 设备打开 w2w 后将自动出现在此列表。",
+                            text = context.getString(R.string.home_nearby_empty_desc),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -274,6 +283,7 @@ fun NetworkSummaryCard(
     profile: LocalNetworkProfile,
     onRefresh: () -> Unit
 ) {
+    val context = LocalContext.current
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp)
@@ -298,13 +308,20 @@ fun NetworkSummaryCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "引擎：${W2wNative.backendLabel} · 通道优先级：${profile.preferredChannel.displayName}",
+                    text = context.getString(
+                        R.string.home_engine_summary,
+                        W2wNative.backendLabel,
+                        context.getString(profile.preferredChannel.labelRes)
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             IconButton(onClick = onRefresh) {
-                Icon(Icons.Default.Refresh, contentDescription = "刷新网络")
+                Icon(
+                    Icons.Default.Refresh,
+                    contentDescription = context.getString(R.string.action_refresh_network)
+                )
             }
         }
     }
@@ -315,6 +332,7 @@ fun DiagnosticCard(
     title: String,
     diagnostic: DiagnosticTriplet
 ) {
+    val context = LocalContext.current
     val (bgColor, accentColor) = when (diagnostic.severity) {
         DiagnosticSeverity.WARNING -> W2wWarningBgLight to W2wWarningAmber
         DiagnosticSeverity.ERROR -> Color(0xFFFEE2E2) to W2wDangerRed
@@ -344,25 +362,25 @@ fun DiagnosticCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "本机网络：${diagnostic.localNet}",
+                text = context.getString(R.string.diag_local, diagnostic.localNet),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF1E293B)
             )
             Text(
-                text = "对端目标：${diagnostic.remoteNet}",
+                text = context.getString(R.string.diag_remote, diagnostic.remoteNet),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF1E293B)
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "原因：${diagnostic.failureReason}",
+                text = context.getString(R.string.diag_reason, diagnostic.failureReason),
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
                 color = Color(0xFF0F172A)
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "建议：${diagnostic.suggestedAction}",
+                text = context.getString(R.string.diag_action, diagnostic.suggestedAction),
                 style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFF334155)
             )
@@ -375,6 +393,7 @@ private fun PeerDeviceCard(
     peer: DiscoveredPeer,
     onConnect: () -> Unit
 ) {
+    val context = LocalContext.current
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp)
@@ -422,11 +441,11 @@ private fun PeerDeviceCard(
             Spacer(modifier = Modifier.width(8.dp))
             if (peer.hostReady) {
                 Button(onClick = onConnect) {
-                    Text("直连")
+                    Text(context.getString(R.string.home_btn_direct_connect))
                 }
             } else {
                 OutlinedButton(onClick = onConnect) {
-                    Text("尝试连接")
+                    Text(context.getString(R.string.home_btn_try_connect))
                 }
             }
         }
@@ -435,6 +454,7 @@ private fun PeerDeviceCard(
 
 @Composable
 fun ChannelBadge(kind: ChannelKind) {
+    val context = LocalContext.current
     val bg = when (kind) {
         ChannelKind.OVERLAY -> W2wSafeGreen
         ChannelKind.LAN -> Color(0xFF2563EB)
@@ -447,7 +467,7 @@ fun ChannelBadge(kind: ChannelKind) {
         shape = RoundedCornerShape(6.dp)
     ) {
         Text(
-            text = kind.displayName,
+            text = context.getString(kind.labelRes),
             color = bg,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,

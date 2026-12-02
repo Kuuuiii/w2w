@@ -2,6 +2,9 @@ package com.w2w.app.host
 
 import android.content.Context
 import android.content.Intent
+import androidx.annotation.StringRes
+import com.w2w.app.R
+import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.P2pSession
 import com.w2w.app.network.P2pTransport
@@ -28,10 +31,10 @@ data class PendingAuthRequest(
 )
 
 enum class HostState {
-    IDLE,               // 默认状态：按需监听，未开启时不占用端口
-    LISTENING,          // 已开启监听，等待主控端发起请求
-    AWAITING_CONFIRM,   // 收到主控端请求，等待本机点击「允许」并核对 4 位校验码
-    SHARING             // 已批准并正在共享屏幕 + 放行触控注入
+    IDLE,
+    LISTENING,
+    AWAITING_CONFIRM,
+    SHARING
 }
 
 data class HostStatusSnapshot(
@@ -43,18 +46,9 @@ data class HostStatusSnapshot(
     val activeSasCode: String? = null,
     val rttMs: Long = -1L,
     val framesSent: Long = 0L,
-    val statusMessage: String = "未开启协助（默认关闭监听，保护设备安全）"
+    val statusMessage: String = ""
 )
 
-/**
- * 被控端（Host）全局单实例状态机与会话安全门控。
- *
- * 行为约定：
- * 1. 默认按需开启监听；
- * 2. 任何远端连接均需经本机点击「允许」并核对 4 位 SAS 校验码；
- * 3. 无障碍触控注入仅在 remoteInputAuthorized == true（即 SHARING 状态）时放行；
- * 4. 通知栏一键停止按钮或应用内停止按钮均可立即断开推流与连接。
- */
 object HostSessionController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -84,17 +78,38 @@ object HostSessionController {
     @Volatile
     private var appContext: Context? = null
 
+    private fun s(@StringRes resId: Int, vararg args: Any): String =
+        LocaleHelper.getString(appContext, resId, *args)
+
     fun attachContext(context: Context) {
         appContext = context.applicationContext
+        refreshLocalizedStatus()
+    }
+
+    fun refreshLocalizedStatus() {
+        val current = _status.value
+        val msg = when (current.state) {
+            HostState.IDLE -> s(R.string.host_status_idle)
+            HostState.LISTENING -> s(R.string.host_status_listening, current.listenPort)
+            HostState.AWAITING_CONFIRM -> s(
+                R.string.host_status_incoming,
+                current.pendingRequest?.controllerName ?: s(R.string.host_remote_controller_fallback)
+            )
+            HostState.SHARING -> s(
+                R.string.host_status_sharing,
+                current.activePeerName ?: s(R.string.host_remote_controller_fallback),
+                current.activeSasCode ?: "----"
+            )
+        }
+        if (msg.isNotBlank()) {
+            _status.value = current.copy(statusMessage = msg)
+        }
     }
 
     fun registerMediaProjectionRequester(requester: () -> Unit) {
         onNeedMediaProjectionPermission = requester
     }
 
-    /**
-     * 供 RemoteInputAccessibilityService 实时校验：未批准时 100% 阻断任何注入指令。
-     */
     fun isRemoteInputAuthorized(): Boolean =
         remoteInputAuthorized.get() && _status.value.state == HostState.SHARING
 
@@ -108,14 +123,13 @@ object HostSessionController {
         _status.value = HostStatusSnapshot(
             state = HostState.LISTENING,
             listenPort = port,
-            statusMessage = "已开启按需协助监听（端口 $port），等待主控端请求…"
+            statusMessage = s(R.string.host_status_listening, port)
         )
 
         acceptJob = scope.launch {
             while (isActive && !listener.isClosed) {
                 val clientSocket = runCatching { listener.accept() }.getOrNull() ?: break
                 clientSocket.tcpNoDelay = true
-                // 同一时刻仅允许一个协助会话，避免后台静默抢占
                 if (activeSession != null && activeSession?.isClosed == false) {
                     runCatching { clientSocket.close() }
                     continue
@@ -135,13 +149,13 @@ object HostSessionController {
         sessionJobs = session.startLoops(
             scope = scope,
             onControl = { msg -> handleIncomingControl(session, msg) },
-            onMediaFrame = { /* Host 不接收远端视频流 */ },
+            onMediaFrame = { /* Host does not receive remote video frames */ },
             onRttUpdated = { rtt ->
                 _status.value = _status.value.copy(rttMs = rtt)
             },
             onDisconnected = { reason ->
                 if (activeSession === session) {
-                    stopActiveSessionOnly("连接已断开：$reason")
+                    stopActiveSessionOnly(s(R.string.host_status_disconnected, reason))
                 }
             }
         )
@@ -150,7 +164,6 @@ object HostSessionController {
     private fun handleIncomingControl(session: P2pSession, message: ControlMessage) {
         when (message) {
             is ControlMessage.AuthRequest -> {
-                // 收到远端请求后，绝不自动放行，强制进入 AWAITING_CONFIRM 等待本机用户物理确认
                 remoteInputAuthorized.set(false)
                 val pending = PendingAuthRequest(
                     controllerName = message.controllerName,
@@ -161,7 +174,7 @@ object HostSessionController {
                 _status.value = _status.value.copy(
                     state = HostState.AWAITING_CONFIRM,
                     pendingRequest = pending,
-                    statusMessage = "收到来自 ${message.controllerName} 的协助请求，请核对 4 位安全码"
+                    statusMessage = s(R.string.host_status_incoming, message.controllerName)
                 )
             }
 
@@ -178,23 +191,19 @@ object HostSessionController {
             }
 
             is ControlMessage.KeyEvent -> {
-                // 基础系统返回键兜底：ESC (27) / Android Back (4)
                 if (isRemoteInputAuthorized() && message.pressed && (message.keyCode == 27 || message.keyCode == 4)) {
                     RemoteInputAccessibilityService.dispatchNavAction(W2wProtocol.NavActionType.BACK)
                 }
             }
 
             is ControlMessage.Disconnect -> {
-                stopActiveSessionOnly("对方主动结束协助（${message.reason}）")
+                stopActiveSessionOnly(s(R.string.host_status_peer_ended, message.reason))
             }
 
             else -> Unit
         }
     }
 
-    /**
-     * 本机用户点击弹窗「允许本次协助」后调用：弹出系统 MediaProjection 授权（如尚未授权），通过后开始推流。
-     */
     fun approvePendingRequest() {
         val pending = _status.value.pendingRequest ?: return
         val session = activeSession ?: return
@@ -208,23 +217,23 @@ object HostSessionController {
                     activePeerPlatform = pending.controllerPlatform,
                     activeSasCode = pending.sasCode,
                     framesSent = 0L,
-                    statusMessage = "正在与 ${pending.controllerName} 共享屏幕（安全码 ${pending.sasCode}）"
+                    statusMessage = s(R.string.host_status_sharing, pending.controllerName, pending.sasCode)
                 )
                 scope.launch(Dispatchers.IO) {
                     val sent = session.sendControl(ControlMessage.AuthDecision(accepted = true))
                     if (!sent && activeSession === session) {
-                        stopActiveSessionOnly("发送授权确认失败，连接已断开")
+                        stopActiveSessionOnly(s(R.string.host_status_auth_send_failed))
                     }
                 }
             } else {
-                rejectPendingRequest("本机取消了录屏授权")
+                rejectPendingRequest(s(R.string.host_status_projection_cancelled))
             }
         }
         val requester = onNeedMediaProjectionPermission
         if (requester != null) {
             requester.invoke()
         } else {
-            rejectPendingRequest("无法调起系统录屏授权界面")
+            rejectPendingRequest(s(R.string.host_status_projection_unavailable))
         }
     }
 
@@ -235,7 +244,8 @@ object HostSessionController {
             callback?.invoke(false)
             return
         }
-        val peerName = _status.value.pendingRequest?.controllerName ?: "远端主控"
+        val peerName = _status.value.pendingRequest?.controllerName
+            ?: s(R.string.host_remote_controller_fallback)
         val sasCode = _status.value.pendingRequest?.sasCode ?: "----"
         callback?.invoke(true)
         ScreenCaptureService.startSharing(
@@ -247,21 +257,20 @@ object HostSessionController {
         )
     }
 
-    fun rejectPendingRequest(reason: String = "被控端用户拒绝了本次连接请求") {
+    fun rejectPendingRequest(reason: String? = null) {
+        val effectiveReason = reason?.takeIf { it.isNotBlank() }
+            ?: s(R.string.host_status_rejected_default)
         remoteInputAuthorized.set(false)
         val sessionToReject = activeSession
-        stopActiveSessionOnly(reason, closeSessionNow = false)
+        stopActiveSessionOnly(effectiveReason, closeSessionNow = false)
         if (sessionToReject != null) {
             scope.launch(Dispatchers.IO) {
-                sessionToReject.sendControl(ControlMessage.AuthDecision(accepted = false, reason = reason))
+                sessionToReject.sendControl(ControlMessage.AuthDecision(accepted = false, reason = effectiveReason))
                 sessionToReject.close()
             }
         }
     }
 
-    /**
-     * 由 ScreenCaptureService 回调，将编码后的 H.264 帧写入当前会话。
-     */
     fun publishEncodedFrame(frame: MediaFrame) {
         if (!isRemoteInputAuthorized()) return
         val session = activeSession ?: return
@@ -271,10 +280,9 @@ object HostSessionController {
         }
     }
 
-    /**
-     * 一键彻底停止协助（关闭共享服务、断开连接、关闭监听端口、吊销无障碍放行）。
-     */
-    fun stopAllSharingAndListening(reason: String = "已停止被控协助并关闭监听端口") {
+    fun stopAllSharingAndListening(reason: String? = null) {
+        val effectiveReason = reason?.takeIf { it.isNotBlank() }
+            ?: s(R.string.host_status_stopped_default)
         remoteInputAuthorized.set(false)
         appContext?.let { ScreenCaptureService.stopSharing(it) }
         val sessionToClose = activeSession
@@ -289,7 +297,7 @@ object HostSessionController {
         _status.value = HostStatusSnapshot(
             state = HostState.IDLE,
             listenPort = 0,
-            statusMessage = reason
+            statusMessage = effectiveReason
         )
         scope.launch(Dispatchers.IO) {
             sessionToClose?.sendControl(ControlMessage.Disconnect("host_stopped"))
@@ -316,7 +324,7 @@ object HostSessionController {
             _status.value = HostStatusSnapshot(
                 state = HostState.LISTENING,
                 listenPort = port,
-                statusMessage = "$reason（端口 $port 仍在按需等待中）"
+                statusMessage = s(R.string.host_status_still_listening, reason, port)
             )
         } else {
             _status.value = HostStatusSnapshot(

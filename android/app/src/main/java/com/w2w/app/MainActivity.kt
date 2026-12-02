@@ -25,12 +25,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.filled.CastConnected
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -41,18 +46,25 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.w2w.app.host.HostSessionController
 import com.w2w.app.host.PendingAuthRequest
+import com.w2w.app.i18n.AppLanguage
+import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.state.AppTab
 import com.w2w.app.state.W2wViewModel
 import com.w2w.app.ui.HomeScreen
@@ -91,14 +103,26 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            W2wTheme {
-                W2wRootContent(
-                    viewModel = viewModel,
-                    onOpenAppInfo = { openAppDetailsSettings() },
-                    onOpenAccessibility = { openAccessibilitySettings() },
-                    onRequestNotification = { requestNotificationPermissionIfNeeded() },
-                    onOpenBatterySettings = { openBatteryOptimizationSettings() }
-                )
+            val appLanguage by viewModel.appLanguage.collectAsState()
+            val baseContext = LocalContext.current
+            val localizedContext = remember(baseContext, appLanguage) {
+                LocaleHelper.localizedContext(baseContext, appLanguage)
+            }
+            CompositionLocalProvider(
+                LocalContext provides localizedContext,
+                LocalConfiguration provides localizedContext.resources.configuration
+            ) {
+                W2wTheme {
+                    W2wRootContent(
+                        viewModel = viewModel,
+                        appLanguage = appLanguage,
+                        onSelectLanguage = { viewModel.setAppLanguage(it) },
+                        onOpenAppInfo = { openAppDetailsSettings() },
+                        onOpenAccessibility = { openAccessibilitySettings() },
+                        onRequestNotification = { requestNotificationPermissionIfNeeded() },
+                        onOpenBatterySettings = { openBatteryOptimizationSettings() }
+                    )
+                }
             }
         }
     }
@@ -127,7 +151,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            viewModel.showToast("当前系统版本无需额外申请通知权限")
+            viewModel.showToast(LocaleHelper.getString(this, R.string.msg_notif_not_needed))
         }
     }
 
@@ -143,11 +167,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun W2wRootContent(
     viewModel: W2wViewModel,
+    appLanguage: AppLanguage,
+    onSelectLanguage: (AppLanguage) -> Unit,
     onOpenAppInfo: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onRequestNotification: () -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
+    val ctx = LocalContext.current
     val selectedTab by viewModel.selectedTab.collectAsState()
     val networkProfile by viewModel.networkProfile.collectAsState()
     val peers by viewModel.discoveredPeers.collectAsState()
@@ -159,6 +186,7 @@ private fun W2wRootContent(
     val toastMessage by viewModel.toastMessage.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    var langMenuExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(toastMessage) {
         toastMessage?.let { msg ->
@@ -177,12 +205,47 @@ private fun W2wRootContent(
                     title = {
                         Text(
                             text = when (selectedTab) {
-                                AppTab.HOME -> "w2w · 连接与发现"
-                                AppTab.HOST -> "w2w · 被控协助"
-                                AppTab.VIEWER -> "w2w · 远程控制"
+                                AppTab.HOME -> ctx.getString(R.string.topbar_home)
+                                AppTab.HOST -> ctx.getString(R.string.topbar_host)
+                                AppTab.VIEWER -> ctx.getString(R.string.topbar_viewer)
                             },
                             fontWeight = FontWeight.Bold
                         )
+                    },
+                    actions = {
+                        Box {
+                            IconButton(onClick = { langMenuExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Language,
+                                    contentDescription = ctx.getString(R.string.cd_language_switch)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = langMenuExpanded,
+                                onDismissRequest = { langMenuExpanded = false }
+                            ) {
+                                val options = listOf(
+                                    AppLanguage.SYSTEM to ctx.getString(R.string.lang_system),
+                                    AppLanguage.EN to ctx.getString(R.string.lang_en),
+                                    AppLanguage.ZH to ctx.getString(R.string.lang_zh),
+                                    AppLanguage.JA to ctx.getString(R.string.lang_ja)
+                                )
+                                options.forEach { (lang, label) ->
+                                    DropdownMenuItem(
+                                        text = { Text(label) },
+                                        trailingIcon = if (appLanguage == lang) {
+                                            { Icon(Icons.Default.Check, contentDescription = null) }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            langMenuExpanded = false
+                                            onSelectLanguage(lang)
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 )
             }
@@ -194,19 +257,19 @@ private fun W2wRootContent(
                         selected = selectedTab == AppTab.HOME,
                         onClick = { viewModel.selectTab(AppTab.HOME) },
                         icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                        label = { Text("连接发现") }
+                        label = { Text(ctx.getString(R.string.nav_home)) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == AppTab.HOST,
                         onClick = { viewModel.selectTab(AppTab.HOST) },
                         icon = { Icon(Icons.AutoMirrored.Filled.ScreenShare, contentDescription = null) },
-                        label = { Text("被控协助") }
+                        label = { Text(ctx.getString(R.string.nav_host)) }
                     )
                     NavigationBarItem(
                         selected = selectedTab == AppTab.VIEWER,
                         onClick = { viewModel.selectTab(AppTab.VIEWER) },
                         icon = { Icon(Icons.Default.CastConnected, contentDescription = null) },
-                        label = { Text("观看控制") }
+                        label = { Text(ctx.getString(R.string.nav_viewer)) }
                     )
                 }
             }
@@ -258,7 +321,6 @@ private fun W2wRootContent(
         }
     }
 
-    // 全局标准连接确认弹窗（核对 4 位校验码后允许或拒绝）
     hostStatus.pendingRequest?.let { pending ->
         IncomingConnectionConfirmDialog(
             request = pending,
@@ -274,15 +336,16 @@ private fun IncomingConnectionConfirmDialog(
     onApprove: () -> Unit,
     onReject: () -> Unit
 ) {
+    val ctx = LocalContext.current
     AlertDialog(
-        onDismissRequest = { /* 必须明确选择允许或拒绝 */ },
+        onDismissRequest = { /* Explicit Allow or Reject required */ },
         properties = DialogProperties(
             dismissOnBackPress = false,
             dismissOnClickOutside = false
         ),
         title = {
             Text(
-                text = "确认远程协助连接",
+                text = ctx.getString(R.string.confirm_dialog_title),
                 fontWeight = FontWeight.Bold
             )
         },
@@ -297,13 +360,13 @@ private fun IncomingConnectionConfirmDialog(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "来源地址：${request.remoteAddress}",
+                    text = ctx.getString(R.string.confirm_dialog_source, request.remoteAddress),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = "请与主控端核对 4 位连接校验码",
+                    text = ctx.getString(R.string.confirm_dialog_sas_hint),
                     style = MaterialTheme.typography.labelMedium
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -322,13 +385,13 @@ private fun IncomingConnectionConfirmDialog(
                     onClick = onReject,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = W2wDangerRed)
                 ) {
-                    Text("拒绝")
+                    Text(ctx.getString(R.string.confirm_dialog_reject))
                 }
                 Button(
                     onClick = onApprove,
                     colors = ButtonDefaults.buttonColors(containerColor = W2wSafeGreen)
                 ) {
-                    Text("允许本次连接")
+                    Text(ctx.getString(R.string.confirm_dialog_approve))
                 }
             }
         }

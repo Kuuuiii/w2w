@@ -6,9 +6,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
+import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.w2w.app.R
 import com.w2w.app.controller.ControllerConnState
 import com.w2w.app.controller.ControllerSessionManager
 import com.w2w.app.controller.ControllerSessionSnapshot
@@ -16,6 +18,8 @@ import com.w2w.app.host.HostSessionController
 import com.w2w.app.host.HostState
 import com.w2w.app.host.HostStatusSnapshot
 import com.w2w.app.host.RemoteInputAccessibilityService
+import com.w2w.app.i18n.AppLanguage
+import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.network.DiscoveredPeer
 import com.w2w.app.network.LanDiscoveryManager
 import com.w2w.app.network.LocalNetworkProfile
@@ -53,7 +57,8 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         ?: W2wProtocol.randomHex(8).also { prefs.edit().putString("device_id", it).apply() }
 
     val localDeviceName: String = prefs.getString("device_name", null)
-        ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android 设备" }
+        ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+            .ifBlank { LocaleHelper.getString(application, R.string.device_default_name) }
 
     val localPubkeyFp: String = prefs.getString("pubkey_fp", null)
         ?: W2wProtocol.randomHex(16).also { prefs.edit().putString("pubkey_fp", it).apply() }
@@ -65,11 +70,14 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         pubkeyFp = localPubkeyFp
     )
 
-    val controllerManager = ControllerSessionManager(localDeviceName)
+    val controllerManager = ControllerSessionManager(application, localDeviceName)
 
     val discoveredPeers: StateFlow<List<DiscoveredPeer>> = discoveryManager.peers
     val hostStatus: StateFlow<HostStatusSnapshot> = HostSessionController.status
     val controllerStatus: StateFlow<ControllerSessionSnapshot> = controllerManager.snapshot
+
+    private val _appLanguage = MutableStateFlow(LocaleHelper.loadSavedLanguage(application))
+    val appLanguage: StateFlow<AppLanguage> = _appLanguage.asStateFlow()
 
     private val _selectedTab = MutableStateFlow(AppTab.HOME)
     val selectedTab: StateFlow<AppTab> = _selectedTab.asStateFlow()
@@ -93,7 +101,6 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         discoveryManager.start(viewModelScope)
         refreshEnvironment()
 
-        // 监听被控状态变化，同步到 LAN 发现信标
         viewModelScope.launch {
             HostSessionController.status.collect { status ->
                 val profile = _networkProfile.value
@@ -109,13 +116,25 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 周期刷新权限与网络状态
         viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
                 refreshEnvironment()
                 delay(5000L)
             }
         }
+    }
+
+    private fun s(@StringRes resId: Int, vararg args: Any): String =
+        LocaleHelper.getString(getApplication(), resId, *args)
+
+    fun setAppLanguage(language: AppLanguage) {
+        if (_appLanguage.value == language) return
+        val ctx = getApplication<Application>()
+        LocaleHelper.saveLanguage(ctx, language)
+        _appLanguage.value = language
+        HostSessionController.refreshLocalizedStatus()
+        controllerManager.refreshLocalizedStatus()
+        refreshEnvironment()
     }
 
     fun selectTab(tab: AppTab) {
@@ -197,13 +216,13 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
             )
         )
         _localOfflineCode.value = W2wProtocol.encodeOfflineCode(signal)
-        showToast("已开启协助监听（端口 $port）并生成本机连接码")
+        showToast(s(R.string.msg_host_started, port))
     }
 
     fun stopHostListening() {
         HostSessionController.stopAllSharingAndListening()
         _localOfflineCode.value = ""
-        showToast("已停止协助并关闭端口")
+        showToast(s(R.string.msg_host_stopped))
     }
 
     fun connectToDiscoveredPeer(peer: DiscoveredPeer) {
@@ -214,7 +233,7 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connectWithOfflineCode(rawCode: String) {
         if (rawCode.isBlank()) {
-            showToast("请先粘贴或输入 w2w1: 连接码")
+            showToast(s(R.string.msg_enter_offline_code_first))
             return
         }
         refreshEnvironment()

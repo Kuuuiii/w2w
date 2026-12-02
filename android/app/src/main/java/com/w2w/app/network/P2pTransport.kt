@@ -1,5 +1,8 @@
 package com.w2w.app.network
 
+import android.content.Context
+import com.w2w.app.R
+import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.protocol.W2wProtocol
 import com.w2w.app.protocol.W2wProtocol.ControlMessage
 import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
@@ -25,13 +28,6 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * 局域网 / Overlay / IPv6 直连点对点会话传输引擎。
- *
- * 线缆复用协议：
- * - 媒体帧：直接使用 SPEC 24B 大端头（魔数 "W2"）+ payload；
- * - 控制帧：魔数 "WC" + 4B 大端 length + UTF-8 JSON ControlMessage。
- */
 class P2pSession(
     private val socket: Socket,
     val remoteAddress: String,
@@ -115,7 +111,7 @@ class P2pSession(
                         magic[0] == W2wProtocol.CONTROL_STREAM_MAGIC[0] && magic[1] == W2wProtocol.CONTROL_STREAM_MAGIC[1] -> {
                             val len = input.readInt()
                             if (len <= 0 || len > W2wProtocol.MAX_CONTROL_PAYLOAD_BYTES) {
-                                throw IllegalStateException("控制帧长度异常: $len")
+                                throw IllegalStateException("Invalid control frame length: $len")
                             }
                             val payload = ByteArray(len)
                             input.readFully(payload)
@@ -138,7 +134,7 @@ class P2pSession(
 
                         else -> {
                             throw IllegalStateException(
-                                "未知协议帧头魔数: 0x%02X 0x%02X".format(magic[0], magic[1])
+                                "Unknown frame magic: 0x%02X 0x%02X".format(magic[0], magic[1])
                             )
                         }
                     }
@@ -175,9 +171,6 @@ class P2pSession(
 }
 
 object P2pTransport {
-    /**
-     * 按需启动被控端临时监听（遵循安全红线：默认不监听，用户点击开启后才打开，停止后立刻关闭）。
-     */
     fun openHostListener(preferredPort: Int = W2wProtocol.DEFAULT_SIGNAL_PORT): ServerSocket {
         return runCatching {
             ServerSocket().apply {
@@ -189,22 +182,23 @@ object P2pTransport {
         }
     }
 
-    /**
-     * 主控端按候选地址优先级直连被控端（Overlay > LAN > IPv6 > 其他），失败时返回结构化诊断三元组。
-     */
     fun connectToTarget(
         candidates: List<W2wProtocol.IceCandidateInfo>,
         localProfile: LocalNetworkProfile,
-        timeoutMs: Int = 4500
+        timeoutMs: Int = 4500,
+        context: Context? = null
     ): Result<P2pSession> {
+        val localized = context?.let { LocaleHelper.localizedContext(it) }
         if (candidates.isEmpty()) {
             return Result.failure(
                 P2pDiagnosticException(
                     DiagnosticTriplet(
                         localNet = localProfile.summaryLabel,
-                        remoteNet = "无候选地址",
-                        failureReason = "对端未提供任何可达的 IP/端口候选地址。",
-                        suggestedAction = "请确认被控端已点击「开启被控协助」，并重新复制最新连接码或在局域网刷新发现列表。",
+                        remoteNet = localized?.getString(R.string.p2p_no_candidates_remote) ?: "No candidates",
+                        failureReason = localized?.getString(R.string.p2p_no_candidates_reason)
+                            ?: "Peer did not provide any reachable IP/port candidates.",
+                        suggestedAction = localized?.getString(R.string.p2p_no_candidates_action)
+                            ?: "Ensure Hosting is enabled on the target device, then copy a fresh offline code or refresh LAN discovery.",
                         severity = DiagnosticSeverity.ERROR
                     )
                 )
@@ -232,10 +226,13 @@ object P2pTransport {
         }
 
         val remoteSummary = sorted.joinToString(", ") { "${it.ip}:${it.port}(${it.kind})" }
+        val errMsg = lastError?.message ?: "Connection failed"
         val suggestion = if (localProfile.isCellular && !localProfile.hasOverlay) {
-            "本机当前为蜂窝移动网且无 Overlay，建议切至同一 WiFi，或双端开启 Tailscale / EasyTier 后重试。"
+            localized?.getString(R.string.p2p_connect_failed_cell_action)
+                ?: "This device is on cellular without Overlay. Switch to the same Wi-Fi, or enable Tailscale / EasyTier on both devices."
         } else {
-            "请确认双方处于同一局域网或同一 Overlay 虚拟网，且被控端已开启协助、防火墙未拦截端口。"
+            localized?.getString(R.string.p2p_connect_failed_lan_action)
+                ?: "Ensure both devices share a LAN or Overlay network, Hosting is active, and the firewall allows the port."
         }
 
         return Result.failure(
@@ -243,7 +240,8 @@ object P2pTransport {
                 DiagnosticTriplet(
                     localNet = localProfile.summaryLabel,
                     remoteNet = remoteSummary,
-                    failureReason = "直连所有候选地址超时或被拒：${lastError?.message ?: "Connection failed"}",
+                    failureReason = localized?.getString(R.string.p2p_connect_failed_reason, errMsg)
+                        ?: "All direct candidates timed out or were refused: $errMsg",
                     suggestedAction = suggestion,
                     severity = DiagnosticSeverity.ERROR
                 )

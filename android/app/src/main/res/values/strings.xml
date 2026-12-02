@@ -1,8 +1,165 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">w2w 远程协助</string>
-    <string name="accessibility_service_label">w2w 远程触控协助</string>
-    <string name="accessibility_service_description">仅在您本机手动开启协助并核对 4 位安全码点击「允许」后，执行远端传入的点击、滑动与系统导航指令；断开共享后立即失效。</string>
-    <string name="notification_channel_sharing_name">屏幕共享状态</string>
-    <string name="notification_channel_sharing_desc">屏幕共享期间常驻显示，可一键停止共享。</string>
+    <string name="app_name">w2w Remote Desktop</string>
+    <string name="accessibility_service_label">w2w Remote Touch Assistance</string>
+    <string name="accessibility_service_description">Executes remote touch, swipe, and navigation commands only after you manually start hosting, verify the 4-digit SAS code, and tap Allow. Disabled immediately when sharing stops.</string>
+    <string name="notification_channel_sharing_name">Screen Sharing Status</string>
+    <string name="notification_channel_sharing_desc">Persistent indicator while screen sharing is active, with a one-tap stop action.</string>
+
+    <!-- Navigation & Language -->
+    <string name="topbar_home">w2w · Connect &amp; Discover</string>
+    <string name="topbar_host">w2w · Host &amp; Share</string>
+    <string name="topbar_viewer">w2w · Remote Viewer</string>
+    <string name="nav_home">Connect</string>
+    <string name="nav_host">Host</string>
+    <string name="nav_viewer">Viewer</string>
+    <string name="cd_language_switch">Switch language</string>
+    <string name="lang_system">Follow System</string>
+    <string name="lang_en">English</string>
+    <string name="lang_zh">简体中文</string>
+    <string name="lang_ja">日本語</string>
+
+    <!-- Common -->
+    <string name="action_copy">Copy</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_refresh_network">Refresh network</string>
+    <string name="msg_clipboard_empty">Clipboard is empty</string>
+    <string name="msg_copied_local_code">Copied local offline code</string>
+    <string name="msg_notif_not_needed">Notification permission is not required on this Android version</string>
+    <string name="msg_host_started">Host listening started on port %1$d; offline code generated</string>
+    <string name="msg_host_stopped">Host assistance stopped and port closed</string>
+    <string name="msg_enter_offline_code_first">Please paste or enter a w2w1: offline code first</string>
+    <string name="device_default_name">Android Device</string>
+
+    <!-- Home Screen -->
+    <string name="home_cellular_hint_title">Cellular Network Notice</string>
+    <string name="home_diag_title">Connection Diagnostics</string>
+    <string name="home_offline_title">Offline Connection Code (Serverless P2P)</string>
+    <string name="home_offline_desc">Paste a peer\'s w2w1: code to connect directly, or generate your own code to share with a controller.</string>
+    <string name="home_offline_input_label">Enter or paste w2w1:… code</string>
+    <string name="home_btn_connect_peer">Connect</string>
+    <string name="home_btn_generate_code">Generate My Code</string>
+    <string name="home_nearby_title">Nearby &amp; Overlay Devices (%1$d)</string>
+    <string name="home_nearby_empty_title">No LAN or Overlay devices discovered yet</string>
+    <string name="home_nearby_empty_desc">Open w2w on another Windows, macOS, Linux, or Android device on the same network to see it here automatically.</string>
+    <string name="home_engine_summary">Engine: %1$s · Preferred: %2$s</string>
+    <string name="home_btn_direct_connect">Connect</string>
+    <string name="home_btn_try_connect">Try Connect</string>
+
+    <!-- Diagnostics Card -->
+    <string name="diag_local">Local: %1$s</string>
+    <string name="diag_remote">Remote: %1$s</string>
+    <string name="diag_reason">Reason: %1$s</string>
+    <string name="diag_action">Suggestion: %1$s</string>
+
+    <!-- Channel & Network Profile -->
+    <string name="channel_overlay">Overlay</string>
+    <string name="channel_lan">LAN</string>
+    <string name="channel_ipv6">IPv6 Direct</string>
+    <string name="channel_cellular">Cellular</string>
+    <string name="channel_unknown">Offline/Unknown</string>
+    <string name="net_summary_wifi_overlay">Wi-Fi + Overlay (%1$s)</string>
+    <string name="net_summary_cell_overlay">Cellular + Overlay (%1$s)</string>
+    <string name="net_summary_overlay">Overlay (%1$s)</string>
+    <string name="net_summary_wifi_lan">Wi-Fi LAN (%1$s)</string>
+    <string name="net_summary_cell_ipv6">Cellular (IPv6 available, no Overlay)</string>
+    <string name="net_summary_cell_cgnat">Cellular (CGNAT, no Overlay)</string>
+    <string name="net_summary_none">No active LAN or Overlay interface detected</string>
+    <string name="net_pending_peer">Pending remote peer</string>
+    <string name="net_cell_reason">Device is on 4G/5G cellular (carrier CGNAT) with no active Overlay interface (tun0/Tailscale/EasyTier).</string>
+    <string name="net_cell_action">Direct P2P hosting over raw cellular may be blocked by carrier NAT. Connect to the same Wi-Fi, or start your installed Tailscale / EasyTier / ZeroTier (w2w reuses it automatically).</string>
+
+    <!-- Host Screen -->
+    <string name="host_cellular_hint_title">Cellular Host Notice</string>
+    <string name="host_banner_sharing">Screen Sharing Active</string>
+    <string name="host_banner_peer">Controller: %1$s (%2$s) · SAS %3$s</string>
+    <string name="host_banner_stats">Sent %1$d frames · RTT %2$s</string>
+    <string name="host_btn_stop_now">Stop Sharing Now</string>
+    <string name="host_card_title">Host / Share This Screen</string>
+    <string name="host_btn_start">Start Hosting</string>
+    <string name="host_btn_stop">Stop Hosting &amp; Close Port</string>
+    <string name="host_local_code_label">Local offline code (share with controller):</string>
+    <string name="host_perm_title">Android System Permissions</string>
+    <string name="host_perm_step1_title">1. Allow Restricted Settings (Android 13+)</string>
+    <string name="host_perm_step1_desc">If Accessibility is greyed out after sideloading the APK, open App Info → top-right menu → Allow restricted settings.</string>
+    <string name="host_perm_step1_btn">Open App Info</string>
+    <string name="host_perm_step2_title">2. Enable Accessibility Touch Service</string>
+    <string name="host_perm_step2_desc">Allows remote taps, swipes, and Back/Home navigation; active only after you approve a session.</string>
+    <string name="host_perm_step2_enabled">Enabled</string>
+    <string name="host_perm_step2_open">Enable Now</string>
+    <string name="host_perm_step3_title">3. Notifications &amp; Background Reliability</string>
+    <string name="host_perm_step3_desc">Keeps the active screen-sharing status notification (with one-tap Stop) visible and prevents background termination.</string>
+    <string name="host_perm_step3_notif">Grant Notifications</string>
+    <string name="host_perm_step3_battery">Battery Settings</string>
+
+    <!-- Incoming Confirmation Dialog -->
+    <string name="confirm_dialog_title">Confirm Remote Assistance</string>
+    <string name="confirm_dialog_source">Source: %1$s</string>
+    <string name="confirm_dialog_sas_hint">Verify this 4-digit SAS code matches the controller</string>
+    <string name="confirm_dialog_reject">Reject</string>
+    <string name="confirm_dialog_approve">Allow Session</string>
+
+    <!-- Host Status & Notification -->
+    <string name="host_status_idle">Not hosting (listener closed by default)</string>
+    <string name="host_status_listening">Listening on demand (port %1$d), waiting for controller…</string>
+    <string name="host_status_disconnected">Disconnected: %1$s</string>
+    <string name="host_status_incoming">Incoming request from %1$s; verify the 4-digit SAS code</string>
+    <string name="host_status_peer_ended">Controller ended the session (%1$s)</string>
+    <string name="host_status_sharing">Sharing screen with %1$s (SAS %2$s)</string>
+    <string name="host_status_auth_send_failed">Failed to send approval confirmation; connection closed</string>
+    <string name="host_status_projection_cancelled">Screen capture authorization cancelled</string>
+    <string name="host_status_projection_unavailable">Unable to open system screen capture dialog</string>
+    <string name="host_status_rejected_default">Host user rejected the connection request</string>
+    <string name="host_status_stopped_default">Hosting stopped and listener port closed</string>
+    <string name="host_status_still_listening">%1$s (port %2$d still listening)</string>
+    <string name="host_status_stopped_notif">Screen sharing stopped from notification bar</string>
+    <string name="host_status_stopped_system">Screen sharing stopped by system</string>
+    <string name="host_remote_controller_fallback">Remote Controller</string>
+    <string name="host_unknown_peer">Unknown</string>
+    <string name="notif_sharing_title">Screen Sharing Active (SAS %1$s)</string>
+    <string name="notif_sharing_text">Controller: %1$s · Tap Stop to disconnect immediately</string>
+    <string name="notif_sharing_stop">Stop Sharing</string>
+
+    <!-- Controller / Viewer Screen -->
+    <string name="viewer_unconnected_title">No Remote Device Connected</string>
+    <string name="viewer_cd_toggle_toolbar">Toggle toolbar</string>
+    <string name="viewer_btn_disconnect">Disconnect</string>
+    <string name="viewer_state_connecting">Establishing direct connection…</string>
+    <string name="viewer_state_awaiting">Waiting for host approval</string>
+    <string name="viewer_state_disconnected">No active session</string>
+    <string name="viewer_sas_label">4-Digit SAS Code</string>
+    <string name="viewer_btn_back_home">Back to Home</string>
+    <string name="viewer_text_input_placeholder">Type ASCII text to send</string>
+    <string name="viewer_cd_send">Send</string>
+    <string name="viewer_mode_touchpad">Touchpad</string>
+    <string name="viewer_mode_direct">Direct</string>
+    <string name="viewer_key_right_click">Right Click</string>
+    <string name="viewer_key_keyboard">Keyboard</string>
+    <string name="viewer_nav_back">Back</string>
+    <string name="viewer_nav_home">Home</string>
+    <string name="viewer_nav_recents">Recents</string>
+    <string name="viewer_nav_notifications">Notifs</string>
+    <string name="viewer_nav_power">Power</string>
+
+    <!-- Controller Status & Transport Diagnostics -->
+    <string name="ctrl_status_disconnected">Disconnected</string>
+    <string name="ctrl_status_code_parse_failed">Invalid offline code</string>
+    <string name="ctrl_diag_remote_offline">Offline code</string>
+    <string name="ctrl_diag_code_invalid">Malformed connection code</string>
+    <string name="ctrl_diag_code_action">Copy the entire w2w1: offline code without missing any leading or trailing characters.</string>
+    <string name="ctrl_status_connecting">Connecting to %1$s…</string>
+    <string name="ctrl_status_connect_failed">Connection failed</string>
+    <string name="ctrl_diag_connect_action">Check that both devices can reach each other and that Hosting is enabled on the target device.</string>
+    <string name="ctrl_status_awaiting">Connected to %1$s; waiting for host to verify SAS %2$s and tap Allow…</string>
+    <string name="ctrl_status_session_ended">Session ended: %1$s</string>
+    <string name="ctrl_status_connected">Connected (SAS %1$s)</string>
+    <string name="ctrl_status_rejected_default">Host rejected the request</string>
+    <string name="ctrl_diag_rejected_action">Verify the 4-digit SAS code with the host and try again.</string>
+    <string name="ctrl_status_host_ended">Host ended sharing (%1$s)</string>
+    <string name="p2p_no_candidates_remote">No candidates</string>
+    <string name="p2p_no_candidates_reason">Peer did not provide any reachable IP/port candidates.</string>
+    <string name="p2p_no_candidates_action">Ensure Hosting is enabled on the target device, then copy a fresh offline code or refresh LAN discovery.</string>
+    <string name="p2p_connect_failed_reason">All direct candidates timed out or were refused: %1$s</string>
+    <string name="p2p_connect_failed_cell_action">This device is on cellular without Overlay. Switch to the same Wi-Fi, or enable Tailscale / EasyTier on both devices.</string>
+    <string name="p2p_connect_failed_lan_action">Ensure both devices share a LAN or Overlay network, Hosting is active, and the firewall allows the port.</string>
 </resources>

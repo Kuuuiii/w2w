@@ -1,5 +1,8 @@
 package com.w2w.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,14 +33,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.w2w.app.R
 import com.w2w.app.host.HostState
 import com.w2w.app.host.HostStatusSnapshot
 import com.w2w.app.network.LocalNetworkProfile
@@ -78,14 +79,15 @@ fun HostScreen(
             )
         }
 
-        // 蜂窝网通道提示
         networkProfile.yellowCardWarning?.let { warning ->
             item {
-                DiagnosticCard(title = "蜂窝移动网被控提示", diagnostic = warning)
+                DiagnosticCard(
+                    title = context.getString(R.string.host_cellular_hint_title),
+                    diagnostic = warning
+                )
             }
         }
 
-        // 正在共享时的常驻醒目红条
         if (hostStatus.state == HostState.SHARING) {
             item {
                 Card(
@@ -95,19 +97,28 @@ fun HostScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "正在共享屏幕",
+                            text = context.getString(R.string.host_banner_sharing),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "主控方：${hostStatus.activePeerName ?: "未知"} (${hostStatus.activePeerPlatform ?: "-"}) · 校验码 ${hostStatus.activeSasCode ?: "----"}",
+                            text = context.getString(
+                                R.string.host_banner_peer,
+                                hostStatus.activePeerName ?: context.getString(R.string.host_unknown_peer),
+                                hostStatus.activePeerPlatform ?: "-",
+                                hostStatus.activeSasCode ?: "----"
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White.copy(alpha = 0.92f)
                         )
                         Text(
-                            text = "已推流 ${hostStatus.framesSent} 帧 · RTT ${if (hostStatus.rttMs >= 0) "${hostStatus.rttMs} ms" else "--"}",
+                            text = context.getString(
+                                R.string.host_banner_stats,
+                                hostStatus.framesSent,
+                                if (hostStatus.rttMs >= 0) "${hostStatus.rttMs} ms" else "--"
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.85f)
                         )
@@ -122,14 +133,16 @@ fun HostScreen(
                         ) {
                             Icon(Icons.Default.StopCircle, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("立即停止共享", fontWeight = FontWeight.Bold)
+                            Text(
+                                context.getString(R.string.host_btn_stop_now),
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }
             }
         }
 
-        // 按需开启/关闭被控协助控制卡片
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -137,13 +150,15 @@ fun HostScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "本机被控协助",
+                        text = context.getString(R.string.host_card_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = hostStatus.statusMessage,
+                        text = hostStatus.statusMessage.ifBlank {
+                            context.getString(R.string.host_status_idle)
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -154,7 +169,7 @@ fun HostScreen(
                             onClick = onStartHost,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("开启被控协助")
+                            Text(context.getString(R.string.host_btn_start))
                         }
                     } else {
                         Button(
@@ -162,14 +177,14 @@ fun HostScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = W2wDangerRed),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("停止协助并关闭监听")
+                            Text(context.getString(R.string.host_btn_stop))
                         }
                     }
 
                     if (localOfflineCode.isNotBlank()) {
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "本机离线连接码（发送给主控端）：",
+                            text = context.getString(R.string.host_local_code_label),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium
                         )
@@ -194,9 +209,12 @@ fun HostScreen(
                                 IconButton(onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     cm?.setPrimaryClip(ClipData.newPlainText("w2w_code", localOfflineCode))
-                                    onShowMessage("已复制本机连接码")
+                                    onShowMessage(context.getString(R.string.msg_copied_local_code))
                                 }) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = "复制")
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = context.getString(R.string.action_copy)
+                                    )
                                 }
                             }
                         }
@@ -205,7 +223,6 @@ fun HostScreen(
             }
         }
 
-        // 标准 Android 系统权限快捷配置卡片（无障碍 / Android 13+ 受限设置 / 通知与保活）
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -216,32 +233,40 @@ fun HostScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "系统权限快捷配置",
+                        text = context.getString(R.string.host_perm_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
 
                     PermissionStepRow(
-                        title = "1. Android 13+ 允许受限设置",
-                        desc = "直接安装 APK 后若系统禁用无障碍开关，请前往「应用信息 → 右上角菜单 → 允许受限设置」。",
+                        title = context.getString(R.string.host_perm_step1_title),
+                        desc = context.getString(R.string.host_perm_step1_desc),
                         granted = permissions.accessibilityEnabled,
-                        actionLabel = "打开应用信息",
+                        actionLabel = context.getString(R.string.host_perm_step1_btn),
                         onAction = onOpenAppInfoForRestrictedSettings
                     )
 
                     PermissionStepRow(
-                        title = "2. 开启无障碍触控服务",
-                        desc = "用于接收远端点击、滑动与返回/主页导航操作；仅在每次手动批准共享后生效。",
+                        title = context.getString(R.string.host_perm_step2_title),
+                        desc = context.getString(R.string.host_perm_step2_desc),
                         granted = permissions.accessibilityEnabled,
-                        actionLabel = if (permissions.accessibilityEnabled) "已开启" else "前往开启",
+                        actionLabel = if (permissions.accessibilityEnabled) {
+                            context.getString(R.string.host_perm_step2_enabled)
+                        } else {
+                            context.getString(R.string.host_perm_step2_open)
+                        },
                         onAction = onOpenAccessibilitySettings
                     )
 
                     PermissionStepRow(
-                        title = "3. 通知权限与后台保活",
-                        desc = "确保屏幕共享状态通知常驻显示（含一键停止按钮）且不被系统后台回收。",
+                        title = context.getString(R.string.host_perm_step3_title),
+                        desc = context.getString(R.string.host_perm_step3_desc),
                         granted = permissions.notificationGranted && permissions.batteryOptimizationIgnored,
-                        actionLabel = if (!permissions.notificationGranted) "授予通知权限" else "电池优化设置",
+                        actionLabel = if (!permissions.notificationGranted) {
+                            context.getString(R.string.host_perm_step3_notif)
+                        } else {
+                            context.getString(R.string.host_perm_step3_battery)
+                        },
                         onAction = {
                             if (!permissions.notificationGranted) {
                                 onRequestNotificationPermission()

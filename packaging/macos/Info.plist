@@ -8,10 +8,18 @@
   <string>w2w Remote Desktop</string>
   <key>CFBundleExecutable</key>
   <string>w2w-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>w2w</string>
   <key>CFBundleIdentifier</key>
   <string>org.w2w.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh_CN</string>
+    <string>ja</string>
+  </array>
   <key>CFBundleName</key>
   <string>w2w</string>
   <key>CFBundlePackageType</key>

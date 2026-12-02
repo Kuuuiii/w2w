@@ -24,6 +24,7 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.w2w.app.MainActivity
 import com.w2w.app.R
+import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.protocol.W2wProtocol
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,7 +61,9 @@ class ScreenCaptureService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopCaptureInternal()
-                HostSessionController.stopAllSharingAndListening("已通过通知栏一键停止屏幕共享")
+                HostSessionController.stopAllSharingAndListening(
+                    LocaleHelper.getString(this, R.string.host_status_stopped_notif)
+                )
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -71,7 +74,8 @@ class ScreenCaptureService : Service() {
             }
 
             ACTION_START -> {
-                val peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: "远端主控"
+                val peerName = intent.getStringExtra(EXTRA_PEER_NAME)
+                    ?: LocaleHelper.getString(this, R.string.host_remote_controller_fallback)
                 val sasCode = intent.getStringExtra(EXTRA_SAS_CODE) ?: "----"
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
                 val projectionData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -95,7 +99,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startForegroundWithCompliance(peerName: String, sasCode: String) {
-        ensureNotificationChannel(this)
+        val locCtx = LocaleHelper.localizedContext(this)
+        ensureNotificationChannel(locCtx)
         val openAppIntent = PendingIntent.getActivity(
             this,
             100,
@@ -114,8 +119,8 @@ class ScreenCaptureService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("正在共享本机屏幕（安全码 $sasCode）")
-            .setContentText("当前协助方：$peerName · 点击下方按钮可随时立即切断")
+            .setContentTitle(locCtx.getString(R.string.notif_sharing_title, sasCode))
+            .setContentText(locCtx.getString(R.string.notif_sharing_text, peerName))
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -123,7 +128,7 @@ class ScreenCaptureService : Service() {
             .setContentIntent(openAppIntent)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "立即停止共享",
+                locCtx.getString(R.string.notif_sharing_stop),
                 stopIntent
             )
             .build()
@@ -150,7 +155,9 @@ class ScreenCaptureService : Service() {
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stopCaptureInternal()
-                HostSessionController.stopAllSharingAndListening("系统已停止屏幕共享")
+                HostSessionController.stopAllSharingAndListening(
+                    LocaleHelper.getString(this@ScreenCaptureService, R.string.host_status_stopped_system)
+                )
                 stopSelf()
             }
         }, null)

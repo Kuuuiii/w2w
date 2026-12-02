@@ -50,12 +50,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.w2w.app.R
 import com.w2w.app.controller.ControllerConnState
 import com.w2w.app.controller.ControllerSessionManager
 import com.w2w.app.controller.ControllerSessionSnapshot
@@ -73,6 +75,7 @@ fun ViewerScreen(
     onToggleInputMode: () -> Unit,
     onDisconnect: () -> Unit
 ) {
+    val context = LocalContext.current
     var surfaceSize by remember { mutableStateOf(IntSize(1, 1)) }
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
@@ -80,7 +83,6 @@ fun ViewerScreen(
     var showTextInput by remember { mutableStateOf(false) }
     var textDraft by remember { mutableStateOf("") }
 
-    // 触控状态（跨回调保存）
     val touchState = remember { TouchGestureState() }
 
     Box(
@@ -89,7 +91,6 @@ fun ViewerScreen(
             .background(Color.Black)
             .onSizeChanged { surfaceSize = it }
     ) {
-        // 全屏硬件解码 SurfaceView + 原生多点触控监听
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -136,7 +137,6 @@ fun ViewerScreen(
             }
         )
 
-        // 触控板模式下绘制可见虚拟光标
         if (inputMode == ControlInputMode.TOUCHPAD && snapshot.state == ControllerConnState.CONNECTED) {
             Box(
                 modifier = Modifier
@@ -151,7 +151,6 @@ fun ViewerScreen(
             )
         }
 
-        // 顶部状态栏（设备名 + 通道类型 + RTT + FPS + 断开按钮）
         Surface(
             color = Color.Black.copy(alpha = 0.65f),
             shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
@@ -171,7 +170,9 @@ fun ViewerScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = snapshot.remoteName.ifBlank { "未连接远程设备" },
+                            text = snapshot.remoteName.ifBlank {
+                                context.getString(R.string.viewer_unconnected_title)
+                            },
                             color = Color.White,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
@@ -193,7 +194,7 @@ fun ViewerScreen(
                 IconButton(onClick = { showToolbar = !showToolbar }) {
                     Icon(
                         imageVector = Icons.Default.Keyboard,
-                        contentDescription = "工具栏开关",
+                        contentDescription = context.getString(R.string.viewer_cd_toggle_toolbar),
                         tint = Color.White
                     )
                 }
@@ -203,12 +204,11 @@ fun ViewerScreen(
                 ) {
                     Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("断开")
+                    Text(context.getString(R.string.viewer_btn_disconnect))
                 }
             }
         }
 
-        // 连接中 / 等待对方确认 / 断开提示浮层
         if (snapshot.state != ControllerConnState.CONNECTED) {
             Card(
                 modifier = Modifier
@@ -223,9 +223,9 @@ fun ViewerScreen(
                 ) {
                     Text(
                         text = when (snapshot.state) {
-                            ControllerConnState.CONNECTING -> "正在建立直连…"
-                            ControllerConnState.AWAITING_HOST_APPROVAL -> "等待对端确认连接"
-                            else -> "当前未连接会话"
+                            ControllerConnState.CONNECTING -> context.getString(R.string.viewer_state_connecting)
+                            ControllerConnState.AWAITING_HOST_APPROVAL -> context.getString(R.string.viewer_state_awaiting)
+                            else -> context.getString(R.string.viewer_state_disconnected)
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
@@ -233,7 +233,7 @@ fun ViewerScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     if (snapshot.sasCode.isNotBlank() && snapshot.state == ControllerConnState.AWAITING_HOST_APPROVAL) {
                         Text(
-                            text = "4 位连接校验码",
+                            text = context.getString(R.string.viewer_sas_label),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -254,13 +254,12 @@ fun ViewerScreen(
                     )
                     Spacer(modifier = Modifier.height(14.dp))
                     Button(onClick = onDisconnect) {
-                        Text("返回首页")
+                        Text(context.getString(R.string.viewer_btn_back_home))
                     }
                 }
             }
         }
 
-        // 底部悬浮键鼠与 Android 导航工具栏
         if (showToolbar && snapshot.state == ControllerConnState.CONNECTED) {
             Surface(
                 color = Color.Black.copy(alpha = 0.78f),
@@ -275,7 +274,6 @@ fun ViewerScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // 软键盘文本发送栏（按需展开）
                     if (showTextInput) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -286,7 +284,9 @@ fun ViewerScreen(
                                 value = textDraft,
                                 onValueChange = { textDraft = it },
                                 modifier = Modifier.weight(1f),
-                                placeholder = { Text("输入 ASCII 文本发送至远端") },
+                                placeholder = {
+                                    Text(context.getString(R.string.viewer_text_input_placeholder))
+                                },
                                 singleLine = true
                             )
                             IconButton(onClick = {
@@ -295,12 +295,15 @@ fun ViewerScreen(
                                 }
                                 textDraft = ""
                             }) {
-                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送", tint = Color.White)
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = context.getString(R.string.viewer_cd_send),
+                                    tint = Color.White
+                                )
                             }
                         }
                     }
 
-                    // 第一排：触控模式切换 + 鼠标左右键 + 桌面快捷键
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         item {
                             FilledTonalButton(onClick = onToggleInputMode) {
@@ -314,11 +317,17 @@ fun ViewerScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text(if (inputMode == ControlInputMode.TOUCHPAD) "触控板" else "直触")
+                                Text(
+                                    if (inputMode == ControlInputMode.TOUCHPAD) {
+                                        context.getString(R.string.viewer_mode_touchpad)
+                                    } else {
+                                        context.getString(R.string.viewer_mode_direct)
+                                    }
+                                )
                             }
                         }
                         item {
-                            QuickKeyChip("右键") {
+                            QuickKeyChip(context.getString(R.string.viewer_key_right_click)) {
                                 controllerManager.sendPointer(
                                     W2wProtocol.PointerAction.DOWN,
                                     cursorNormX,
@@ -333,7 +342,11 @@ fun ViewerScreen(
                                 )
                             }
                         }
-                        item { QuickKeyChip("软键盘") { showTextInput = !showTextInput } }
+                        item {
+                            QuickKeyChip(context.getString(R.string.viewer_key_keyboard)) {
+                                showTextInput = !showTextInput
+                            }
+                        }
                         item { QuickKeyChip("Esc") { controllerManager.sendKeyTap(27) } }
                         item { QuickKeyChip("Tab") { controllerManager.sendKeyTap(9) } }
                         item { QuickKeyChip("Ctrl+C") { controllerManager.sendKeyTap('C'.code, modifiers = W2wProtocol.MOD_CTRL) } }
@@ -343,25 +356,39 @@ fun ViewerScreen(
                         item { QuickKeyChip("Enter") { controllerManager.sendKeyTap(13) } }
                     }
 
-                    // 第二排：被控端为 Android 时显示系统导航快捷栏
                     if (snapshot.remotePlatform.equals(W2wProtocol.PLATFORM_ANDROID, ignoreCase = true)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceEvenly
                         ) {
-                            NavShortcutButton(Icons.AutoMirrored.Filled.ArrowBack, "返回") {
+                            NavShortcutButton(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                context.getString(R.string.viewer_nav_back)
+                            ) {
                                 controllerManager.sendAndroidNav(W2wProtocol.NavActionType.BACK)
                             }
-                            NavShortcutButton(Icons.Default.Home, "主页") {
+                            NavShortcutButton(
+                                Icons.Default.Home,
+                                context.getString(R.string.viewer_nav_home)
+                            ) {
                                 controllerManager.sendAndroidNav(W2wProtocol.NavActionType.HOME)
                             }
-                            NavShortcutButton(Icons.Default.ViewCarousel, "多任务") {
+                            NavShortcutButton(
+                                Icons.Default.ViewCarousel,
+                                context.getString(R.string.viewer_nav_recents)
+                            ) {
                                 controllerManager.sendAndroidNav(W2wProtocol.NavActionType.RECENTS)
                             }
-                            NavShortcutButton(Icons.Default.Notifications, "通知栏") {
+                            NavShortcutButton(
+                                Icons.Default.Notifications,
+                                context.getString(R.string.viewer_nav_notifications)
+                            ) {
                                 controllerManager.sendAndroidNav(W2wProtocol.NavActionType.NOTIFICATIONS)
                             }
-                            NavShortcutButton(Icons.Default.PowerSettingsNew, "电源") {
+                            NavShortcutButton(
+                                Icons.Default.PowerSettingsNew,
+                                context.getString(R.string.viewer_nav_power)
+                            ) {
                                 controllerManager.sendAndroidNav(W2wProtocol.NavActionType.POWER_DIALOG)
                             }
                         }
@@ -476,7 +503,6 @@ private fun handleSurfaceTouch(
             if (state.twoFingerMode) {
                 val elapsed = System.currentTimeMillis() - state.downTimeMs
                 if (elapsed < 260L && !state.moved) {
-                    // 双指轻触映射右键点击
                     onPointer(W2wProtocol.PointerAction.DOWN, cx, cy, W2wProtocol.BUTTON_RIGHT, 0f)
                     onPointer(W2wProtocol.PointerAction.UP, cx, cy, W2wProtocol.BUTTON_RIGHT, 0f)
                 }
@@ -490,7 +516,6 @@ private fun handleSurfaceTouch(
                 setCursor(nx, ny)
                 onPointer(W2wProtocol.PointerAction.UP, nx, ny, W2wProtocol.BUTTON_LEFT, 0f)
             } else if (!state.moved) {
-                // 触控板单指轻触映射左键点击
                 onPointer(W2wProtocol.PointerAction.DOWN, cx, cy, W2wProtocol.BUTTON_LEFT, 0f)
                 onPointer(W2wProtocol.PointerAction.UP, cx, cy, W2wProtocol.BUTTON_LEFT, 0f)
             }
