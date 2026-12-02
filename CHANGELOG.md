@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.1] - 2026-12-02
+
+### Added
+- **Unified One-Step Connect Code (`w2w1:...`) on Desktop & Android**: Added a dedicated "Connect Code Direct" sub-card inside Desktop's Quick Direct Connect panel and unified PC/Android labels around **"Host Connect Code" / "本机连接码"** (clarifying two-way Offer/Answer as Desktop-to-Desktop WAN WebRTC only).
+- **Windows Application Manifest, `VERSIONINFO` & Optional CI Authenticode Signing**: Embedded `RT_MANIFEST` (`asInvoker`, Windows 10/11 compatibility, `PerMonitorV2`, `longPathAware`) and full `VERSIONINFO` metadata into `w2w-desktop.exe` via `build.rs`, plus optional `signtool.exe` SHA-256 Authenticode signing in `.github/workflows/release.yml`.
+- **Expanded Bilingual README**: Added verified hardware/software test matrix, tiered system & network requirements (Office / 120–165 Hz Cross-Device / 240 FPS Gaming Mode), Windows SmartScreen guidance, and a step-by-step usage guide.
+
+### Fixed
+- **Windows Black Console Window Eliminated**: Switched `w2w-desktop.exe` to `#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` with on-demand `AttachConsole(ATTACH_PARENT_PROCESS)` for CLI flags (`--headless-self-test`, `--help`, `--version`).
+- **Desktop→Phone QR Scanning Reliability**: Filtered host-only virtual bridges (WSL / Hyper-V / Docker), capped redundant temporary IPv6 addresses, trimmed unused fields in direct QR payloads, enlarged the Desktop QR box to `240×240 px` with a 4-module quiet zone, and upgraded Android's CameraX QR scanner to `1280×720` with central viewfinder cropping and auto/tap-to-focus.
+- **Android Proxy Interface Filtering & Subnet Diagnostics**: Excluded `vgate*`/`ovnet*`/`ifb*` virtual proxy interfaces from Android's LAN candidates and added explicit cross-subnet / secondary-router NAT diagnostics on Desktop.
+- **Mid-Session Gaming Mode DXGI Handoff (`0x80070057`)**: Released the standard DXGI Desktop Duplication handle before initializing `ZeroCopyDxgiCapturer` when switching into Gaming Mode mid-session, and recreated it lazily upon returning to Standard Mode.
+
+---
+
 ## [1.2.0] - 2026-12-02
 
 ### Added

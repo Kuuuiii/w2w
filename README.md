@@ -7,7 +7,7 @@
 > **Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling · Full 4×4 Host & Controller across Windows, macOS, Linux, and Android**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.2.0-teal.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.2.1-teal.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#download--usage)
 [![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#connectivity-tiers)
 

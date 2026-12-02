@@ -7,7 +7,7 @@
 > **开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令 · Windows / macOS / Linux / Android 四端 4×4 互通（全端均支持主控与被控）**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.2.0-teal.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.2.1-teal.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#下载与使用指南)
 [![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#四端分级连通率说明)
 
