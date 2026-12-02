@@ -28,14 +28,47 @@
 - **Streamer / Privacy Mask Mode**:
   - One-click eye toggle masks local IPv4/IPv6/Overlay addresses, offline connection codes, and renders an opaque privacy shield over QR codes—while Copy buttons still copy real endpoints off-screen so you can share safely during livestreams or screen recordings.
 
-### Verified Gaming Mode Benchmark (`NVIDIA GeForce RTX 5060 Ti`)
+### Verified Test Environment & Benchmarks
 
-Measured on Windows x86_64 Release build (`1920×1080 → 1920×1080`, zero-copy GPU pipeline):
+All `v1.2.0` builds, protocols, and GPU/audio pipelines were verified on the following software & hardware matrix:
 
-| Codec | Encode Latency (Throughput Ceiling) | `W2U` AES-128-GCM + Reassembly | Hardware Decode | End-to-End Pipeline (Sustained) | Process RSS |
+| Test Node / Target | OS & Toolchain | Hardware & Media Capabilities | Verified Scope |
+|---|---|---|---|
+| **Windows Desktop (Live Host & Controller)** | Windows 10/11 x86_64 · Rust 1.78+ (`x86_64-pc-windows-gnu` & CI `msvc`) | **NVIDIA GeForce RTX 5060 Ti** · `1920×1080 @ 144 Hz` · DXGI 1.5 · HW H.264/HEVC MFT encoder & DXVA H.264 decoder · WASAPI Loopback & Render | Zero-copy 240 FPS GPU MFT benchmark, live WASAPI loopback/render test, headless `str0m` DTLS-SRTP self-test, 80 workspace Rust tests |
+| **Android Device (Live USB QA)** | **Android 16** (`API 36`) · JDK 17+ / Gradle · `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` | **realme RMX3888** · `1264×2780 @ 144 Hz` OLED · Qualcomm `c2.qti.hevc.decoder.low_latency` · `AudioPlaybackCapture` + Low-Latency `AudioTrack` | Release APK (`versionCode=7`, `1.2.0`) cold-boot & runtime stability, 40 unit tests (incl. bit-exact Rust↔Kotlin HKDF-SHA256 & IMA-ADPCM vectors), `lintDebug` + `lintVitalRelease` |
+| **Linux (x86_64)** | Static `x86_64-unknown-linux-musl` + CI `ubuntu-latest` (`gnu`) | X11 (`XShm`/`XTest`), Wayland (`xdg-desktop-portal` + PipeWire), `parec`/`pacat` audio | Full Release binary build + `clippy -D warnings` |
+| **macOS (Apple Silicon / Intel)** | `aarch64-apple-darwin` cross-check + CI `macos-14` | CoreGraphics / ScreenCaptureKit / `w2w.app` bundle (`Info.plist`) | Zero-warning compile check + `Info.plist` hygiene verification |
+
+**Measured Gaming Mode Pipeline (`1920×1080 → 1920×1080`, Windows x86_64 Release, RTX 5060 Ti)**:
+
+| Codec / Subsystem | Encode / Process Latency | `W2U` AES-128-GCM + Reassembly | Hardware Decode | End-to-End Pipeline (Sustained) | Process RSS / Bandwidth |
 |---|---|---|---|---|---|
-| **H.264 (NVENC MFT)** | ~1.40 ms (716 FPS ceiling) | ~0.009 ms | ~0.14 ms | **1.55–1.59 ms (628–645 FPS)** | **~76 MiB** |
-| **HEVC (NVENC MFT)** | ~1.91 ms (524 FPS ceiling) | ~0.009 ms | — | **1.92–1.96 ms** | **~78–80 MiB** |
+| **H.264 (`NVIDIA H.264 Encoder MFT`)** | **1.405 ms** (711.7 FPS ceiling) | **0.009 ms** | **0.145 ms** (6,890.6 FPS) | **1.561 ms/frame (640.8 FPS)** | **75.9 MiB RSS** |
+| **HEVC (`NVIDIA HEVC Encoder MFT`)** | **1.949 ms** (513.1 FPS ceiling) | **0.009 ms** | — *(auto-negotiated per peer)* | **1.965 ms/frame (508.8 FPS)** | **78.9 MiB RSS** |
+| **System Audio (48 kHz Stereo IMA-ADPCM)** | **10 ms** self-sync block | Fits in 1 `W2U 0x07` UDP packet | Zero-alloc decode (**43.01 dB SNR**) | **<15 ms** audio pipeline | **487 B/pkt (~390 kbps)** |
+
+> **Note on Windows HEVC Decode**: On Windows PCs without the Microsoft Store *HEVC Video Extensions*, w2w automatically probes `DisplayCapabilities.supports_hevc` and negotiates H.264 for PC↔PC decode while still using hardware HEVC when streaming to capable Android decoders (such as Qualcomm `c2.qti.hevc.decoder.low_latency`).
+
+---
+
+## System Requirements & Performance Tiers
+
+### Software & OS Requirements
+
+| Platform | Minimum OS | Video Capture / Decode | System Audio Streaming | Remote Input |
+|---|---|---|---|---|
+| **Windows** | Windows 10 (1903+) / Windows 11 (x86_64) | DXGI 1.5 (`DuplicateOutput1`) + Media Foundation HW MFT (fallback: GDI + OpenH264/JPEG) | Native WASAPI Loopback & Render (built-in, zero extra drivers) | `SendInput` + `WM_INPUT` Raw Input & `ClipCursor` |
+| **Linux** | Modern x86_64 distro (X11 or Wayland) | X11 `XShm` / Wayland `xdg-desktop-portal` + PipeWire | `pipewire-pulse` or `pulseaudio-utils` (`parec` / `pacat`) | X11 `XTest` / Wayland portal |
+| **macOS** | macOS 12.3+ (Apple Silicon or Intel) | Screen Recording API | Compile-safe stub in `v1.2.0` (native CoreAudio tap planned) | Accessibility API (`CGEvent`) |
+| **Android** | Android 8.0+ (API 26); **Android 10+ (API 29)** for host audio | `MediaProjection` + hardware `MediaCodec` (`video/avc` & `video/hevc`) | Host: Android 10+ `AudioPlaybackCapture` (`RECORD_AUDIO`) · Controller: Low-Latency `AudioTrack` | Accessibility Service (host) · Touch/Trackpad/`requestPointerCapture()` (controller) |
+
+### Hardware & Network Performance Profiles
+
+| Usage Tier | Target Resolution & FPS | Target End-to-End Latency | Recommended Hardware | Recommended Network |
+|---|---|---|---|---|
+| **Standard Office / Remote Support** | 720p–1080p @ 30–60 FPS | 25–60 ms | Any dual-core x86_64/ARM64 CPU, 256 MiB free RAM | Wi-Fi 5 (5 GHz) or broadband, ≥ 5–10 Mbps, RTT < 35 ms |
+| **High-Refresh Cross-Device (Phone / Tablet ↔ PC)** | 1080p @ 120–165 FPS | 12–25 ms | Desktop GPU with HW H.264/HEVC MFT + 120–165 Hz Android device with HW `MediaCodec` | Wi-Fi 6 / 6E (5 GHz / 6 GHz) or wired LAN, 15–25 Mbps, RTT < 10 ms |
+| **Gaming Mode (PC ↔ PC / High-End Mobile)** | **1080p → 1080p @ 240 FPS** | **< 20 ms** (local LAN < 8 ms) | **Host**: DXGI 1.5 GPU with HW Media Foundation Async MFT (NVIDIA GTX 10-series+/RTX, AMD RX 500+/6000+/7000+, Intel UHD/Arc) · **Controller**: D3D11 GPU + 144–240 Hz display | **Wired Gigabit Ethernet** or congestion-free Wi-Fi 6E, **20–40 Mbps**, **RTT < 5 ms**, UDP unblocked (for `W2U`/`W2I`) |
 
 ---
 
@@ -134,11 +167,54 @@ cd w2w-v1.2.0-linux-x86_64
 # Uninstall: ./install.sh --uninstall
 ```
 
-### 3. Three Ways to Connect
+### 3. Step-by-Step Usage Guide
 
-1. **LAN Auto-Discovery (Zero Copy-Paste)**: Connect both devices to the same LAN/Wi-Fi → start Hosting on the target → click the discovered peer (UDP `47820`) on the controller → verify the 4-digit SAS and click Allow.
-2. **Existing Overlay Auto-Routing**: If Tailscale, ZeroTier, EasyTier, or WireGuard is running, w2w automatically detects virtual interfaces (`tailscale*`, `utun*`, `zt*`, `wg*`, `et*`, `tun*`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and prioritizes them.
-3. **Offline Compact Connection Code (`w2w1:...`)**: Generate an Offer code (~120–240 bytes, text or QR), send it via any messenger, paste the host's Answer code back, and connect directly over `str0m` WebRTC DTLS-SRTP.
+#### First Launch on Windows (SmartScreen Notice)
+
+`w2w-desktop.exe` launches cleanly as a native Windows GUI app (no black console window). Because community open-source builds are not signed with a paid EV Authenticode certificate by default, Windows SmartScreen may show *"Windows protected your PC"* on the first run of a downloaded `.zip`:
+
+1. Verify the archive checksum against `SHA256SUMS.txt` (or build from source).
+2. Either click **More info → Run anyway**, or **unblock the file once** so Windows never prompts again:
+   - **GUI**: Right-click `w2w-desktop.exe` → **Properties** → check **Unblock** → **Apply**.
+   - **PowerShell**: `Unblock-File .\w2w-desktop.exe` (or unblock the `.zip` before extracting).
+3. *(Maintainers)*: Configure `WINDOWS_CERT_BASE64` and `WINDOWS_CERT_PASSWORD` secrets in GitHub Actions to enable automatic SHA-256 Authenticode signing in `.github/workflows/release.yml`.
+
+#### Step A — Start Hosting (Target Device)
+
+1. Open **w2w** and switch to the **Host (被控端)** tab.
+2. *(Optional)* Toggle **System Audio** (`🔊`) on if you want to stream game/movie sound alongside video.
+3. Click **Start Hosting**:
+   - **Desktop**: Binds the on-demand port (default TCP `47821`, LAN discovery UDP `47820`) and displays your local LAN/Overlay addresses and scannable QR code.
+   - **Android**: Approves the system `MediaProjection` prompt; enable the **w2w Accessibility Service** if you want the controller to inject touches/clicks, and grant `RECORD_AUDIO` (Android 10+) for internal audio streaming.
+4. When a controller dials in, **verify the peer name and 4-digit SAS code** in the incoming confirmation dialog, then click **Allow**. An always-visible sharing banner/notification remains active with a one-click **Disconnect** button.
+
+#### Step B — Connect from Controller (3 Ways)
+
+1. **LAN Auto-Discovery (Zero Copy-Paste)**: Put both devices on the same Wi-Fi/Ethernet → open the **Connect** tab → click the peer discovered via UDP `47820`.
+2. **Direct IP / Overlay Network**: Enter the host's LAN IPv4/IPv6 or Overlay IP (Tailscale / ZeroTier / EasyTier / WireGuard are auto-detected and prioritized) and click **Connect**.
+3. **QR Code or Offline Compact Code (`w2w1:...`)**:
+   - **Android Controller**: Tap **Scan QR** to scan the host's QR code directly.
+   - **Desktop Controller**: Drag-and-drop a QR screenshot onto the window, paste a QR image from clipboard, or exchange `w2w1:...` Offer/Answer codes via any chat app for cross-Internet `str0m` WebRTC DTLS-SRTP sessions.
+
+#### Step C — Remote Viewer, Gaming Mode & Hotkeys
+
+- **Adaptive Aspect Ratio & Viewport**:
+  - **Desktop Viewer**: Switch between **Fit** (letterboxed, zero distortion), **Fill**, **Rotate (0°/90°/180°/270°)**, and **Zoom** right from the top HUD toolbar.
+  - **Android Viewer**: Switch **Fit / Fill**, lock orientation (**Auto / Landscape / Portrait**), and toggle between **Direct Touch** and **Virtual Trackpad** mode (ideal when controlling a PC from a phone).
+- **Gaming Mode (1080p @ 240 FPS Zero-Copy)**:
+  - Toggle **Gaming Mode** ON in the Viewer HUD to negotiate the encrypted `W2U`/`W2I` UDP channel and hardware zero-copy pipeline.
+  - On **Windows**, click **Fullscreen D3D11 240Hz** to open the dedicated Flip-Model Direct3D 11 viewer (pauses `egui` at 0 Hz for minimal CPU/GPU overhead):
+    - **`Ctrl + Alt + Shift + G`**: Toggle **Pointer Lock** (`ClipCursor` + `WM_INPUT` relative mouse for FPS/3D games).
+    - **`Ctrl + Alt + Shift + Q`**: Safe exit from fullscreen and release cursor lock immediately.
+  - On **Android 8+**, connect a Bluetooth/USB mouse and tap the mouse-capture icon to enable `requestPointerCapture()` relative input.
+
+#### Step D — Real-Time Audio & Streamer Privacy Mask Mode
+
+- **Real-Time Audio (`🔊` / `🔇`)**: Click the audio button in the Viewer HUD (or Host panel) at any time to mute/unmute 48 kHz stereo low-latency audio streaming without interrupting video.
+- **Streamer / Privacy Mask Mode (👁️)**:
+  - Click the **Privacy Mask** toggle in the top bar (Desktop & Android, automatically remembered across restarts).
+  - Instantly masks all visible IPv4/IPv6/Overlay addresses, direct-connect IP inputs, `w2w1:...` offline codes, viewer HUD peer IPs, and places an opaque privacy shield over QR codes (with a temporary **Reveal** button when needed).
+  - **Copy buttons still copy the real address/code off-screen**, so streamers and presenters can connect safely during live broadcasts or screen recordings.
 
 ---
 

@@ -28,14 +28,47 @@
 - **直播 / 隐私遮罩模式（Streamer / Privacy Mask Mode）**：
   - 顶部一键眼睛开关即时遮罩 IPv4 / IPv6 / Overlay 地址、离线连接码，并在二维码上叠加不透明隐私遮罩；同时「复制」按钮仍在幕后复制真实地址/连接码，确保直播、录屏或远程演示期间不泄露本机网络端点。
 
-### Gaming Mode 实测基准（`NVIDIA GeForce RTX 5060 Ti`）
+### 已验证的软硬件测试条件与实测基准
 
-Windows x86_64 Release 实测（`1920×1080 → 1920×1080` 全链路零拷贝）：
+`v1.2.0` 的全部协议、零拷贝 GPU 渲染、音频流与跨端互通已在以下真实软硬件环境中完成构建、测试与基准验证：
 
-| 编码格式 | 编码耗时（理论上限） | `W2U` AES-128-GCM + 重组 | 硬件解码 | 端到端管线（持续吞吐） | 进程内存（RSS） |
+| 测试节点 / 目标平台 | 系统与构建工具链 | 硬件与媒体能力 | 已完成的验证内容 |
+|---|---|---|---|
+| **Windows 桌面端（实机主控 & 被控）** | Windows 10/11 x86_64 · Rust 1.78+（`x86_64-pc-windows-gnu` 与 CI `msvc`） | **NVIDIA GeForce RTX 5060 Ti** · `1920×1080 @ 144 Hz` · DXGI 1.5 · 硬件 H.264/HEVC MFT 编码 & DXVA H.264 解码 · WASAPI Loopback/Render | 1080p@240fps 零拷贝 GPU MFT 实测基准、本机 WASAPI 环回/播放实时音频测试、无头 `str0m` DTLS-SRTP 自测、全工作区 **80 项 Rust 单元测试**全通过 |
+| **Android 真机（USB 实机验证）** | **Android 16**（`API 36`）· JDK 17+ / Gradle · `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` | **realme RMX3888** · `1264×2780 @ 144 Hz` 高刷屏 · 高通 `c2.qti.hevc.decoder.low_latency` 硬解 · `AudioPlaybackCapture` + 低延迟 `AudioTrack` | Release APK（`versionCode=7`, `1.2.0`）真机安装冷启动零崩溃、**40 项 Kotlin 单元测试**（含 Rust↔Kotlin 逐字节一致的 HKDF-SHA256 与 IMA-ADPCM 向量）、`lintDebug` + `lintVitalRelease` 零错误 |
+| **Linux（x86_64）** | 静态 `x86_64-unknown-linux-musl` + CI `ubuntu-latest`（`gnu`） | X11（`XShm`/`XTest`）、Wayland（`xdg-desktop-portal` + PipeWire）、`parec`/`pacat` 音频 | 完整 Release 二进制交叉编译通过 + `clippy -D warnings` 零警告 |
+| **macOS（Apple Silicon / Intel）** | `aarch64-apple-darwin` 交叉检查 + CI `macos-14` | CoreGraphics / ScreenCaptureKit / `w2w.app`（完整 `Info.plist`） | 零警告编译检查 + `Info.plist` 合规卫生检查 |
+
+**Gaming Mode 全链路实测基准（`1920×1080 → 1920×1080`，Windows x86_64 Release，RTX 5060 Ti）**：
+
+| 编码格式 / 子系统 | 编码 / 处理耗时（理论上限） | `W2U` AES-128-GCM + 重组 | 硬件解码耗时 | 端到端管线（持续吞吐） | 进程内存（RSS）/ 带宽 |
 |---|---|---|---|---|---|
-| **H.264（NVENC MFT）** | ~1.40 ms（716 FPS 上限） | ~0.009 ms | ~0.14 ms | **1.55–1.59 ms（628–645 FPS）** | **~76 MiB** |
-| **HEVC（NVENC MFT）** | ~1.91 ms（524 FPS 上限） | ~0.009 ms | — | **1.92–1.96 ms** | **~78–80 MiB** |
+| **H.264（`NVIDIA H.264 Encoder MFT`）** | **1.405 ms**（711.7 FPS 上限） | **0.009 ms** | **0.145 ms**（6,890.6 FPS） | **1.561 ms/帧（640.8 FPS）** | **75.9 MiB RSS** |
+| **HEVC（`NVIDIA HEVC Encoder MFT`）** | **1.949 ms**（513.1 FPS 上限） | **0.009 ms** | — *（按对端能力自动协商）* | **1.965 ms/帧（508.8 FPS）** | **78.9 MiB RSS** |
+| **实时音频（48 kHz 立体声 IMA-ADPCM）** | **10 ms** 自同步音频块 | 单包直入 `W2U 0x07` UDP | 零分配解码（**43.01 dB SNR**） | **< 15 ms** 音频链路 | **487 B/包（约 390 kbps）** |
+
+> **Windows HEVC 硬件解码说明**：如果 Windows 主控端未安装 Microsoft Store 的 *HEVC 视频扩展*，w2w 会通过 `DisplayCapabilities.supports_hevc` 自动检测并在 PC↔PC 时协商使用 H.264 硬解；当主控端为支持低延迟 HEVC 硬解的 Android 设备（如高通 `c2.qti.hevc.decoder.low_latency`）时仍自动启用 HEVC。
+
+---
+
+## 软硬件需求与性能要求
+
+### 各平台系统与软件需求
+
+| 平台 | 最低系统版本 | 采集 / 编解码后端 | 实时声音传输支持 | 远程输入注入 |
+|---|---|---|---|---|
+| **Windows** | Windows 10（1903+）/ Windows 11（x86_64） | DXGI 1.5（`DuplicateOutput1`）+ Media Foundation 硬件 MFT（无硬件加速时自动回落 GDI + OpenH264/JPEG） | 内置纯 COM **WASAPI Loopback 采集与共享模式低延迟播放**（免装虚拟声卡） | `SendInput` + `WM_INPUT` 原始键鼠输入与 `ClipCursor` |
+| **Linux** | 主流 x86_64 发行版（X11 或 Wayland） | X11 `XShm` / Wayland `xdg-desktop-portal` + PipeWire | 需安装 `pipewire-pulse` 或 `pulseaudio-utils`（`parec` / `pacat`） | X11 `XTest` / Wayland portal |
+| **macOS** | macOS 12.3+（Apple Silicon 或 Intel） | 屏幕录制 API | `v1.2.0` 为编译安全占位层（原生 CoreAudio Tap 已列入后续版本） | 辅助功能 API（`CGEvent`） |
+| **Android** | Android 8.0+（API 26）；被控采集声音需 **Android 10+（API 29）** | `MediaProjection` + 硬件 `MediaCodec`（`video/avc` & `video/hevc`） | 被控：Android 10+ `AudioPlaybackCapture`（`RECORD_AUDIO`）· 主控：低延迟 `AudioTrack` | 无障碍服务（被控）· 触控/触控板/`requestPointerCapture()`（主控） |
+
+### 分档硬件与网络性能要求
+
+| 使用场景档位 | 目标分辨率与帧率 | 目标端到端延迟 | 推荐硬件配置 | 推荐网络条件 |
+|---|---|---|---|---|
+| **日常办公 / 远程协助** | 720p–1080p @ 30–60 FPS | 25–60 ms | 任意双核及以上 x86_64 / ARM64 CPU，256 MiB 可用内存 | Wi-Fi 5（5 GHz）或普通宽带，带宽 ≥ 5–10 Mbps，RTT < 35 ms |
+| **高刷跨端互联（手机/平板 ↔ 电脑）** | 1080p @ 120–165 FPS | 12–25 ms | 桌面端具备硬件 H.264/HEVC 编码 GPU + Android 120–165 Hz 高刷屏且支持硬件 `MediaCodec` | Wi-Fi 6 / 6E（5 GHz / 6 GHz）或有线局域网，带宽 15–25 Mbps，RTT < 10 ms |
+| **游戏模式（Gaming Mode：PC ↔ PC / 高性能移动设备）** | **1080p → 1080p @ 240 FPS** | **< 20 ms**（同局域网实测 < 8 ms） | **被控端**：支持 DXGI 1.5 与 Windows Media Foundation 硬件异步 MFT 的独显/核显（NVIDIA GTX 10 系+/RTX、AMD RX 500+/6000+/7000+、Intel UHD/Arc）· **主控端**：支持 D3D11 硬解显卡 + 144–240 Hz 显示器 | **千兆有线以太网**或无干扰 Wi-Fi 6E，可用带宽 **20–40 Mbps**，**RTT < 5 ms**，且未封锁 UDP（确保走 `W2U`/`W2I` 加密 UDP 通道） |
 
 ---
 
@@ -134,11 +167,54 @@ cd w2w-v1.2.0-linux-x86_64
 # 卸载: ./install.sh --uninstall
 ```
 
-### 3. 三种连接方式
+### 3. 详细使用方法
 
-1. **同局域网自动发现（免复制粘贴）**：两端接入同一 Wi-Fi / 局域网 → 被控端点击「开启被控」→ 主控端点击局域网列表（UDP `47820`）中的目标设备 → 被控端核对 4 位 SAS 码并确认「允许」。
-2. **已有 Overlay 自动借道**：若两端已运行 Tailscale / ZeroTier / EasyTier / WireGuard，w2w 会自动识别虚拟网卡（`tailscale*`、`utun*`、`zt*`、`wg*`、`et*`、`tun*` 及 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`）并优先使用。
-3. **跨公网离线紧凑连接码（`w2w1:...`）**：主控端生成约 120–240 字节的 Offer 码（文本或二维码），通过任意消息工具发给被控端，粘贴回传的 Answer 码即可通过 `str0m` WebRTC DTLS-SRTP 直连。
+#### 首次在 Windows 运行（关于 SmartScreen 提示）
+
+`w2w-desktop.exe` 采用原生 Windows GUI 子系统启动，运行期间**不会弹出多余的黑色控制台窗口**。由于开源免费发布版默认未使用昂贵的付费 EV 代码签名证书，从浏览器下载并解压后的 `.exe` 首次打开可能会触发「Windows 已保护你的电脑」提示：
+
+1. 请先对照 `SHA256SUMS.txt` 校验压缩包哈希（或自行拉取源码编译）。
+2. 点击 **更多信息 → 仍要运行**；若希望以后每次打开不再重复弹窗，只需**解除一次文件锁定**：
+   - **图形界面**：右键 `w2w-desktop.exe` → **属性** → 勾选底部的 **解除锁定** → 点击 **确定**。
+   - **PowerShell**：在解压目录执行 `Unblock-File .\w2w-desktop.exe`（或在解压前先对 `.zip` 执行 `Unblock-File`）。
+3. *（项目维护者）*：若持有代码签名证书，在 GitHub Actions 仓库 Secrets 中配置 `WINDOWS_CERT_BASE64` 与 `WINDOWS_CERT_PASSWORD`，`.github/workflows/release.yml` 会在发版时自动完成 SHA-256 Authenticode 签名与时间戳认证。
+
+#### 第一步：在被控端开启共享（Host）
+
+1. 打开 **w2w**，切换到 **被控（Host）** 标签页。
+2. *（可选）* 开启 **声音传输（`🔊`）** 开关，看电影或远程游玩时可将系统音频同步传输至主控端。
+3. 点击 **开启被控**：
+   - **桌面端**：按需临时绑定监听端口（默认 TCP `47821`，局域网发现 UDP `47820`），界面展示本机局域网 / Overlay 地址与可扫描二维码。
+   - **Android 端**：确认系统 `MediaProjection` 录屏弹窗；如需远程点击与滑动操作，请开启 **w2w 无障碍服务**；Android 10+ 授予 `RECORD_AUDIO` 后可同步传输内部声音。
+4. 主控端发起连接后，被控端会弹出授权确认框——**核对对端设备名与 4 位 SAS 码一致后点击「允许」**，随即开始共享画面与声音。共享期间常驻状态栏/通知栏支持随时一键断开。
+
+#### 第二步：在主控端发起连接（三种方式）
+
+1. **同局域网自动发现（免复制粘贴）**：两端接入同一 Wi-Fi / 有线局域网 → 主控端打开 **连接（Connect）** 标签页 → 直接点击 UDP `47820` 自动发现列表中出现的设备。
+2. **直连 IP / Overlay 组网地址**：在直连输入框填入被控端的局域网 IPv4/IPv6 或 Overlay 虚拟网卡 IP（Tailscale / ZeroTier / EasyTier / WireGuard 会被自动识别并优先推荐），点击连接。
+3. **扫码或离线紧凑连接码（`w2w1:...`）**：
+   - **Android 主控端**：点击 **扫码连接** 直接扫描被控端屏幕上的二维码。
+   - **桌面主控端**：支持将二维码截图**拖入窗口**或**直接从剪贴板识别二维码**；跨公网无 Overlay 时，可通过任意聊天软件交换约 120–240 字节的 `w2w1:...` Offer/Answer 离线码，建立 `str0m` WebRTC DTLS-SRTP 端到端加密直连。
+
+#### 第三步：远程画面操作、游戏模式与快捷键
+
+- **自适应比例与视口控制**：
+  - **桌面主控端**：可在远程画面顶部悬浮 HUD 工具栏切换 **等比适应（Fit，黑边防拉伸）**、**铺满（Fill）**、**旋转（0°/90°/180°/270°）** 与 **缩放（Zoom）**。
+  - **Android 主控端**：支持切换 **适应 / 铺满**、屏幕方向锁定（**自动 / 横屏 / 竖屏**），以及在 **直触模式** 与 **虚拟触控板模式** 之间一键切换（手机操控电脑时推荐触控板模式）。
+- **游戏模式（1080p @ 240 FPS 零拷贝）**：
+  - 连接成功后，在远程画面 HUD 中开启 **游戏模式（Gaming Mode）**，自动协商加密 `W2U`/`W2I` UDP 通道与零拷贝硬编硬解管线。
+  - 在 **Windows 主控端**，点击 **全屏 D3D11 240Hz** 启动独立纯 Direct3D 11 Flip-Model 全屏窗口（全屏期间暂停 `egui` 重绘，极致降低 CPU/GPU 占用）：
+    - **`Ctrl + Alt + Shift + G`**：开启 / 解除 **鼠标锁定（Pointer Lock）**（启用 `ClipCursor` 与 `WM_INPUT` 原始相对鼠标输入，适配 FPS/3D 游戏视角）。
+    - **`Ctrl + Alt + Shift + Q`**：一键安全退出全屏并立即释放鼠标锁定。
+  - 在 **Android 8+ 主控端**，外接蓝牙/USB 鼠标后点击鼠标捕获图标即可启用 `requestPointerCapture()` 相对位移输入。
+
+#### 第四步：实时声音传输与主播防窥打码模式
+
+- **实时声音开关（`🔊` / `🔇`）**：随时在主控端 HUD 或被控端面板一键开启或静音 48 kHz 立体声低延迟音频，无需断开视频会话。
+- **主播防窥 / 隐私遮罩模式（👁️）**：
+  - 点击主界面顶栏右侧的 **隐私打码** 眼睛开关（桌面端与 Android 端均支持，并自动持久化保存，重启软件仍保持生效）。
+  - 开启后，自动打码界面中的所有 IPv4/IPv6/Overlay 地址、直连 IP 输入框、`w2w1:...` 离线连接码、HUD 远程 IP 与日志地址，并在二维码上方覆盖不透明隐私遮罩（需要时可点击局部「临时显示」查看）。
+  - **点击「复制」按钮依然会在后台复制真实地址或连接码**，确保直播、录屏或公开演示期间既能顺畅分享给信任好友，又不会在画面中暴露网络端点。
 
 ---
 

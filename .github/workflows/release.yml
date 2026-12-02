@@ -69,6 +69,37 @@ jobs:
       - name: Build Windows release binaries
         run: cargo build --release -p w2w-desktop -p w2w-netcheck
 
+      - name: Optional Windows Authenticode signing (when secrets are configured)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            Write-Host "[INFO] WINDOWS_CERT_BASE64 not configured; shipping unsigned open-source Windows binaries (users can verify SHA256SUMS.txt)."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "w2w-codesign.pfx"
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) {
+              throw "signtool.exe not found on Windows runner."
+            }
+            $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_TIMESTAMP_URL }
+            foreach ($bin in @("target/release/w2w-desktop.exe", "target/release/w2w-netcheck.exe")) {
+              & $signtool.FullName sign /fd SHA256 /tr $tsUrl /td SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $bin" }
+              & $signtool.FullName verify /pa $bin
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $bin" }
+            }
+            Write-Host "[OK] Signed and verified Windows release binaries."
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue }
+          }
+
       - name: Package w2w-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
         shell: pwsh
         env:

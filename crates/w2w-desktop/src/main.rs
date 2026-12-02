@@ -1,5 +1,8 @@
 //! Entry point for the `w2w-desktop` Windows / Linux / macOS application.
 
+// Use the Windows GUI subsystem so launching `w2w-desktop.exe` never spawns a black console window.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -28,7 +31,29 @@ struct CliArgs {
     headless_self_test: bool,
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli_mode() {
+    let wants_cli_output = std::env::args_os().skip(1).any(|arg| {
+        matches!(
+            arg.to_string_lossy().as_ref(),
+            "--headless-self-test" | "-h" | "--help" | "-V" | "--version"
+        )
+    });
+    if wants_cli_output {
+        // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` only attaches to an already-existing
+        // parent console (e.g. PowerShell/cmd) and never allocates a new console window.
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_cli_mode();
+
     let args = CliArgs::parse();
     init_logger();
     log_info(
