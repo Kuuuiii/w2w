@@ -37,7 +37,7 @@
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
-  <string>Copyright (c) 2026 w2w Contributors. Dual-licensed under MIT OR Apache-2.0.</string>
+  <string>Copyright (c) 2026 w2w Contributors. Licensed under GNU AGPL-3.0.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>w2w requires Screen Recording permission only when you explicitly start hosting a remote session and physically confirm the incoming SAS verification code. No background or unattended screen capture is ever performed.</string>
   <key>NSLocalNetworkUsageDescription</key>

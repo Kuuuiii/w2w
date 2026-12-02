@@ -2,7 +2,7 @@
 
 > **开源 · 免费 · 免登录 · 零官方中转 · 零托管公共信令 · Windows / macOS / Linux / Android 四端 4×4 互通（全端均支持主控与被控）**
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](#许可证)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#下载与使用指南)
 [![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#四端分级连通率说明)
 
@@ -88,7 +88,7 @@ w2w/
 ├── Cargo.toml                   # Rust Workspace 根配置（纯相对路径）
 ├── SPEC.md                      # 架构与协议唯一事实源
 ├── README.md                    # 本文档
-├── LICENSE-MIT / LICENSE-APACHE # 双许可证全文
+├── LICENSE                      # GNU AGPL-3.0 许可证全文
 ├── crates/
 │   ├── w2w-proto/               # 跨四端数据协议、帧头、w2w1 离线码、诊断三元组
 │   ├── w2w-core/                # P2P 引擎、通道枚举、str0m 会话、安全状态机、JNI/C ABI
@@ -109,8 +109,8 @@ w2w/
 
 | 平台 | Release 产物文件名 | 包含内容 |
 |---|---|---|
-| **Windows (x86_64)** | `w2w-v1.0.0-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE-*` |
-| **Linux (x86_64)** | `w2w-v1.0.0-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、`README.md`、`LICENSE-*` |
+| **Windows (x86_64)** | `w2w-v1.0.4-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE` |
+| **Linux (x86_64)** | `w2w-v1.0.4-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、`README.md`、`LICENSE` |
 | **macOS (Apple Silicon)** | `w2w-v1.0.0-macos-arm64.dmg` / `.tar.gz` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist` 权限说明） |
 | **macOS (Intel)** | `w2w-v1.0.0-macos-x86_64.dmg` / `.tar.gz` | 同上（`x86_64-apple-darwin` 构建） |
 | **Android (Universal)** | `w2w-v1.0.0-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的统一安装包 |
@@ -292,7 +292,6 @@ cd android
 
 ## 许可证
 
-本项目采用 **MIT** 与 **Apache-2.0** 双重许可证，你可以按需任选其一遵守：
+本项目采用 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源许可证：
 
-- [LICENSE-MIT](LICENSE-MIT)（MIT License）
-- [LICENSE-APACHE](LICENSE-APACHE)（Apache License, Version 2.0）
+- [LICENSE](LICENSE)（GNU Affero General Public License, Version 3）

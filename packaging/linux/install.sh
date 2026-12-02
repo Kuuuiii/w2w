@@ -163,7 +163,7 @@ if [[ -n "${ICON_256}" || -n "${ICON_512}" ]] && command -v gtk-update-icon-cach
   gtk-update-icon-cache -f -t "${ICON_DIR}" >/dev/null 2>&1 || true
 fi
 
-for doc in README.md LICENSE-MIT LICENSE-APACHE; do
+for doc in README.md LICENSE; do
   DOC_SRC="$(resolve_source_file "${doc}" "${SCRIPT_DIR}/${doc}" "${REPO_ROOT}/${doc}" "${REPO_ROOT}/packaging/${doc}" || true)"
   if [[ -n "${DOC_SRC}" ]]; then
     install -m 0644 "${DOC_SRC}" "${DOC_DIR}/${doc}"

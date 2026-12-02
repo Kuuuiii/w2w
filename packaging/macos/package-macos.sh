@@ -171,7 +171,7 @@ fi
 if [[ -f "${REPO_ROOT}/assets/icons/w2w.icns" ]]; then
   cp "${REPO_ROOT}/assets/icons/w2w.icns" "${RESOURCES_DIR}/w2w.icns"
 fi
-for doc in README.md LICENSE-MIT LICENSE-APACHE; do
+for doc in README.md LICENSE; do
   if [[ -f "${REPO_ROOT}/${doc}" ]]; then
     cp "${REPO_ROOT}/${doc}" "${RESOURCES_DIR}/${doc}"
   elif [[ -f "${REPO_ROOT}/packaging/${doc}" ]]; then
@@ -208,7 +208,7 @@ fi
 STAGE_TAR="${WORK_DIR}/tar-stage"
 mkdir -p "${STAGE_TAR}"
 cp -R "${APP_DIR}" "${STAGE_TAR}/w2w.app"
-for doc in README.md LICENSE-MIT LICENSE-APACHE; do
+for doc in README.md LICENSE; do
   if [[ -f "${RESOURCES_DIR}/${doc}" ]]; then
     cp "${RESOURCES_DIR}/${doc}" "${STAGE_TAR}/${doc}"
   fi
@@ -229,7 +229,7 @@ if [[ "${TEMPLATE_ONLY}" -eq 0 && "${NO_DMG}" -eq 0 && "$(uname -s 2>/dev/null |
   mkdir -p "${DMG_STAGE}"
   cp -R "${APP_DIR}" "${DMG_STAGE}/w2w.app"
   ln -s /Applications "${DMG_STAGE}/Applications"
-  for doc in README.md LICENSE-MIT LICENSE-APACHE; do
+  for doc in README.md LICENSE; do
     if [[ -f "${RESOURCES_DIR}/${doc}" ]]; then
       cp "${RESOURCES_DIR}/${doc}" "${DMG_STAGE}/${doc}"
     fi

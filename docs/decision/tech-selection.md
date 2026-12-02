@@ -5,7 +5,7 @@
 > 决策者约束：**不提供任何中转服务** + **四端全互通**
 > 裁决依据：两路线两轮红蓝对抗底稿（`docs/grill/relay/` 与 `docs/grill/norelay/`）+ v2 全平台架构与可行性复核
 > 变更说明（v1 → v2）：取消 v1「砍掉手机被控」「Linux Wayland 只读」的裁剪，改为四端均支持主控与被控；同步修正由此引发的**网络分级承诺、四端 UI 与编解码架构、现实工期与合规/签名风险**。
-> **最终拍板状态（v2.1 · 已采纳执行）**：经两轮双子智能体交叉辩论与监工裁决，正式采纳 **独立纯净架构（MIT / Apache-2.0）**——以 **`str0m`（纯 Rust Sans-I/O WebRTC）+ 桌面纯 Rust（`wgpu`/`egui`）+ Android 原生 Kotlin/Compose（JNI/`MediaCodec`/`SurfaceView`）+ 编解码 Trait 化（桌面 `openh264` 先软后硬、Android 硬编）**落地全四端 4×4 互通；官方零中转、零托管公共信令；详细接口与模块契约见 [SPEC.md](../../SPEC.md)。
+> **最终拍板状态（v2.1 · 已采纳执行）**：经两轮双子智能体交叉辩论与监工裁决，正式采纳 **独立纯净架构（项目采用 AGPL-3.0 开源协议）**——以 **`str0m`（纯 Rust Sans-I/O WebRTC）+ 桌面纯 Rust（`wgpu`/`egui`）+ Android 原生 Kotlin/Compose（JNI/`MediaCodec`/`SurfaceView`）+ 编解码 Trait 化（桌面 `openh264` 先软后硬、Android 硬编）**落地全四端 4×4 互通；官方零中转、零托管公共信令；详细接口与模块契约见 [SPEC.md](../../SPEC.md)。
 
 ---
 

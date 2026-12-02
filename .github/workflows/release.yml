@@ -79,8 +79,7 @@ jobs:
           Copy-Item "target/release/w2w-desktop.exe" $stage -Force
           Copy-Item "target/release/w2w-netcheck.exe" $stage -Force
           Copy-Item "README.md" $stage -Force
-          Copy-Item "LICENSE-MIT" $stage -Force
-          Copy-Item "LICENSE-APACHE" $stage -Force
+          Copy-Item "LICENSE" $stage -Force
 
           python packaging/check-hygiene.py --repo-root . --scan-dir $stage
 
@@ -147,8 +146,7 @@ jobs:
           install -m 0644 assets/icons/w2w-icon-256.png "${STAGE_DIR}/icons/w2w-icon-256.png"
           install -m 0644 assets/icons/w2w-icon-512.png "${STAGE_DIR}/icons/w2w-icon-512.png"
           install -m 0644 README.md "${STAGE_DIR}/README.md"
-          install -m 0644 LICENSE-MIT "${STAGE_DIR}/LICENSE-MIT"
-          install -m 0644 LICENSE-APACHE "${STAGE_DIR}/LICENSE-APACHE"
+          install -m 0644 LICENSE "${STAGE_DIR}/LICENSE"
 
           python3 packaging/check-hygiene.py --repo-root . --scan-dir "${STAGE_DIR}"
 

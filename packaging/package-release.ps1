@@ -130,8 +130,7 @@ function Copy-CommonDocs {
 
     $docCandidates = @(
         @{ Name = "README.md"; Paths = @((Join-Path $RepoRoot "README.md")) },
-        @{ Name = "LICENSE-MIT"; Paths = @((Join-Path $RepoRoot "LICENSE-MIT"), (Join-Path $RepoRoot "packaging\LICENSE-MIT")) },
-        @{ Name = "LICENSE-APACHE"; Paths = @((Join-Path $RepoRoot "LICENSE-APACHE"), (Join-Path $RepoRoot "packaging\LICENSE-APACHE")) }
+        @{ Name = "LICENSE"; Paths = @((Join-Path $RepoRoot "LICENSE")) }
     )
 
     foreach ($doc in $docCandidates) {
@@ -255,7 +254,7 @@ try {
             Platform = "Windows (x86_64)"
             FileName = $winZipName
             Path     = $winZipPath
-            Note     = "w2w-desktop.exe, w2w-netcheck.exe, README.md, LICENSE-MIT, LICENSE-APACHE"
+            Note     = "w2w-desktop.exe, w2w-netcheck.exe, README.md, LICENSE"
         })
         Write-Host "  [OK] Created $winZipName" -ForegroundColor Green
     } else {
@@ -308,7 +307,7 @@ try {
             Platform = "Linux (x86_64)"
             FileName = $linuxTarName
             Path     = $linuxTarPath
-            Note     = "w2w-desktop, w2w-netcheck, w2w.desktop, install.sh, README.md, LICENSE-*"
+            Note     = "w2w-desktop, w2w-netcheck, w2w.desktop, install.sh, README.md, LICENSE"
         })
         Write-Host "  [OK] Created $linuxTarName" -ForegroundColor Green
     } else {
@@ -531,7 +530,7 @@ $missingBullets
 # w2w $Version Release Notes
 
 > Release Date (UTC): $releaseDateUtc
-> License: MIT OR Apache-2.0
+> License: AGPL-3.0-only (GNU Affero General Public License v3.0)
 > Overview: Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, and Android (4x4 host & controller support).
 
 ---
