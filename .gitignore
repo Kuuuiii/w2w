@@ -1,0 +1,101 @@
+# ==============================================================================
+# w2w .gitignore — 版本控制、隐私密钥、模型权重与构建产物忽略规则
+# ==============================================================================
+
+# --- 本地研究缓存与临时文件 ---
+.cache/
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- 隐私、凭据、密钥与签名证书（严禁入库！）---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.p8
+key.properties
+keystore.properties
+signing.properties
+secrets/
+credentials/
+*.secret
+*.token
+netcheck-results*.json
+netcheck-results*.csv
+
+# --- AI / ML 模型权重与大型二进制数据（严禁入库！）---
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.gguf
+*.ggml
+*.ckpt
+*.h5
+*.hdf5
+*.pb
+*.tflite
+*.mlmodel
+*.weights
+weights/
+models/
+checkpoints/
+
+# --- Rust 构建产物 ---
+target/
+Cargo.lock.bak
+**/*.rs.bk
+*.pdb
+
+# --- Android / Gradle 构建产物与本地环境配置 ---
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/local.properties
+android/captures/
+android/.cxx/
+android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# --- 跨端打包与 Release 发版目录（本地生成于 dist/，通过 CI 或手动上传 Release）---
+dist/
+release/
+*.zip
+*.tar.gz
+*.dmg
+*.pkg
+*.AppImage
+*.deb
+*.rpm
+*.msi
+
+# --- IDE / 编辑器与语言缓存 ---
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.vs/
+*.iml
+__pycache__/
+*.pyc
+node_modules/
+logs/
+*.log
