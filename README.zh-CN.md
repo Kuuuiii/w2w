@@ -2,20 +2,23 @@
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
-# w2w — 跨平台纯 P2P 远程桌面
-
-> **开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令 · Windows / macOS / Linux / Android 四端 4×4 互通（全端均支持主控与被控）**
-
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.2.1-teal.svg)](CHANGELOG.md)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#下载与使用指南)
-[![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#四端分级连通率说明)
+<div align="center">
+  <img src="assets/icons/w2w-icon-256.png" width="112" height="112" alt="w2w Logo" />
+  <h1>w2w — 跨平台纯 P2P 远程桌面</h1>
+  <p><strong>开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令<br/>Windows / macOS / Linux / Android 四端 4×4 互通（全端均支持主控与被控）</strong></p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.2.1-teal.svg" alt="Version v1.2.1" /></a>
+    <a href="#下载与使用指南"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg" alt="Platforms" /></a>
+    <a href="#四端分级连通率说明"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
+  </p>
+</div>
 
 **w2w** 是一款面向全球用户的开源免费纯 P2P 跨平台远程桌面工具：无需注册账号、不经过任何官方中转服务器、不依赖官方公共信令服务。通过**局域网自动发现 → 本机已有 Overlay 组网自动借道 → 跨公网离线紧凑连接码（`w2w1:...`）**三级通道，在 Windows、macOS、Linux 与 Android 任意两端之间建立直接连接，实现完整 **4×4 主控与被控互通**。
 
 ---
 
-## v1.2.0 核心亮点
+## 核心亮点（v1.2.x）
 
 - **游戏模式（Gaming Mode：1080p→1080p @ 240 FPS 零拷贝硬件管线）**：
   - **Windows 单卡零拷贝 GPU 管线**：`IDXGIOutput5::DuplicateOutput1`（兼容 SDR 与 HDR10/FP16 游戏）→ `ID3D11VideoProcessorBlt` 显存内直转 NV12 → 通用 **Windows Media Foundation 硬件异步 MFT**（自动适配 NVIDIA NVENC / AMD AMF / Intel QSV，支持 H.264 与 HEVC 实时码率调节，0 B 帧，0 MB/s PCIe CPU 回读）。

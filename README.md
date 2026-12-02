@@ -2,20 +2,23 @@
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-# w2w — Cross-Platform Peer-to-Peer Remote Desktop
-
-> **Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling · Full 4×4 Host & Controller across Windows, macOS, Linux, and Android**
-
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.2.1-teal.svg)](CHANGELOG.md)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#download--usage)
-[![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#connectivity-tiers)
+<div align="center">
+  <img src="assets/icons/w2w-icon-256.png" width="112" height="112" alt="w2w Logo" />
+  <h1>w2w — Cross-Platform Peer-to-Peer Remote Desktop</h1>
+  <p><strong>Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling<br/>Full 4×4 Host &amp; Controller across Windows, macOS, Linux, and Android</strong></p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.2.1-teal.svg" alt="Version v1.2.1" /></a>
+    <a href="#download--usage"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg" alt="Platforms" /></a>
+    <a href="#connectivity-tiers"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
+  </p>
+</div>
 
 **w2w** is a free, open-source, pure peer-to-peer remote desktop application built for users who want direct control over their own devices and links—with no account registration, no official relay servers, and no official public signaling infrastructure. It automatically discovers peers via **LAN broadcast → existing Overlay networks (Tailscale / ZeroTier / EasyTier / WireGuard) → offline compact connection codes (`w2w1:...`)**, supporting full **4×4 host & controller** interoperability across Windows, macOS, Linux, and Android.
 
 ---
 
-## v1.2.0 Highlights
+## Highlights (v1.2.x)
 
 - **Gaming Mode (1080p→1080p @ 240 FPS Zero-Copy Pipeline)**:
   - **Single-Adapter Windows GPU Pipeline**: `IDXGIOutput5::DuplicateOutput1` (SDR + HDR10/FP16 aware) → `ID3D11VideoProcessorBlt` in-VRAM NV12 conversion → universal **Windows Media Foundation Hardware Async MFT** (NVIDIA NVENC / AMD AMF / Intel QSV, H.264 & HEVC, zero B-frames, real-time bitrate control, 0 MB/s PCIe CPU readback).
