@@ -251,7 +251,7 @@ class ControllerSessionManager(
         action: W2wProtocol.PointerAction,
         xNorm: Float,
         yNorm: Float,
-        button: Int = 1,
+        button: Int = W2wProtocol.BUTTON_LEFT,
         deltaY: Float = 0f
     ) {
         val session = activeSession ?: return
@@ -278,8 +278,12 @@ class ControllerSessionManager(
     }
 
     fun sendKeyTap(keyCode: Int, modifiers: Int = 0) {
-        sendKey(keyCode, true, modifiers)
-        sendKey(keyCode, false, modifiers)
+        val session = activeSession ?: return
+        if (_snapshot.value.state != ControllerConnState.CONNECTED) return
+        scope.launch {
+            session.sendControl(ControlMessage.KeyEvent(keyCode, true, modifiers))
+            session.sendControl(ControlMessage.KeyEvent(keyCode, false, modifiers))
+        }
     }
 
     fun sendAndroidNav(action: W2wProtocol.NavActionType) {

@@ -201,7 +201,6 @@ object HostSessionController {
         pendingMediaProjectionCallback = { granted ->
             if (granted && activeSession === session && !session.isClosed) {
                 remoteInputAuthorized.set(true)
-                session.sendControl(ControlMessage.AuthDecision(accepted = true))
                 _status.value = _status.value.copy(
                     state = HostState.SHARING,
                     pendingRequest = null,
@@ -211,6 +210,12 @@ object HostSessionController {
                     framesSent = 0L,
                     statusMessage = "正在与 ${pending.controllerName} 共享屏幕（安全码 ${pending.sasCode}）"
                 )
+                scope.launch(Dispatchers.IO) {
+                    val sent = session.sendControl(ControlMessage.AuthDecision(accepted = true))
+                    if (!sent && activeSession === session) {
+                        stopActiveSessionOnly("发送授权确认失败，连接已断开")
+                    }
+                }
             } else {
                 rejectPendingRequest("本机取消了录屏授权")
             }
@@ -230,20 +235,28 @@ object HostSessionController {
             callback?.invoke(false)
             return
         }
+        val peerName = _status.value.pendingRequest?.controllerName ?: "远端主控"
+        val sasCode = _status.value.pendingRequest?.sasCode ?: "----"
+        callback?.invoke(true)
         ScreenCaptureService.startSharing(
             context = context,
             resultCode = resultCode,
             projectionData = data,
-            peerName = _status.value.pendingRequest?.controllerName ?: "远端主控",
-            sasCode = _status.value.pendingRequest?.sasCode ?: "----"
+            peerName = peerName,
+            sasCode = sasCode
         )
-        callback?.invoke(true)
     }
 
     fun rejectPendingRequest(reason: String = "被控端用户拒绝了本次连接请求") {
         remoteInputAuthorized.set(false)
-        activeSession?.sendControl(ControlMessage.AuthDecision(accepted = false, reason = reason))
-        stopActiveSessionOnly(reason)
+        val sessionToReject = activeSession
+        stopActiveSessionOnly(reason, closeSessionNow = false)
+        if (sessionToReject != null) {
+            scope.launch(Dispatchers.IO) {
+                sessionToReject.sendControl(ControlMessage.AuthDecision(accepted = false, reason = reason))
+                sessionToReject.close()
+            }
+        }
     }
 
     /**
@@ -254,11 +267,7 @@ object HostSessionController {
         val session = activeSession ?: return
         if (session.sendMediaFrame(frame)) {
             val current = _status.value
-            if (current.framesSent % 15L == 0L || current.framesSent < 3L) {
-                _status.value = current.copy(framesSent = current.framesSent + 1L)
-            } else {
-                _status.value = current.copy(framesSent = current.framesSent + 1L)
-            }
+            _status.value = current.copy(framesSent = current.framesSent + 1L)
         }
     }
 
@@ -268,31 +277,40 @@ object HostSessionController {
     fun stopAllSharingAndListening(reason: String = "已停止被控协助并关闭监听端口") {
         remoteInputAuthorized.set(false)
         appContext?.let { ScreenCaptureService.stopSharing(it) }
-        activeSession?.sendControl(ControlMessage.Disconnect("host_stopped"))
-        activeSession?.close()
+        val sessionToClose = activeSession
         activeSession = null
         sessionJobs?.first?.cancel()
         sessionJobs?.second?.cancel()
         sessionJobs = null
         acceptJob?.cancel()
         acceptJob = null
-        runCatching { serverSocket?.close() }
+        val listenerToClose = serverSocket
         serverSocket = null
         _status.value = HostStatusSnapshot(
             state = HostState.IDLE,
             listenPort = 0,
             statusMessage = reason
         )
+        scope.launch(Dispatchers.IO) {
+            sessionToClose?.sendControl(ControlMessage.Disconnect("host_stopped"))
+            sessionToClose?.close()
+            runCatching { listenerToClose?.close() }
+        }
     }
 
-    private fun stopActiveSessionOnly(reason: String) {
+    private fun stopActiveSessionOnly(reason: String, closeSessionNow: Boolean = true) {
         remoteInputAuthorized.set(false)
         appContext?.let { ScreenCaptureService.stopSharing(it) }
-        activeSession?.close()
+        val sessionToClose = activeSession
         activeSession = null
         sessionJobs?.first?.cancel()
         sessionJobs?.second?.cancel()
         sessionJobs = null
+        if (closeSessionNow && sessionToClose != null) {
+            scope.launch(Dispatchers.IO) {
+                sessionToClose.close()
+            }
+        }
         val port = serverSocket?.takeIf { !it.isClosed }?.localPort ?: 0
         if (port > 0) {
             _status.value = HostStatusSnapshot(
