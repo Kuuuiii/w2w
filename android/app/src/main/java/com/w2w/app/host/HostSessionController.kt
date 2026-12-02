@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.annotation.StringRes
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.P2pSession
 import com.w2w.app.network.P2pTransport
@@ -120,6 +121,7 @@ object HostSessionController {
         val listener = P2pTransport.openHostListener(preferredPort)
         serverSocket = listener
         val port = listener.localPort
+        AppLogger.i("HostSession", "Host listener started on port $port")
         _status.value = HostStatusSnapshot(
             state = HostState.LISTENING,
             listenPort = port,
@@ -131,11 +133,18 @@ object HostSessionController {
                 val clientSocket = runCatching { listener.accept() }.getOrNull() ?: break
                 clientSocket.tcpNoDelay = true
                 if (activeSession != null && activeSession?.isClosed == false) {
+                    AppLogger.w("HostSession", "Rejected concurrent incoming socket while session active")
                     runCatching { clientSocket.close() }
                     continue
                 }
                 val remoteAddr = clientSocket.remoteSocketAddress?.toString()?.removePrefix("/") ?: "unknown"
-                val kind = if (remoteAddr.startsWith("100.")) ChannelKind.OVERLAY else ChannelKind.LAN
+                val lowerRemote = remoteAddr.lowercase()
+                val kind = when {
+                    lowerRemote.startsWith("100.") || lowerRemote.contains("fd7a:115c:a1e0:") -> ChannelKind.OVERLAY
+                    remoteAddr.count { it == ':' } >= 2 -> ChannelKind.IPV6
+                    else -> ChannelKind.LAN
+                }
+                AppLogger.i("HostSession", "Accepted incoming TCP connection from $remoteAddr [${kind.wireName}]")
                 val session = P2pSession(clientSocket, remoteAddr, kind)
                 attachIncomingSession(session)
             }
@@ -155,6 +164,7 @@ object HostSessionController {
             },
             onDisconnected = { reason ->
                 if (activeSession === session) {
+                    AppLogger.i("HostSession", "Incoming session disconnected: $reason")
                     stopActiveSessionOnly(s(R.string.host_status_disconnected, reason))
                 }
             }
@@ -165,6 +175,10 @@ object HostSessionController {
         when (message) {
             is ControlMessage.AuthRequest -> {
                 remoteInputAuthorized.set(false)
+                AppLogger.i(
+                    "HostSession",
+                    "Incoming SAS auth request from '${message.controllerName}' (${message.controllerPlatform}) @ ${session.remoteAddress} SAS=${message.sasCode}"
+                )
                 val pending = PendingAuthRequest(
                     controllerName = message.controllerName,
                     controllerPlatform = message.controllerPlatform,
@@ -207,9 +221,11 @@ object HostSessionController {
     fun approvePendingRequest() {
         val pending = _status.value.pendingRequest ?: return
         val session = activeSession ?: return
+        AppLogger.i("HostSession", "User tapped Allow for '${pending.controllerName}' SAS=${pending.sasCode}; requesting MediaProjection")
         pendingMediaProjectionCallback = { granted ->
             if (granted && activeSession === session && !session.isClosed) {
                 remoteInputAuthorized.set(true)
+                AppLogger.i("HostSession", "MediaProjection granted; session SHARING with '${pending.controllerName}' SAS=${pending.sasCode}")
                 _status.value = _status.value.copy(
                     state = HostState.SHARING,
                     pendingRequest = null,
@@ -222,10 +238,12 @@ object HostSessionController {
                 scope.launch(Dispatchers.IO) {
                     val sent = session.sendControl(ControlMessage.AuthDecision(accepted = true))
                     if (!sent && activeSession === session) {
+                        AppLogger.e("HostSession", "Failed to send AuthDecision(accepted=true)")
                         stopActiveSessionOnly(s(R.string.host_status_auth_send_failed))
                     }
                 }
             } else {
+                AppLogger.w("HostSession", "MediaProjection denied or session closed before approval completed")
                 rejectPendingRequest(s(R.string.host_status_projection_cancelled))
             }
         }
@@ -233,6 +251,7 @@ object HostSessionController {
         if (requester != null) {
             requester.invoke()
         } else {
+            AppLogger.e("HostSession", "MediaProjection requester callback is not registered")
             rejectPendingRequest(s(R.string.host_status_projection_unavailable))
         }
     }
@@ -260,6 +279,7 @@ object HostSessionController {
     fun rejectPendingRequest(reason: String? = null) {
         val effectiveReason = reason?.takeIf { it.isNotBlank() }
             ?: s(R.string.host_status_rejected_default)
+        AppLogger.w("HostSession", "Rejecting pending request: $effectiveReason")
         remoteInputAuthorized.set(false)
         val sessionToReject = activeSession
         stopActiveSessionOnly(effectiveReason, closeSessionNow = false)
@@ -283,6 +303,7 @@ object HostSessionController {
     fun stopAllSharingAndListening(reason: String? = null) {
         val effectiveReason = reason?.takeIf { it.isNotBlank() }
             ?: s(R.string.host_status_stopped_default)
+        AppLogger.i("HostSession", "Stopping all sharing & listener: $effectiveReason")
         remoteInputAuthorized.set(false)
         appContext?.let { ScreenCaptureService.stopSharing(it) }
         val sessionToClose = activeSession

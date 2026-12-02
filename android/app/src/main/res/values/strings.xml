@@ -10,9 +10,11 @@
     <string name="topbar_home">w2w · Connect &amp; Discover</string>
     <string name="topbar_host">w2w · Host &amp; Share</string>
     <string name="topbar_viewer">w2w · Remote Viewer</string>
+    <string name="topbar_logs">w2w · Diagnostic Logs</string>
     <string name="nav_home">Connect</string>
     <string name="nav_host">Host</string>
     <string name="nav_viewer">Viewer</string>
+    <string name="nav_logs">Logs</string>
     <string name="cd_language_switch">Switch language</string>
     <string name="lang_system">Follow System</string>
     <string name="lang_en">English</string>
@@ -162,4 +164,71 @@
     <string name="p2p_connect_failed_reason">All direct candidates timed out or were refused: %1$s</string>
     <string name="p2p_connect_failed_cell_action">This device is on cellular without Overlay. Switch to the same Wi-Fi, or enable Tailscale / EasyTier on both devices.</string>
     <string name="p2p_connect_failed_lan_action">Ensure both devices share a LAN or Overlay network, Hosting is active, and the firewall allows the port.</string>
+
+    <!-- Direct LAN / IPv6 / QR Messages -->
+    <string name="msg_enter_lan_ip_first">Please enter a LAN IPv4 address (e.g. 192.168.1.25)</string>
+    <string name="msg_invalid_lan_ip">Invalid IPv4 format. Use 192.168.1.25 or 192.168.1.25:47821</string>
+    <string name="msg_enter_ipv6_first">Please enter an IPv6 address (e.g. [240e:...]:47821)</string>
+    <string name="msg_invalid_ipv6">Invalid IPv6 format. Use 240e:390::1 or [240e:390::1]:47821</string>
+    <string name="msg_qr_unsupported">Unrecognized QR code. Scan a w2w connection QR or IP:port code.</string>
+    <string name="msg_logs_cleared">Logs cleared</string>
+    <string name="msg_logs_copied">Copied logs to clipboard</string>
+    <string name="msg_logs_empty_export">No matching log entries to copy or share</string>
+    <string name="msg_copied_address">Copied address: %1$s</string>
+
+    <!-- Network Badges -->
+    <string name="net_badge_lan_ok">LAN: %1$s</string>
+    <string name="net_badge_lan_none">LAN: --</string>
+    <string name="net_badge_ipv6_ok">IPv6 Ready</string>
+    <string name="net_badge_ipv6_none">No Global IPv6</string>
+
+    <!-- Home Quick Direct Connect -->
+    <string name="home_quick_connect_title">Quick Direct Connect</string>
+    <string name="home_btn_scan_qr">Scan QR to Connect</string>
+    <string name="home_mode_lan">LAN IP</string>
+    <string name="home_mode_ipv6">IPv6</string>
+    <string name="home_mode_offline">Offline Code</string>
+    <string name="home_lan_input_label">192.168.1.25:47821 or 192.168.1.25</string>
+    <string name="home_lan_hint">Default port 47821 is used automatically if omitted.</string>
+    <string name="home_btn_connect_lan">Connect LAN</string>
+    <string name="home_ipv6_input_label">[240e:...]:47821 or 240e:...</string>
+    <string name="home_ipv6_hint_ready">Local global IPv6 ready: %1$s</string>
+    <string name="home_ipv6_hint_missing">No local global IPv6 detected on this device; IPv6 direct connect requires IPv6 connectivity.</string>
+    <string name="home_btn_connect_ipv6">Connect IPv6</string>
+
+    <!-- Host QR & Reachable Addresses -->
+    <string name="host_qr_title">Direct Connect QR Code</string>
+    <string name="host_qr_hint">Scan from another phone or w2w Desktop to connect directly.</string>
+    <string name="host_addresses_title">Local Reachable Addresses</string>
+    <string name="host_addresses_empty">No reachable LAN, IPv6, or Overlay address detected yet.</string>
+
+    <!-- QR Scanner Overlay -->
+    <string name="qr_scan_title">Scan Connection QR</string>
+    <string name="qr_scan_hint">Align a w2w QR code inside the frame</string>
+    <string name="qr_scan_torch_on">Turn flashlight on</string>
+    <string name="qr_scan_torch_off">Turn flashlight off</string>
+    <string name="qr_scan_pick_gallery">Pick QR from Gallery</string>
+    <string name="qr_scan_close">Close</string>
+    <string name="qr_scan_permission_title">Camera Permission Needed</string>
+    <string name="qr_scan_permission_desc">Allow camera access for live QR scanning, or choose a QR image from your gallery.</string>
+    <string name="qr_scan_grant_camera">Grant Camera Permission</string>
+    <string name="qr_scan_gallery_not_found">No QR code found in the selected image</string>
+    <string name="qr_scan_gallery_error">Unable to read the selected image</string>
+    <string name="qr_scan_camera_error">Unable to start camera preview. You can still pick a QR image from Gallery.</string>
+
+    <!-- Logs Screen -->
+    <string name="logs_filter_all">ALL</string>
+    <string name="logs_filter_info">INFO</string>
+    <string name="logs_filter_warn">WARN</string>
+    <string name="logs_filter_error">ERROR</string>
+    <string name="logs_search_placeholder">Search tag or message…</string>
+    <string name="logs_cd_clear_search">Clear search</string>
+    <string name="logs_action_copy">Copy All</string>
+    <string name="logs_action_share">Share</string>
+    <string name="logs_action_clear">Clear</string>
+    <string name="logs_share_subject">w2w Diagnostic Logs</string>
+    <string name="logs_file_path">Log file: %1$s</string>
+    <string name="logs_count_caption">%1$d entries</string>
+    <string name="logs_empty_title">No matching log entries</string>
+    <string name="logs_empty_desc">Connection attempts, codec setup, and diagnostics will appear here in real time.</string>
 </resources>

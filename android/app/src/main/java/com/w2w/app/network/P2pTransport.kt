@@ -3,6 +3,7 @@ package com.w2w.app.network
 import android.content.Context
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.W2wProtocol
 import com.w2w.app.protocol.W2wProtocol.ControlMessage
 import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
@@ -19,6 +20,7 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -171,15 +173,25 @@ class P2pSession(
 }
 
 object P2pTransport {
+    fun formatEndpoint(host: String, port: Int): String =
+        if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
+
     fun openHostListener(preferredPort: Int = W2wProtocol.DEFAULT_SIGNAL_PORT): ServerSocket {
-        return runCatching {
+        val listener = runCatching {
+            // Wildcard InetSocketAddress(port) binds dual-stack (IPv4 + IPv6) on Android
             ServerSocket().apply {
                 reuseAddress = true
                 bind(InetSocketAddress(preferredPort))
             }
-        }.getOrElse {
-            ServerSocket(0)
+        }.getOrElse { err ->
+            AppLogger.w("P2pTransport", "Preferred port $preferredPort unavailable (${err.message}); falling back to ephemeral port")
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(0))
+            }
         }
+        AppLogger.i("P2pTransport", "Host TCP dual-stack listener bound on ${listener.localSocketAddress} (port=${listener.localPort})")
+        return listener
     }
 
     fun connectToTarget(
@@ -190,6 +202,7 @@ object P2pTransport {
     ): Result<P2pSession> {
         val localized = context?.let { LocaleHelper.localizedContext(it) }
         if (candidates.isEmpty()) {
+            AppLogger.w("P2pTransport", "connectToTarget aborted: empty candidate list")
             return Result.failure(
                 P2pDiagnosticException(
                     DiagnosticTriplet(
@@ -208,25 +221,32 @@ object P2pTransport {
         val sorted = candidates.sortedBy { candidatePriority(it.kind) }
         var lastError: Throwable? = null
         for (cand in sorted) {
+            val cleanIp = cand.ip.trim().removePrefix("[").removeSuffix("]")
+            val endpoint = formatEndpoint(cleanIp, cand.port)
+            AppLogger.i("P2pTransport", "Trying candidate $endpoint (kind=${cand.kind}, timeout=${timeoutMs}ms)")
             val socket = Socket()
             try {
                 socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(cand.ip, cand.port), timeoutMs)
+                val resolvedAddr = InetAddress.getByName(cleanIp)
+                socket.connect(InetSocketAddress(resolvedAddr, cand.port), timeoutMs)
                 val kind = when (cand.kind.lowercase()) {
                     "overlay" -> ChannelKind.OVERLAY
                     "ipv6" -> ChannelKind.IPV6
                     "lan" -> ChannelKind.LAN
-                    else -> if (cand.ip.contains(':')) ChannelKind.IPV6 else ChannelKind.LAN
+                    else -> if (cleanIp.contains(':')) ChannelKind.IPV6 else ChannelKind.LAN
                 }
-                return Result.success(P2pSession(socket, "${cand.ip}:${cand.port}", kind))
+                AppLogger.i("P2pTransport", "Connected to $endpoint via ${kind.wireName}")
+                return Result.success(P2pSession(socket, endpoint, kind))
             } catch (t: Throwable) {
                 lastError = t
+                AppLogger.w("P2pTransport", "Candidate $endpoint failed: ${t::class.java.simpleName}: ${t.message}")
                 runCatching { socket.close() }
             }
         }
 
-        val remoteSummary = sorted.joinToString(", ") { "${it.ip}:${it.port}(${it.kind})" }
+        val remoteSummary = sorted.joinToString(", ") { "${formatEndpoint(it.ip, it.port)}(${it.kind})" }
         val errMsg = lastError?.message ?: "Connection failed"
+        AppLogger.e("P2pTransport", "All candidates failed ($remoteSummary): $errMsg")
         val suggestion = if (localProfile.isCellular && !localProfile.hasOverlay) {
             localized?.getString(R.string.p2p_connect_failed_cell_action)
                 ?: "This device is on cellular without Overlay. Switch to the same Wi-Fi, or enable Tailscale / EasyTier on both devices."

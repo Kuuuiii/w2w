@@ -8,3 +8,10 @@
 -keep class com.w2w.app.protocol.** { *; }
 -keep class com.w2w.app.host.RemoteInputAccessibilityService { *; }
 -keep class com.w2w.app.host.ScreenCaptureService { *; }
+
+# CameraX reflection & provider classes
+-keep class androidx.camera.** { *; }
+-keep interface androidx.camera.** { *; }
+
+# ZXing QR encoder / decoder
+-keep class com.google.zxing.** { *; }

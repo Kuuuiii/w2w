@@ -2,6 +2,7 @@ package com.w2w.app.network
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.W2wProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +70,7 @@ class LanDiscoveryManager(
 
     fun start(scope: CoroutineScope) {
         if (receiveJob?.isActive == true) return
+        AppLogger.i("LanDiscovery", "Starting UDP discovery on port ${W2wProtocol.UDP_DISCOVERY_PORT}")
         acquireMulticastLock()
 
         receiveJob = scope.launch(Dispatchers.IO) {
@@ -79,6 +81,8 @@ class LanDiscoveryManager(
                     soTimeout = 1500
                     bind(InetSocketAddress(W2wProtocol.UDP_DISCOVERY_PORT))
                 }
+            }.onFailure { err ->
+                AppLogger.w("LanDiscovery", "Failed to bind UDP discovery socket: ${err.message}")
             }.getOrNull() ?: return@launch
 
             receiveSocket = socket
@@ -106,6 +110,7 @@ class LanDiscoveryManager(
                             } else {
                                 senderIp
                             }
+                            val isNew = !peerMap.containsKey(beacon.deviceId)
                             peerMap[beacon.deviceId] = DiscoveredPeer(
                                 deviceId = beacon.deviceId,
                                 deviceName = beacon.deviceName,
@@ -118,6 +123,12 @@ class LanDiscoveryManager(
                                 channelKind = channel,
                                 lastSeenMs = System.currentTimeMillis()
                             )
+                            if (isNew) {
+                                AppLogger.i(
+                                    "LanDiscovery",
+                                    "Discovered peer '${beacon.deviceName}' (${beacon.platform}) at $targetIp:${beacon.signalPort} [${channel.wireName}]"
+                                )
+                            }
                             publishSortedPeers()
                         }
                     } catch (_: SocketTimeoutException) {
@@ -174,6 +185,7 @@ class LanDiscoveryManager(
     }
 
     fun stop() {
+        AppLogger.i("LanDiscovery", "Stopping UDP discovery")
         receiveJob?.cancel()
         broadcastJob?.cancel()
         receiveJob = null

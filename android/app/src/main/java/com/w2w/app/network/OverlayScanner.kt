@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
 import com.w2w.app.protocol.W2wProtocol.DiagnosticTriplet
 import java.net.Inet4Address
@@ -51,6 +52,9 @@ object OverlayScanner {
         "rmnet", "ccmni", "pdp", "wwan", "clat", "v4-rmnet"
     )
 
+    @Volatile
+    private var lastLoggedFingerprint: String? = null
+
     fun scan(context: Context): LocalNetworkProfile {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val activeCaps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -80,13 +84,24 @@ object OverlayScanner {
             }
         }
 
-        return buildProfile(
+        val profile = buildProfile(
             isWifi = isWifi,
             isCellular = isCellular,
             hasSystemVpnTransport = hasSystemVpnTransport,
             scanned = scanned,
             context = context
         )
+        val fp = "${profile.preferredChannel}|lan=${profile.lanIps}|v6=${profile.globalIpv6s}|ov=${profile.overlayIps}|cell=${profile.isCellular}"
+        if (fp != lastLoggedFingerprint) {
+            lastLoggedFingerprint = fp
+            AppLogger.i(
+                "OverlayScanner",
+                "Network state updated: preferred=${profile.preferredChannel.wireName}, " +
+                    "lan=${profile.lanIps}, ipv6=${profile.globalIpv6s}, overlay=${profile.overlayIps}, " +
+                    "wifi=${profile.isWifi}, cellular=${profile.isCellular}"
+            )
+        }
+        return profile
     }
 
     /**

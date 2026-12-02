@@ -20,11 +20,16 @@ import com.w2w.app.host.HostStatusSnapshot
 import com.w2w.app.host.RemoteInputAccessibilityService
 import com.w2w.app.i18n.AppLanguage
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
+import com.w2w.app.log.LogEntry
+import com.w2w.app.log.LogLevel
 import com.w2w.app.network.DiscoveredPeer
 import com.w2w.app.network.LanDiscoveryManager
 import com.w2w.app.network.LocalNetworkProfile
 import com.w2w.app.network.OverlayScanner
 import com.w2w.app.protocol.W2wProtocol
+import com.w2w.app.qr.ParsedDirectTarget
+import com.w2w.app.qr.QrTools
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +41,8 @@ import kotlinx.coroutines.launch
 enum class AppTab {
     HOME,
     HOST,
-    VIEWER
+    VIEWER,
+    LOGS
 }
 
 enum class ControlInputMode {
@@ -75,6 +81,7 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
     val discoveredPeers: StateFlow<List<DiscoveredPeer>> = discoveryManager.peers
     val hostStatus: StateFlow<HostStatusSnapshot> = HostSessionController.status
     val controllerStatus: StateFlow<ControllerSessionSnapshot> = controllerManager.snapshot
+    val logEntries: StateFlow<List<LogEntry>> = AppLogger.entries
 
     private val _appLanguage = MutableStateFlow(LocaleHelper.loadSavedLanguage(application))
     val appLanguage: StateFlow<AppLanguage> = _appLanguage.asStateFlow()
@@ -98,6 +105,7 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     init {
+        AppLogger.i("ViewModel", "W2wViewModel initialized (device='$localDeviceName', id=$localDeviceId)")
         discoveryManager.start(viewModelScope)
         refreshEnvironment()
 
@@ -129,6 +137,7 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAppLanguage(language: AppLanguage) {
         if (_appLanguage.value == language) return
+        AppLogger.i("ViewModel", "Switching language: ${_appLanguage.value.code} -> ${language.code}")
         val ctx = getApplication<Application>()
         LocaleHelper.saveLanguage(ctx, language)
         _appLanguage.value = language
@@ -216,10 +225,16 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
             )
         )
         _localOfflineCode.value = W2wProtocol.encodeOfflineCode(signal)
+        AppLogger.i(
+            "ViewModel",
+            "Host listening on port $port with ${candidates.size} candidates " +
+                "(overlay=${profile.overlayIps.size}, lan=${profile.lanIps.size}, ipv6=${profile.globalIpv6s.size})"
+        )
         showToast(s(R.string.msg_host_started, port))
     }
 
     fun stopHostListening() {
+        AppLogger.i("ViewModel", "User requested stop host listening")
         HostSessionController.stopAllSharingAndListening()
         _localOfflineCode.value = ""
         showToast(s(R.string.msg_host_stopped))
@@ -231,11 +246,85 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         _selectedTab.value = AppTab.VIEWER
     }
 
+    fun connectDirectLan(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            showToast(s(R.string.msg_enter_lan_ip_first))
+            return
+        }
+        val parsed = QrTools.parseDirectTarget(trimmed).getOrNull()
+        if (parsed is ParsedDirectTarget.DirectAddress && !parsed.host.contains(':')) {
+            AppLogger.i("ViewModel", "Direct LAN connect requested: ${parsed.host}:${parsed.port} (${parsed.kind})")
+            refreshEnvironment()
+            controllerManager.connectDirectAddress(
+                host = parsed.host,
+                port = parsed.port,
+                kind = parsed.kind,
+                localProfile = _networkProfile.value
+            )
+            _selectedTab.value = AppTab.VIEWER
+        } else {
+            AppLogger.w("ViewModel", "Invalid direct LAN IP input: '$trimmed'")
+            showToast(s(R.string.msg_invalid_lan_ip))
+        }
+    }
+
+    fun connectDirectIpv6(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            showToast(s(R.string.msg_enter_ipv6_first))
+            return
+        }
+        val parsed = QrTools.parseDirectTarget(trimmed).getOrNull()
+        if (parsed is ParsedDirectTarget.DirectAddress && parsed.host.contains(':')) {
+            AppLogger.i("ViewModel", "Direct IPv6 connect requested: [${parsed.host}]:${parsed.port} (${parsed.kind})")
+            refreshEnvironment()
+            controllerManager.connectDirectAddress(
+                host = parsed.host,
+                port = parsed.port,
+                kind = parsed.kind,
+                localProfile = _networkProfile.value
+            )
+            _selectedTab.value = AppTab.VIEWER
+        } else {
+            AppLogger.w("ViewModel", "Invalid direct IPv6 input: '$trimmed'")
+            showToast(s(R.string.msg_invalid_ipv6))
+        }
+    }
+
+    fun connectFromQrPayload(rawPayload: String) {
+        val trimmed = rawPayload.trim()
+        AppLogger.i("ViewModel", "QR payload scanned (${trimmed.length} chars)")
+        val parsed = QrTools.parseDirectTarget(trimmed).getOrElse { err ->
+            AppLogger.w("ViewModel", "Unsupported QR payload: ${err.message}")
+            showToast(s(R.string.msg_qr_unsupported))
+            return
+        }
+        when (parsed) {
+            is ParsedDirectTarget.OfflineCode -> {
+                AppLogger.i("ViewModel", "QR resolved to offline code")
+                connectWithOfflineCode(parsed.code)
+            }
+            is ParsedDirectTarget.DirectAddress -> {
+                AppLogger.i("ViewModel", "QR resolved to direct address ${parsed.host}:${parsed.port} (${parsed.kind})")
+                refreshEnvironment()
+                controllerManager.connectDirectAddress(
+                    host = parsed.host,
+                    port = parsed.port,
+                    kind = parsed.kind,
+                    localProfile = _networkProfile.value
+                )
+                _selectedTab.value = AppTab.VIEWER
+            }
+        }
+    }
+
     fun connectWithOfflineCode(rawCode: String) {
         if (rawCode.isBlank()) {
             showToast(s(R.string.msg_enter_offline_code_first))
             return
         }
+        AppLogger.i("ViewModel", "Offline code connect requested (${rawCode.trim().length} chars)")
         refreshEnvironment()
         controllerManager.connectWithOfflineCode(rawCode, _networkProfile.value)
         if (controllerManager.snapshot.value.state != ControllerConnState.DISCONNECTED) {
@@ -247,6 +336,14 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         controllerManager.disconnect()
         _selectedTab.value = AppTab.HOME
     }
+
+    fun clearLogs() {
+        AppLogger.clear()
+        showToast(s(R.string.msg_logs_cleared))
+    }
+
+    fun exportLogsText(minLevel: LogLevel? = null, query: String? = null): String =
+        AppLogger.exportText(minLevel, query)
 
     override fun onCleared() {
         discoveryManager.stop()

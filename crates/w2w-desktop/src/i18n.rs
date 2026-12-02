@@ -159,6 +159,14 @@ impl Language {
         format!("{} ({remote_name})", self.tab_viewer())
     }
 
+    pub fn tab_logs(self) -> &'static str {
+        match self {
+            Language::En => "Logs",
+            Language::Zh => "诊断日志",
+            Language::Ja => "ログ",
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Active Sharing Banner
     // -------------------------------------------------------------------------
@@ -375,6 +383,142 @@ impl Language {
         }
     }
 
+    pub fn section_quick_direct(self) -> &'static str {
+        match self {
+            Language::En => "Quick Direct Connect",
+            Language::Zh => "快捷直连",
+            Language::Ja => "クイック直接接続",
+        }
+    }
+
+    pub fn subcard_lan_ip(self) -> &'static str {
+        match self {
+            Language::En => "LAN / Overlay IPv4 Direct Connect",
+            Language::Zh => "局域网 / Overlay IPv4 直连",
+            Language::Ja => "LAN / Overlay IPv4 直接接続",
+        }
+    }
+
+    pub fn hint_lan_ip(self) -> &'static str {
+        match self {
+            Language::En => "192.168.1.25:47821 or 192.168.1.25 (default port 47821)",
+            Language::Zh => "192.168.1.25:47821 或 192.168.1.25（默认端口 47821）",
+            Language::Ja => "192.168.1.25:47821 または 192.168.1.25（既定ポート 47821）",
+        }
+    }
+
+    pub fn btn_connect_lan(self) -> &'static str {
+        match self {
+            Language::En => "Connect LAN",
+            Language::Zh => "局域网直连",
+            Language::Ja => "LAN 接続",
+        }
+    }
+
+    pub fn subcard_ipv6(self) -> &'static str {
+        match self {
+            Language::En => "IPv6 Direct Connect",
+            Language::Zh => "IPv6 直连",
+            Language::Ja => "IPv6 直接接続",
+        }
+    }
+
+    pub fn hint_ipv6(self) -> &'static str {
+        match self {
+            Language::En => "[240e:...]:47821 or 240e:... (default port 47821)",
+            Language::Zh => "[240e:...]:47821 或 240e:...（默认端口 47821）",
+            Language::Ja => "[240e:...]:47821 または 240e:...（既定ポート 47821）",
+        }
+    }
+
+    pub fn badge_ipv6_ready(self) -> &'static str {
+        match self {
+            Language::En => "IPv6 Ready",
+            Language::Zh => "IPv6 就绪",
+            Language::Ja => "IPv6 利用可能",
+        }
+    }
+
+    pub fn badge_no_global_ipv6(self) -> &'static str {
+        match self {
+            Language::En => "No Global IPv6",
+            Language::Zh => "无公网 IPv6",
+            Language::Ja => "グローバル IPv6 なし",
+        }
+    }
+
+    pub fn btn_connect_ipv6(self) -> &'static str {
+        match self {
+            Language::En => "Connect IPv6",
+            Language::Zh => "IPv6 直连",
+            Language::Ja => "IPv6 接続",
+        }
+    }
+
+    pub fn subcard_qr_connect(self) -> &'static str {
+        match self {
+            Language::En => "QR Code Direct Connect",
+            Language::Zh => "二维码直连",
+            Language::Ja => "QR コード直接接続",
+        }
+    }
+
+    pub fn hint_qr_file(self) -> &'static str {
+        match self {
+            Language::En => "Path to QR image (.png / .jpg / .webp) or drop image onto window",
+            Language::Zh => "输入二维码图片路径（.png / .jpg / .webp）或拖放图片到窗口",
+            Language::Ja => "QR 画像パス (.png / .jpg / .webp) を入力、またはウィンドウへドロップ",
+        }
+    }
+
+    pub fn btn_decode_qr_file(self) -> &'static str {
+        match self {
+            Language::En => "Decode QR Image",
+            Language::Zh => "识别图片二维码",
+            Language::Ja => "画像 QR 読取",
+        }
+    }
+
+    pub fn btn_read_qr_clipboard(self) -> &'static str {
+        match self {
+            Language::En => "Read QR from Clipboard",
+            Language::Zh => "从剪贴板识别二维码",
+            Language::Ja => "クリップボードから QR 読取",
+        }
+    }
+
+    pub fn qr_status_decoded(self, summary: &str) -> String {
+        match self {
+            Language::En => format!("QR decoded: {summary}"),
+            Language::Zh => format!("二维码识别成功：{summary}"),
+            Language::Ja => format!("QR コード読取成功：{summary}"),
+        }
+    }
+
+    pub fn qr_status_error(self, err: &str) -> String {
+        match self {
+            Language::En => format!("QR scan error: {err}"),
+            Language::Zh => format!("二维码识别失败：{err}"),
+            Language::Ja => format!("QR コード読取エラー：{err}"),
+        }
+    }
+
+    pub fn btn_show_offer_qr(self) -> &'static str {
+        match self {
+            Language::En => "Show Offer QR",
+            Language::Zh => "显示 Offer 二维码",
+            Language::Ja => "Offer QR を表示",
+        }
+    }
+
+    pub fn btn_hide_offer_qr(self) -> &'static str {
+        match self {
+            Language::En => "Hide Offer QR",
+            Language::Zh => "隐藏 Offer 二维码",
+            Language::Ja => "Offer QR を隠す",
+        }
+    }
+
     pub fn section_direct_ip(self) -> &'static str {
         match self {
             Language::En => "Direct IP:Port Connection (LAN / Overlay / IPv6)",
@@ -537,6 +681,82 @@ impl Language {
         }
     }
 
+    pub fn section_host_qr_and_addrs(self) -> &'static str {
+        match self {
+            Language::En => "Direct Connect QR Code & Local Addresses",
+            Language::Zh => "直连二维码与本机可达地址",
+            Language::Ja => "直接接続 QR コード・ローカルアドレス",
+        }
+    }
+
+    pub fn host_qr_title(self) -> &'static str {
+        match self {
+            Language::En => "Host Direct Connect QR Code",
+            Language::Zh => "被控端直连二维码",
+            Language::Ja => "ホスト直接接続 QR コード",
+        }
+    }
+
+    pub fn host_qr_idle_hint(self) -> &'static str {
+        match self {
+            Language::En => {
+                "Click \"Start Hosting\" above to open the on-demand listener and generate a scannable QR code."
+            }
+            Language::Zh => {
+                "点击上方「开启被控共享」以按需开启监听，并生成可供主控端扫描的直连二维码。"
+            }
+            Language::Ja => {
+                "上の「共有を開始」をクリックすると、オンデマンド待受とスキャン用 QR コードが生成されます。"
+            }
+        }
+    }
+
+    pub fn host_qr_scan_hint(self) -> &'static str {
+        match self {
+            Language::En => {
+                "Scan with w2w Android or Desktop to connect directly via Overlay, LAN, or IPv6."
+            }
+            Language::Zh => {
+                "使用 w2w Android 或桌面端扫码，即可通过 Overlay、局域网或 IPv6 直连本机。"
+            }
+            Language::Ja => {
+                "w2w Android / デスクトップで読み取ると、Overlay・LAN・IPv6 で直接接続できます。"
+            }
+        }
+    }
+
+    pub fn btn_copy_qr_code(self) -> &'static str {
+        match self {
+            Language::En => "Copy QR Code (w2w1:)",
+            Language::Zh => "复制二维码内容 (w2w1:)",
+            Language::Ja => "QR コード文字列をコピー (w2w1:)",
+        }
+    }
+
+    pub fn addr_group_lan(self) -> &'static str {
+        match self {
+            Language::En => "LAN IPv4",
+            Language::Zh => "局域网 IPv4",
+            Language::Ja => "LAN IPv4",
+        }
+    }
+
+    pub fn addr_group_ipv6(self) -> &'static str {
+        match self {
+            Language::En => "IPv6",
+            Language::Zh => "IPv6",
+            Language::Ja => "IPv6",
+        }
+    }
+
+    pub fn addr_group_overlay(self) -> &'static str {
+        match self {
+            Language::En => "Overlay",
+            Language::Zh => "Overlay 虚拟网",
+            Language::Ja => "Overlay",
+        }
+    }
+
     pub fn btn_copy(self) -> &'static str {
         match self {
             Language::En => "Copy",
@@ -658,6 +878,98 @@ impl Language {
             Language::En => "Waiting for first video keyframe…",
             Language::Zh => "正在等待首个视频关键帧…",
             Language::Ja => "最初の映像キーフレームを待機中…",
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Logs Tab
+    // -------------------------------------------------------------------------
+
+    pub fn section_logs_title(self) -> &'static str {
+        match self {
+            Language::En => "Diagnostic Logs",
+            Language::Zh => "诊断日志",
+            Language::Ja => "診断ログ",
+        }
+    }
+
+    pub fn log_filter_all(self) -> &'static str {
+        match self {
+            Language::En => "ALL",
+            Language::Zh => "全部",
+            Language::Ja => "すべて",
+        }
+    }
+
+    pub fn log_search_hint(self) -> &'static str {
+        match self {
+            Language::En => "Filter by tag or message…",
+            Language::Zh => "按模块标签或关键字搜索…",
+            Language::Ja => "タグやメッセージで検索…",
+        }
+    }
+
+    pub fn log_auto_scroll(self) -> &'static str {
+        match self {
+            Language::En => "Auto-scroll",
+            Language::Zh => "自动滚动",
+            Language::Ja => "自動スクロール",
+        }
+    }
+
+    pub fn btn_copy_logs(self) -> &'static str {
+        match self {
+            Language::En => "Copy Logs",
+            Language::Zh => "复制日志",
+            Language::Ja => "ログをコピー",
+        }
+    }
+
+    pub fn btn_open_log_folder(self) -> &'static str {
+        match self {
+            Language::En => "Open Log Folder",
+            Language::Zh => "打开日志目录",
+            Language::Ja => "ログフォルダを開く",
+        }
+    }
+
+    pub fn btn_clear_logs(self) -> &'static str {
+        match self {
+            Language::En => "Clear",
+            Language::Zh => "清空",
+            Language::Ja => "クリア",
+        }
+    }
+
+    pub fn logs_count_summary(self, shown: usize, total: usize) -> String {
+        match self {
+            Language::En => format!("Showing {shown} / {total} entries"),
+            Language::Zh => format!("显示 {shown} / {total} 条日志"),
+            Language::Ja => format!("{shown} / {total} 件を表示中"),
+        }
+    }
+
+    pub fn logs_file_label(self) -> &'static str {
+        match self {
+            Language::En => "Log file",
+            Language::Zh => "日志文件",
+            Language::Ja => "ログファイル",
+        }
+    }
+
+    pub fn logs_empty_hint(self) -> &'static str {
+        match self {
+            Language::En => "No log entries match the current filter.",
+            Language::Zh => "当前筛选条件下暂无日志记录。",
+            Language::Ja => "条件に一致するログはありません。",
+        }
+    }
+
+    pub fn logs_copied_notice(self) -> &'static str {
+        match self {
+            Language::En => "Logs copied to clipboard",
+            Language::Zh => "日志已复制到剪贴板",
+            Language::Ja => "ログをクリップボードにコピーしました",
         }
     }
 
@@ -1024,6 +1336,13 @@ mod tests {
             assert!(!lang.tab_connect().is_empty());
             assert!(!lang.tab_host().is_empty());
             assert!(!lang.tab_viewer().is_empty());
+            assert!(!lang.tab_logs().is_empty());
+            assert!(!lang.section_quick_direct().is_empty());
+            assert!(!lang.subcard_lan_ip().is_empty());
+            assert!(!lang.subcard_ipv6().is_empty());
+            assert!(!lang.subcard_qr_connect().is_empty());
+            assert!(!lang.section_host_qr_and_addrs().is_empty());
+            assert!(!lang.section_logs_title().is_empty());
             assert!(!lang.modal_incoming_title().is_empty());
             assert!(!lang.btn_accept_share().is_empty());
             assert!(!lang.btn_start_hosting().is_empty());

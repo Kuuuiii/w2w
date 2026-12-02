@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -65,10 +66,13 @@ import com.w2w.app.host.HostSessionController
 import com.w2w.app.host.PendingAuthRequest
 import com.w2w.app.i18n.AppLanguage
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
 import com.w2w.app.state.AppTab
 import com.w2w.app.state.W2wViewModel
 import com.w2w.app.ui.HomeScreen
 import com.w2w.app.ui.HostScreen
+import com.w2w.app.ui.LogsScreen
+import com.w2w.app.ui.QrScannerOverlay
 import com.w2w.app.ui.ViewerScreen
 import com.w2w.app.ui.theme.W2wDangerRed
 import com.w2w.app.ui.theme.W2wSafeGreen
@@ -81,22 +85,26 @@ class MainActivity : ComponentActivity() {
     private val mediaProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        AppLogger.i("MainActivity", "MediaProjection activity result: code=${result.resultCode}, hasData=${result.data != null}")
         HostSessionController.onMediaProjectionResult(this, result.resultCode, result.data)
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {
+    ) { granted ->
+        AppLogger.i("MainActivity", "Notification permission result: granted=$granted")
         viewModel.refreshEnvironment()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AppLogger.i("MainActivity", "onCreate (SDK=${Build.VERSION.SDK_INT}, device=${Build.MANUFACTURER} ${Build.MODEL})")
 
         HostSessionController.attachContext(this)
         HostSessionController.registerMediaProjectionRequester {
             runOnUiThread {
+                AppLogger.i("MainActivity", "Launching system MediaProjection consent dialog")
                 val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 mediaProjectionLauncher.launch(pm.createScreenCaptureIntent())
             }
@@ -184,9 +192,11 @@ private fun W2wRootContent(
     val localOfflineCode by viewModel.localOfflineCode.collectAsState()
     val inputMode by viewModel.inputMode.collectAsState()
     val toastMessage by viewModel.toastMessage.collectAsState()
+    val logEntries by viewModel.logEntries.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var langMenuExpanded by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
 
     LaunchedEffect(toastMessage) {
         toastMessage?.let { msg ->
@@ -197,127 +207,156 @@ private fun W2wRootContent(
 
     val isFullScreenViewer = selectedTab == AppTab.VIEWER
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            if (!isFullScreenViewer) {
-                TopAppBar(
-                    title = {
-                        Text(
-                            text = when (selectedTab) {
-                                AppTab.HOME -> ctx.getString(R.string.topbar_home)
-                                AppTab.HOST -> ctx.getString(R.string.topbar_host)
-                                AppTab.VIEWER -> ctx.getString(R.string.topbar_viewer)
-                            },
-                            fontWeight = FontWeight.Bold
-                        )
-                    },
-                    actions = {
-                        Box {
-                            IconButton(onClick = { langMenuExpanded = true }) {
-                                Icon(
-                                    imageVector = Icons.Default.Language,
-                                    contentDescription = ctx.getString(R.string.cd_language_switch)
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = langMenuExpanded,
-                                onDismissRequest = { langMenuExpanded = false }
-                            ) {
-                                val options = listOf(
-                                    AppLanguage.SYSTEM to ctx.getString(R.string.lang_system),
-                                    AppLanguage.EN to ctx.getString(R.string.lang_en),
-                                    AppLanguage.ZH to ctx.getString(R.string.lang_zh),
-                                    AppLanguage.JA to ctx.getString(R.string.lang_ja)
-                                )
-                                options.forEach { (lang, label) ->
-                                    DropdownMenuItem(
-                                        text = { Text(label) },
-                                        trailingIcon = if (appLanguage == lang) {
-                                            { Icon(Icons.Default.Check, contentDescription = null) }
-                                        } else {
-                                            null
-                                        },
-                                        onClick = {
-                                            langMenuExpanded = false
-                                            onSelectLanguage(lang)
-                                        }
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                if (!isFullScreenViewer) {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = when (selectedTab) {
+                                    AppTab.HOME -> ctx.getString(R.string.topbar_home)
+                                    AppTab.HOST -> ctx.getString(R.string.topbar_host)
+                                    AppTab.VIEWER -> ctx.getString(R.string.topbar_viewer)
+                                    AppTab.LOGS -> ctx.getString(R.string.topbar_logs)
+                                },
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        actions = {
+                            Box {
+                                IconButton(onClick = { langMenuExpanded = true }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Language,
+                                        contentDescription = ctx.getString(R.string.cd_language_switch)
                                     )
+                                }
+                                DropdownMenu(
+                                    expanded = langMenuExpanded,
+                                    onDismissRequest = { langMenuExpanded = false }
+                                ) {
+                                    val options = listOf(
+                                        AppLanguage.SYSTEM to ctx.getString(R.string.lang_system),
+                                        AppLanguage.EN to ctx.getString(R.string.lang_en),
+                                        AppLanguage.ZH to ctx.getString(R.string.lang_zh),
+                                        AppLanguage.JA to ctx.getString(R.string.lang_ja)
+                                    )
+                                    options.forEach { (lang, label) ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            trailingIcon = if (appLanguage == lang) {
+                                                { Icon(Icons.Default.Check, contentDescription = null) }
+                                            } else {
+                                                null
+                                            },
+                                            onClick = {
+                                                langMenuExpanded = false
+                                                onSelectLanguage(lang)
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
+                    )
+                }
+            },
+            bottomBar = {
+                if (!isFullScreenViewer) {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = selectedTab == AppTab.HOME,
+                            onClick = { viewModel.selectTab(AppTab.HOME) },
+                            icon = { Icon(Icons.Default.Home, contentDescription = null) },
+                            label = { Text(ctx.getString(R.string.nav_home)) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == AppTab.HOST,
+                            onClick = { viewModel.selectTab(AppTab.HOST) },
+                            icon = { Icon(Icons.AutoMirrored.Filled.ScreenShare, contentDescription = null) },
+                            label = { Text(ctx.getString(R.string.nav_host)) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == AppTab.VIEWER,
+                            onClick = { viewModel.selectTab(AppTab.VIEWER) },
+                            icon = { Icon(Icons.Default.CastConnected, contentDescription = null) },
+                            label = { Text(ctx.getString(R.string.nav_viewer)) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == AppTab.LOGS,
+                            onClick = { viewModel.selectTab(AppTab.LOGS) },
+                            icon = { Icon(Icons.Default.Terminal, contentDescription = null) },
+                            label = { Text(ctx.getString(R.string.nav_logs)) }
+                        )
                     }
-                )
+                }
             }
-        },
-        bottomBar = {
-            if (!isFullScreenViewer) {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == AppTab.HOME,
-                        onClick = { viewModel.selectTab(AppTab.HOME) },
-                        icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                        label = { Text(ctx.getString(R.string.nav_home)) }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                when (selectedTab) {
+                    AppTab.HOME -> HomeScreen(
+                        deviceName = viewModel.localDeviceName,
+                        networkProfile = networkProfile,
+                        peers = peers,
+                        localOfflineCode = localOfflineCode,
+                        lastDiagnostic = controllerStatus.lastDiagnostic,
+                        onRefreshNetwork = { viewModel.refreshEnvironment() },
+                        onOpenQrScanner = { showQrScanner = true },
+                        onConnectDirectLan = { viewModel.connectDirectLan(it) },
+                        onConnectDirectIpv6 = { viewModel.connectDirectIpv6(it) },
+                        onConnectPeer = { viewModel.connectToDiscoveredPeer(it) },
+                        onConnectOfflineCode = { viewModel.connectWithOfflineCode(it) },
+                        onGenerateMyOfflineCode = { viewModel.startHostListeningAndGenerateCode() },
+                        onShowMessage = { viewModel.showToast(it) }
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == AppTab.HOST,
-                        onClick = { viewModel.selectTab(AppTab.HOST) },
-                        icon = { Icon(Icons.AutoMirrored.Filled.ScreenShare, contentDescription = null) },
-                        label = { Text(ctx.getString(R.string.nav_host)) }
+
+                    AppTab.HOST -> HostScreen(
+                        deviceName = viewModel.localDeviceName,
+                        networkProfile = networkProfile,
+                        hostStatus = hostStatus,
+                        localOfflineCode = localOfflineCode,
+                        permissions = permissions,
+                        onStartHost = { viewModel.startHostListeningAndGenerateCode() },
+                        onStopHost = { viewModel.stopHostListening() },
+                        onRefreshNetwork = { viewModel.refreshEnvironment() },
+                        onOpenAppInfoForRestrictedSettings = onOpenAppInfo,
+                        onOpenAccessibilitySettings = onOpenAccessibility,
+                        onRequestNotificationPermission = onRequestNotification,
+                        onOpenBatteryOptimizationSettings = onOpenBatterySettings,
+                        onShowMessage = { viewModel.showToast(it) }
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == AppTab.VIEWER,
-                        onClick = { viewModel.selectTab(AppTab.VIEWER) },
-                        icon = { Icon(Icons.Default.CastConnected, contentDescription = null) },
-                        label = { Text(ctx.getString(R.string.nav_viewer)) }
+
+                    AppTab.VIEWER -> ViewerScreen(
+                        snapshot = controllerStatus,
+                        inputMode = inputMode,
+                        controllerManager = viewModel.controllerManager,
+                        onToggleInputMode = { viewModel.toggleInputMode() },
+                        onDisconnect = { viewModel.disconnectController() }
+                    )
+
+                    AppTab.LOGS -> LogsScreen(
+                        entries = logEntries,
+                        onClearLogs = { viewModel.clearLogs() },
+                        onExportText = { minLevel, query -> viewModel.exportLogsText(minLevel, query) },
+                        onShowMessage = { viewModel.showToast(it) }
                     )
                 }
             }
         }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            when (selectedTab) {
-                AppTab.HOME -> HomeScreen(
-                    deviceName = viewModel.localDeviceName,
-                    networkProfile = networkProfile,
-                    peers = peers,
-                    localOfflineCode = localOfflineCode,
-                    lastDiagnostic = controllerStatus.lastDiagnostic,
-                    onRefreshNetwork = { viewModel.refreshEnvironment() },
-                    onConnectPeer = { viewModel.connectToDiscoveredPeer(it) },
-                    onConnectOfflineCode = { viewModel.connectWithOfflineCode(it) },
-                    onGenerateMyOfflineCode = { viewModel.startHostListeningAndGenerateCode() },
-                    onShowMessage = { viewModel.showToast(it) }
-                )
 
-                AppTab.HOST -> HostScreen(
-                    deviceName = viewModel.localDeviceName,
-                    networkProfile = networkProfile,
-                    hostStatus = hostStatus,
-                    localOfflineCode = localOfflineCode,
-                    permissions = permissions,
-                    onStartHost = { viewModel.startHostListeningAndGenerateCode() },
-                    onStopHost = { viewModel.stopHostListening() },
-                    onRefreshNetwork = { viewModel.refreshEnvironment() },
-                    onOpenAppInfoForRestrictedSettings = onOpenAppInfo,
-                    onOpenAccessibilitySettings = onOpenAccessibility,
-                    onRequestNotificationPermission = onRequestNotification,
-                    onOpenBatteryOptimizationSettings = onOpenBatterySettings,
-                    onShowMessage = { viewModel.showToast(it) }
-                )
-
-                AppTab.VIEWER -> ViewerScreen(
-                    snapshot = controllerStatus,
-                    inputMode = inputMode,
-                    controllerManager = viewModel.controllerManager,
-                    onToggleInputMode = { viewModel.toggleInputMode() },
-                    onDisconnect = { viewModel.disconnectController() }
-                )
-            }
+        if (showQrScanner) {
+            QrScannerOverlay(
+                onQrScanned = { payload ->
+                    showQrScanner = false
+                    viewModel.connectFromQrPayload(payload)
+                },
+                onDismiss = { showQrScanner = false }
+            )
         }
     }
 

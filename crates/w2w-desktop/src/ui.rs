@@ -1,5 +1,6 @@
 //! Cross-platform `eframe` / `egui` desktop GUI for Windows, Linux, and macOS.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -14,9 +15,14 @@ use w2w_proto::{
 
 use crate::codec::is_h264_compiled;
 use crate::i18n::{install_cjk_fonts, load_embedded_window_icon, Language};
+use crate::logger::{
+    clear_logs, export_logs_text, log_error, log_file_path, log_info, open_log_directory,
+    snapshot_logs, LogEntry, LogLevel,
+};
 #[cfg(not(target_os = "macos"))]
 use crate::platform::platform_host_notice;
 use crate::platform::{MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
+use crate::qr::{decode_qr_from_clipboard, decode_qr_from_image_file, generate_qr_rgba};
 use crate::session::{
     ControllerPhase, DesktopEngine, HostPhase, TransportMode,
 };
@@ -26,6 +32,7 @@ enum ActiveTab {
     Connect,
     Host,
     Viewer,
+    Logs,
 }
 
 /// Top-level `eframe::App` state.
@@ -33,16 +40,26 @@ pub struct W2wDesktopApp {
     engine: DesktopEngine,
     lang: Language,
     active_tab: ActiveTab,
-    manual_target: String,
+    lan_ip_input: String,
+    ipv6_input: String,
+    qr_file_path_input: String,
+    qr_scan_status: Option<(bool, String)>,
     transport_mode: TransportMode,
     controller_answer_input: String,
     host_offer_input: String,
     prefer_h264: bool,
+    show_offer_qr: bool,
+    offer_qr_cache: Option<(String, TextureHandle)>,
+    host_qr_cache: Option<(String, TextureHandle)>,
     show_android_nav_override: bool,
     remote_texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
     last_pointer_norm: Option<(f32, f32)>,
     was_connected: bool,
+    log_level_filter: Option<LogLevel>,
+    log_search_query: String,
+    log_auto_scroll: bool,
+    log_notice: Option<String>,
 }
 
 impl W2wDesktopApp {
@@ -62,16 +79,68 @@ impl W2wDesktopApp {
             engine,
             lang,
             active_tab: ActiveTab::Connect,
-            manual_target: String::new(),
+            lan_ip_input: String::new(),
+            ipv6_input: String::new(),
+            qr_file_path_input: String::new(),
+            qr_scan_status: None,
             transport_mode: TransportMode::Auto,
             controller_answer_input: String::new(),
             host_offer_input: String::new(),
             prefer_h264,
+            show_offer_qr: false,
+            offer_qr_cache: None,
+            host_qr_cache: None,
             show_android_nav_override: false,
             remote_texture: None,
             last_uploaded_seq: 0,
             last_pointer_norm: None,
             was_connected: false,
+            log_level_filter: None,
+            log_search_query: String::new(),
+            log_auto_scroll: true,
+            log_notice: None,
+        }
+    }
+
+    fn handle_qr_payload(&mut self, payload: &str) {
+        let lang = self.lang;
+        match self.engine.connect_qr_payload(payload, self.transport_mode) {
+            Ok(summary) => {
+                self.qr_scan_status = Some((true, lang.qr_status_decoded(&summary)));
+            }
+            Err(err) => {
+                self.qr_scan_status = Some((false, lang.qr_status_error(&err)));
+            }
+        }
+    }
+
+    fn decode_qr_file_and_connect(&mut self, path_str: &str) {
+        let lang = self.lang;
+        let trimmed = path_str.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if trimmed.is_empty() {
+            self.qr_scan_status = Some((false, lang.qr_status_error("Empty image path")));
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        log_info("qr", format!("Decoding QR code from image file '{}'", path.display()));
+        match decode_qr_from_image_file(&path) {
+            Ok(payload) => self.handle_qr_payload(&payload),
+            Err(err) => {
+                log_error("qr", format!("QR image decode failed: {err}"));
+                self.qr_scan_status = Some((false, lang.qr_status_error(&err)));
+            }
+        }
+    }
+
+    fn decode_qr_clipboard_and_connect(&mut self) {
+        let lang = self.lang;
+        log_info("qr", "Reading QR code image from OS clipboard");
+        match decode_qr_from_clipboard() {
+            Ok(payload) => self.handle_qr_payload(&payload),
+            Err(err) => {
+                log_error("qr", format!("Clipboard QR decode failed: {err}"));
+                self.qr_scan_status = Some((false, lang.qr_status_error(&err)));
+            }
         }
     }
 }
@@ -89,6 +158,21 @@ impl eframe::App for W2wDesktopApp {
             self.active_tab = ActiveTab::Viewer;
         }
         self.was_connected = is_connected;
+
+        // Handle dropped QR image files onto the window.
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first_path) = dropped_paths.first() {
+            let path_str = first_path.display().to_string();
+            self.qr_file_path_input = path_str.clone();
+            self.active_tab = ActiveTab::Connect;
+            self.decode_qr_file_and_connect(&path_str);
+        }
 
         // Keep UI responsive for live video frames, discovery beacons, and host requests.
         let repaint_ms = if is_connected || host.phase == HostPhase::Sharing {
@@ -181,6 +265,7 @@ impl eframe::App for W2wDesktopApp {
                         lang.tab_viewer().into()
                     };
                     tab_button(ui, &mut self.active_tab, ActiveTab::Viewer, &viewer_label);
+                    tab_button(ui, &mut self.active_tab, ActiveTab::Logs, lang.tab_logs());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let prev_lang = self.lang;
@@ -224,9 +309,10 @@ impl eframe::App for W2wDesktopApp {
                     .inner_margin(Margin::same(14.0)),
             )
             .show(ctx, |ui| match self.active_tab {
-                ActiveTab::Connect => self.render_connect_tab(ui, &net, &ctrl),
-                ActiveTab::Host => self.render_host_tab(ui, &net, &host),
+                ActiveTab::Connect => self.render_connect_tab(ctx, ui, &net, &ctrl),
+                ActiveTab::Host => self.render_host_tab(ctx, ui, &net, &host),
                 ActiveTab::Viewer => self.render_viewer_tab(ctx, ui, &ctrl),
+                ActiveTab::Logs => self.render_logs_tab(ctx, ui),
             });
 
         // 4. MANDATORY HOST LOCAL CONFIRMATION MODAL (4-DIGIT SAS VERIFICATION)
@@ -310,6 +396,7 @@ impl eframe::App for W2wDesktopApp {
 impl W2wDesktopApp {
     fn render_connect_tab(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
         net: &crate::session::NetworkSnapshot,
         ctrl: &crate::session::ControllerSnapshot,
@@ -353,11 +440,11 @@ impl W2wDesktopApp {
                 ui.add_space(10.0);
             }
 
-            // Section 1: Discovered LAN / Overlay Devices
+            // Section 1: Quick Direct Connect (LAN IPv4 / IPv6 / QR Code)
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(lang.section_nearby_devices())
+                        RichText::new(lang.section_quick_direct())
                             .strong()
                             .size(15.0)
                             .color(Color32::WHITE),
@@ -384,6 +471,149 @@ impl W2wDesktopApp {
                             });
                     });
                 });
+                ui.add_space(8.0);
+
+                // Sub-card 1: LAN / Overlay IPv4 Direct Connect
+                subcard_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        badge(ui, "LAN", Color32::from_rgb(30, 64, 175));
+                        ui.label(
+                            RichText::new(lang.subcard_lan_ip())
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 140.0).clamp(220.0, 520.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.lan_ip_input)
+                                .hint_text(lang.hint_lan_ip())
+                                .desired_width(input_w),
+                        );
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let btn = egui::Button::new(
+                            RichText::new(lang.btn_connect_lan())
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(37, 99, 235));
+                        if (ui.add(btn).clicked() || enter_pressed)
+                            && !self.lan_ip_input.trim().is_empty()
+                        {
+                            let target = self.lan_ip_input.clone();
+                            self.engine.connect_lan_ip(&target, self.transport_mode);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Sub-card 2: IPv6 Direct Connect
+                subcard_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        badge(ui, "IPv6", Color32::from_rgb(109, 40, 217));
+                        ui.label(
+                            RichText::new(lang.subcard_ipv6())
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        if net.profile.has_global_ipv6 {
+                            badge(ui, lang.badge_ipv6_ready(), Color32::from_rgb(21, 128, 61));
+                        } else {
+                            badge(
+                                ui,
+                                lang.badge_no_global_ipv6(),
+                                Color32::from_rgb(100, 116, 139),
+                            );
+                        }
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 140.0).clamp(220.0, 520.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.ipv6_input)
+                                .hint_text(lang.hint_ipv6())
+                                .desired_width(input_w),
+                        );
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let btn = egui::Button::new(
+                            RichText::new(lang.btn_connect_ipv6())
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(109, 40, 217));
+                        if (ui.add(btn).clicked() || enter_pressed)
+                            && !self.ipv6_input.trim().is_empty()
+                        {
+                            let target = self.ipv6_input.clone();
+                            self.engine.connect_ipv6(&target, self.transport_mode);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Sub-card 3: QR Code Direct Connect
+                subcard_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        badge(ui, "QR", Color32::from_rgb(15, 118, 110));
+                        ui.label(
+                            RichText::new(lang.subcard_qr_connect())
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let input_w = (ui.available_width() - 320.0).clamp(200.0, 440.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.qr_file_path_input)
+                                .hint_text(lang.hint_qr_file())
+                                .desired_width(input_w),
+                        );
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button(lang.btn_decode_qr_file()).clicked() || enter_pressed {
+                            let path = self.qr_file_path_input.clone();
+                            self.decode_qr_file_and_connect(&path);
+                        }
+                        let clip_btn = egui::Button::new(
+                            RichText::new(lang.btn_read_qr_clipboard())
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(15, 118, 110));
+                        if ui.add(clip_btn).clicked() {
+                            self.decode_qr_clipboard_and_connect();
+                        }
+                    });
+
+                    if let Some((ok, msg)) = &self.qr_scan_status {
+                        ui.add_space(4.0);
+                        let color = if *ok {
+                            Color32::from_rgb(134, 239, 172)
+                        } else {
+                            Color32::from_rgb(252, 165, 165)
+                        };
+                        ui.label(RichText::new(msg).size(12.0).color(color));
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Section 2: Discovered LAN / Overlay Devices
+            card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(lang.section_nearby_devices())
+                        .strong()
+                        .size(15.0)
+                        .color(Color32::WHITE),
+                );
                 ui.add_space(6.0);
 
                 if net.peers.is_empty() {
@@ -394,87 +624,57 @@ impl W2wDesktopApp {
                 } else {
                     for peer in &net.peers {
                         ui.add_space(4.0);
-                        egui::Frame::none()
-                            .fill(Color32::from_rgb(28, 34, 46))
-                            .rounding(Rounding::same(6.0))
-                            .inner_margin(Margin::symmetric(10.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&peer.beacon.device_name)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                    badge(
-                                        ui,
-                                        peer.beacon.platform.as_str(),
-                                        Color32::from_rgb(51, 65, 85),
-                                    );
-                                    if !peer.beacon.overlay_ips.is_empty() {
-                                        badge(ui, "Overlay", Color32::from_rgb(21, 128, 61));
-                                    } else {
-                                        badge(ui, "LAN", Color32::from_rgb(30, 64, 175));
-                                    }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}:{}",
-                                            peer.source_addr.ip(),
-                                            peer.beacon.signal_port
-                                        ))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                    );
+                        subcard_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&peer.beacon.device_name)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                badge(
+                                    ui,
+                                    peer.beacon.platform.as_str(),
+                                    Color32::from_rgb(51, 65, 85),
+                                );
+                                if !peer.beacon.overlay_ips.is_empty() {
+                                    badge(ui, "Overlay", Color32::from_rgb(21, 128, 61));
+                                } else {
+                                    badge(ui, "LAN", Color32::from_rgb(30, 64, 175));
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}:{}",
+                                        peer.source_addr.ip(),
+                                        peer.beacon.signal_port
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                                );
 
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let enabled = peer.beacon.host_ready
-                                                && peer.beacon.signal_port > 0;
-                                            let label = if enabled {
-                                                lang.btn_connect()
-                                            } else {
-                                                lang.btn_host_off()
-                                            };
-                                            if ui
-                                                .add_enabled(enabled, egui::Button::new(label))
-                                                .clicked()
-                                            {
-                                                self.engine
-                                                    .connect_to_peer(peer, self.transport_mode);
-                                            }
-                                        },
-                                    );
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let enabled = peer.beacon.host_ready
+                                            && peer.beacon.signal_port > 0;
+                                        let label = if enabled {
+                                            lang.btn_connect()
+                                        } else {
+                                            lang.btn_host_off()
+                                        };
+                                        if ui
+                                            .add_enabled(enabled, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            self.engine
+                                                .connect_to_peer(peer, self.transport_mode);
+                                        }
+                                    },
+                                );
                             });
+                        });
                     }
                 }
-            });
-
-            ui.add_space(10.0);
-
-            // Section 2: Manual Direct IP:Port Connect
-            card_frame().show(ui, |ui| {
-                ui.label(
-                    RichText::new(lang.section_direct_ip())
-                        .strong()
-                        .size(15.0)
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.manual_target)
-                            .hint_text(lang.direct_ip_hint())
-                            .desired_width(340.0),
-                    );
-                    if ui.button(lang.btn_connect()).clicked()
-                        && !self.manual_target.trim().is_empty()
-                    {
-                        let target = self.manual_target.clone();
-                        self.engine.connect_manual(&target, self.transport_mode);
-                    }
-                });
             });
 
             ui.add_space(10.0);
@@ -494,14 +694,22 @@ impl W2wDesktopApp {
                 );
                 ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(lang.btn_generate_offer()).clicked() {
                         self.engine.controller_generate_offline_offer();
                     }
-                    if !ctrl.offline_offer_code.is_empty()
-                        && ui.button(lang.btn_copy_offer()).clicked()
-                    {
-                        ui.ctx().copy_text(ctrl.offline_offer_code.clone());
+                    if !ctrl.offline_offer_code.is_empty() {
+                        if ui.button(lang.btn_copy_offer()).clicked() {
+                            ui.ctx().copy_text(ctrl.offline_offer_code.clone());
+                        }
+                        let qr_toggle_label = if self.show_offer_qr {
+                            lang.btn_hide_offer_qr()
+                        } else {
+                            lang.btn_show_offer_qr()
+                        };
+                        if ui.button(qr_toggle_label).clicked() {
+                            self.show_offer_qr = !self.show_offer_qr;
+                        }
                     }
                 });
 
@@ -514,6 +722,18 @@ impl W2wDesktopApp {
                             .desired_width(f32::INFINITY)
                             .font(egui::TextStyle::Monospace),
                     );
+
+                    if self.show_offer_qr {
+                        ui.add_space(8.0);
+                        if let Some(tex) = ensure_qr_texture(
+                            ctx,
+                            &mut self.offer_qr_cache,
+                            "w2w_offer_qr_tex",
+                            &ctrl.offline_offer_code,
+                        ) {
+                            render_qr_box(ui, &tex, 200.0);
+                        }
+                    }
                 }
 
                 ui.add_space(8.0);
@@ -588,6 +808,7 @@ impl W2wDesktopApp {
 
     fn render_host_tab(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
         net: &crate::session::NetworkSnapshot,
         host: &crate::session::HostSnapshot,
@@ -687,52 +908,50 @@ impl W2wDesktopApp {
 
             ui.add_space(10.0);
 
-            // Reachable local addresses card
+            // Direct Connect QR Code & Local Reachable Addresses card (two-column when wide)
             card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new(lang.section_local_addresses())
+                    RichText::new(lang.section_host_qr_and_addrs())
                         .strong()
                         .size(15.0)
                         .color(Color32::WHITE),
                 );
-                ui.add_space(6.0);
-                let port = host.listen_port;
-                let mut shown = false;
-                for iface in &net.interfaces {
-                    if matches!(
-                        iface.kind,
-                        AddressKind::Overlay | AddressKind::LanPrivate | AddressKind::GlobalIpv6
-                    ) {
-                        shown = true;
-                        ui.horizontal(|ui| {
-                            let (tag, color) = match iface.kind {
-                                AddressKind::Overlay => ("Overlay", Color32::from_rgb(21, 128, 61)),
-                                AddressKind::LanPrivate => ("LAN", Color32::from_rgb(30, 64, 175)),
-                                AddressKind::GlobalIpv6 => ("IPv6", Color32::from_rgb(109, 40, 217)),
-                                _ => ("Other", Color32::from_rgb(71, 85, 105)),
-                            };
-                            badge(ui, tag, color);
-                            let addr_text = if port > 0 {
-                                if iface.ip.is_ipv6() {
-                                    format!("[{}]:{}", iface.ip, port)
-                                } else {
-                                    format!("{}:{}", iface.ip, port)
-                                }
-                            } else {
-                                iface.ip.to_string()
-                            };
-                            ui.label(
-                                RichText::new(format!("{}  ({})", addr_text, iface.name))
-                                    .monospace(),
-                            );
-                            if port > 0 && ui.small_button(lang.btn_copy()).clicked() {
-                                ui.ctx().copy_text(addr_text);
-                            }
+                ui.add_space(10.0);
+
+                let host_qr_tex = if host.phase != HostPhase::Idle
+                    && !host.host_direct_qr_code.is_empty()
+                {
+                    ensure_qr_texture(
+                        ctx,
+                        &mut self.host_qr_cache,
+                        "w2w_host_direct_qr_tex",
+                        &host.host_direct_qr_code,
+                    )
+                } else {
+                    None
+                };
+
+                let wide = ui.available_width() >= 680.0;
+                if wide {
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(240.0, 0.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                render_host_qr_column(ui, lang, host, host_qr_tex.as_ref());
+                            },
+                        );
+                        ui.add_space(14.0);
+                        ui.vertical(|ui| {
+                            render_host_addresses_column(ui, lang, net, host.listen_port);
                         });
-                    }
-                }
-                if !shown {
-                    ui.label(lang.no_active_interface());
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        render_host_qr_column(ui, lang, host, host_qr_tex.as_ref());
+                    });
+                    ui.add_space(12.0);
+                    render_host_addresses_column(ui, lang, net, host.listen_port);
                 }
             });
 
@@ -780,6 +999,170 @@ impl W2wDesktopApp {
                 }
             });
         });
+    }
+
+    fn render_logs_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let all_logs = snapshot_logs();
+        let query_lower = self.log_search_query.trim().to_ascii_lowercase();
+        let filtered: Vec<&LogEntry> = all_logs
+            .iter()
+            .filter(|entry| entry.matches(self.log_level_filter, &query_lower))
+            .collect();
+
+        // Toolbar card
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(lang.section_logs_title())
+                        .strong()
+                        .size(15.0)
+                        .color(Color32::WHITE),
+                );
+                ui.separator();
+
+                render_log_level_button(
+                    ui,
+                    &mut self.log_level_filter,
+                    None,
+                    lang.log_filter_all(),
+                    Color32::from_rgb(59, 130, 246),
+                );
+                render_log_level_button(
+                    ui,
+                    &mut self.log_level_filter,
+                    Some(LogLevel::Info),
+                    "INFO",
+                    Color32::from_rgb(14, 116, 144),
+                );
+                render_log_level_button(
+                    ui,
+                    &mut self.log_level_filter,
+                    Some(LogLevel::Warn),
+                    "WARN",
+                    Color32::from_rgb(180, 83, 9),
+                );
+                render_log_level_button(
+                    ui,
+                    &mut self.log_level_filter,
+                    Some(LogLevel::Error),
+                    "ERROR",
+                    Color32::from_rgb(185, 28, 28),
+                );
+
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_search_query)
+                        .hint_text(lang.log_search_hint())
+                        .desired_width(180.0),
+                );
+
+                ui.checkbox(&mut self.log_auto_scroll, lang.log_auto_scroll());
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(lang.btn_clear_logs()).clicked() {
+                        clear_logs();
+                        self.log_notice = None;
+                    }
+                    if ui.button(lang.btn_open_log_folder()).clicked() {
+                        match open_log_directory() {
+                            Ok(()) => self.log_notice = None,
+                            Err(err) => self.log_notice = Some(err),
+                        }
+                    }
+                    if ui.button(lang.btn_copy_logs()).clicked() {
+                        let exported =
+                            export_logs_text(self.log_level_filter, &self.log_search_query);
+                        ctx.copy_text(exported);
+                        self.log_notice = Some(lang.logs_copied_notice().to_string());
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(lang.logs_count_summary(filtered.len(), all_logs.len()))
+                        .size(12.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                if let Some(path) = log_file_path() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{}: {}", lang.logs_file_label(), path.display()))
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+                if let Some(notice) = &self.log_notice {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(notice)
+                            .size(12.0)
+                            .color(Color32::from_rgb(134, 239, 172)),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Dark monospace scrollable log panel
+        egui::Frame::none()
+            .fill(Color32::from_rgb(11, 14, 20))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61)))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(self.log_auto_scroll)
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            ui.label(
+                                RichText::new(lang.logs_empty_hint())
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else {
+                            for entry in &filtered {
+                                let level_color = match entry.level {
+                                    LogLevel::Info => Color32::from_rgb(56, 189, 248),
+                                    LogLevel::Warn => Color32::from_rgb(251, 191, 36),
+                                    LogLevel::Error => Color32::from_rgb(248, 113, 113),
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(&entry.timestamp)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(100, 116, 139)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:5}", entry.level.as_str()))
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(level_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("[{}]", entry.tag))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(165, 180, 252)),
+                                    );
+                                    ui.label(
+                                        RichText::new(&entry.message)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
     }
 
     fn render_viewer_tab(
@@ -1115,6 +1498,196 @@ fn card_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 61)))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::same(12.0))
+}
+
+fn subcard_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(Color32::from_rgb(28, 34, 46))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 55, 72)))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+}
+
+fn ensure_qr_texture(
+    ctx: &egui::Context,
+    cache: &mut Option<(String, TextureHandle)>,
+    tex_name: &str,
+    payload: &str,
+) -> Option<TextureHandle> {
+    if let Some((cached_payload, handle)) = cache.as_ref() {
+        if cached_payload == payload {
+            return Some(handle.clone());
+        }
+    }
+    let (w, h, rgba) = generate_qr_rgba(payload, 3, 5).ok()?;
+    let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let handle = ctx.load_texture(tex_name, image, TextureOptions::NEAREST);
+    *cache = Some((payload.to_string(), handle.clone()));
+    Some(handle)
+}
+
+fn render_qr_box(ui: &mut egui::Ui, tex: &TextureHandle, size_px: f32) {
+    egui::Frame::none()
+        .fill(Color32::WHITE)
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(8.0))
+        .show(ui, |ui| {
+            ui.add(egui::Image::new((tex.id(), Vec2::splat(size_px))));
+        });
+}
+
+fn render_host_qr_column(
+    ui: &mut egui::Ui,
+    lang: Language,
+    host: &crate::session::HostSnapshot,
+    qr_tex: Option<&TextureHandle>,
+) {
+    ui.label(
+        RichText::new(lang.host_qr_title())
+            .strong()
+            .size(13.5)
+            .color(Color32::WHITE),
+    );
+    ui.add_space(8.0);
+
+    if let Some(tex) = qr_tex {
+        render_qr_box(ui, tex, 200.0);
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(lang.host_qr_scan_hint())
+                .size(11.5)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        ui.add_space(6.0);
+        if ui.button(lang.btn_copy_qr_code()).clicked() {
+            ui.ctx().copy_text(host.host_direct_qr_code.clone());
+        }
+    } else {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(28, 34, 46))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(200.0, 150.0));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    ui.label(
+                        RichText::new(lang.host_qr_idle_hint())
+                            .size(12.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            });
+    }
+}
+
+fn render_host_addresses_column(
+    ui: &mut egui::Ui,
+    lang: Language,
+    net: &crate::session::NetworkSnapshot,
+    port: u16,
+) {
+    ui.label(
+        RichText::new(lang.section_local_addresses())
+            .strong()
+            .size(13.5)
+            .color(Color32::WHITE),
+    );
+    ui.add_space(6.0);
+
+    let groups = [
+        (
+            AddressKind::LanPrivate,
+            lang.addr_group_lan(),
+            "LAN",
+            Color32::from_rgb(30, 64, 175),
+        ),
+        (
+            AddressKind::GlobalIpv6,
+            lang.addr_group_ipv6(),
+            "IPv6",
+            Color32::from_rgb(109, 40, 217),
+        ),
+        (
+            AddressKind::Overlay,
+            lang.addr_group_overlay(),
+            "Overlay",
+            Color32::from_rgb(21, 128, 61),
+        ),
+    ];
+
+    let mut shown_any = false;
+    for (kind, group_title, tag, color) in groups {
+        let items: Vec<_> = net
+            .interfaces
+            .iter()
+            .filter(|iface| iface.kind == kind)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        shown_any = true;
+        subcard_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new(group_title)
+                    .strong()
+                    .size(12.5)
+                    .color(Color32::from_rgb(203, 213, 225)),
+            );
+            ui.add_space(4.0);
+            for iface in items {
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, tag, color);
+                    let addr_text = if port > 0 {
+                        if iface.ip.is_ipv6() {
+                            format!("[{}]:{}", iface.ip, port)
+                        } else {
+                            format!("{}:{}", iface.ip, port)
+                        }
+                    } else {
+                        iface.ip.to_string()
+                    };
+                    ui.label(
+                        RichText::new(format!("{}  ({})", addr_text, iface.name))
+                            .monospace()
+                            .size(12.5),
+                    );
+                    if ui.small_button(lang.btn_copy()).clicked() {
+                        ui.ctx().copy_text(addr_text);
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    if !shown_any {
+        ui.label(
+            RichText::new(lang.no_active_interface()).color(Color32::from_rgb(148, 163, 184)),
+        );
+    }
+}
+
+fn render_log_level_button(
+    ui: &mut egui::Ui,
+    current: &mut Option<LogLevel>,
+    target: Option<LogLevel>,
+    label: &str,
+    active_bg: Color32,
+) {
+    let selected = *current == target;
+    let fill = if selected {
+        active_bg
+    } else {
+        Color32::from_rgb(30, 38, 52)
+    };
+    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(Color32::WHITE))
+        .fill(fill)
+        .rounding(Rounding::same(5.0));
+    if ui.add(btn).clicked() {
+        *current = target;
+    }
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, bg: Color32) {

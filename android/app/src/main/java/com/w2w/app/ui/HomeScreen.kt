@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,12 +27,14 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DesktopMac
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +70,12 @@ import com.w2w.app.ui.theme.W2wSafeGreen
 import com.w2w.app.ui.theme.W2wWarningAmber
 import com.w2w.app.ui.theme.W2wWarningBgLight
 
+private enum class DirectConnectMode {
+    LAN,
+    IPV6,
+    OFFLINE_CODE
+}
+
 @Composable
 fun HomeScreen(
     deviceName: String,
@@ -73,13 +84,33 @@ fun HomeScreen(
     localOfflineCode: String,
     lastDiagnostic: DiagnosticTriplet?,
     onRefreshNetwork: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onConnectDirectLan: (String) -> Unit,
+    onConnectDirectIpv6: (String) -> Unit,
     onConnectPeer: (DiscoveredPeer) -> Unit,
     onConnectOfflineCode: (String) -> Unit,
     onGenerateMyOfflineCode: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    var connectModeName by rememberSaveable { mutableStateOf(DirectConnectMode.LAN.name) }
+    val connectMode = remember(connectModeName) {
+        runCatching { DirectConnectMode.valueOf(connectModeName) }.getOrDefault(DirectConnectMode.LAN)
+    }
+
+    var lanInput by rememberSaveable { mutableStateOf("") }
+    var ipv6Input by rememberSaveable { mutableStateOf("") }
     var remoteCodeInput by rememberSaveable { mutableStateOf("") }
+
+    fun readClipboardOrWarn(): String? {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        if (text.isBlank()) {
+            onShowMessage(context.getString(R.string.msg_clipboard_empty))
+            return null
+        }
+        return text
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -114,6 +145,7 @@ fun HomeScreen(
             }
         }
 
+        // Quick Direct Connect Card (QR + LAN IP / IPv6 / Offline Code)
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -121,87 +153,201 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = context.getString(R.string.home_offline_title),
+                        text = context.getString(R.string.home_quick_connect_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = context.getString(R.string.home_offline_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = remoteCodeInput,
-                        onValueChange = { remoteCodeInput = it },
+
+                    // Prominent full-width Scan QR button
+                    Button(
+                        onClick = onOpenQrScanner,
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text(context.getString(R.string.home_offline_input_label)) },
-                        singleLine = true,
-                        trailingIcon = {
-                            IconButton(onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                if (text.isNotBlank()) {
-                                    remoteCodeInput = text.trim()
-                                } else {
-                                    onShowMessage(context.getString(R.string.msg_clipboard_empty))
-                                }
-                            }) {
-                                Icon(
-                                    Icons.Default.ContentPaste,
-                                    contentDescription = context.getString(R.string.action_paste)
-                                )
-                            }
-                        }
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = context.getString(R.string.home_btn_scan_qr),
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Clean 3-tab mode selector
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Button(
-                            onClick = { onConnectOfflineCode(remoteCodeInput) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(context.getString(R.string.home_btn_connect_peer))
-                        }
-                        FilledTonalButton(
-                            onClick = onGenerateMyOfflineCode,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(context.getString(R.string.home_btn_generate_code))
-                        }
+                        FilterChip(
+                            selected = connectMode == DirectConnectMode.LAN,
+                            onClick = { connectModeName = DirectConnectMode.LAN.name },
+                            label = { Text(context.getString(R.string.home_mode_lan)) }
+                        )
+                        FilterChip(
+                            selected = connectMode == DirectConnectMode.IPV6,
+                            onClick = { connectModeName = DirectConnectMode.IPV6.name },
+                            label = { Text(context.getString(R.string.home_mode_ipv6)) }
+                        )
+                        FilterChip(
+                            selected = connectMode == DirectConnectMode.OFFLINE_CODE,
+                            onClick = { connectModeName = DirectConnectMode.OFFLINE_CODE.name },
+                            label = { Text(context.getString(R.string.home_mode_offline)) }
+                        )
                     }
 
-                    if (localOfflineCode.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    when (connectMode) {
+                        DirectConnectMode.LAN -> {
+                            OutlinedTextField(
+                                value = lanInput,
+                                onValueChange = { lanInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text(context.getString(R.string.home_lan_input_label)) },
+                                singleLine = true,
+                                trailingIcon = {
+                                    IconButton(onClick = {
+                                        readClipboardOrWarn()?.let { lanInput = it }
+                                    }) {
+                                        Icon(
+                                            Icons.Default.ContentPaste,
+                                            contentDescription = context.getString(R.string.action_paste)
+                                        )
+                                    }
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = context.getString(R.string.home_lan_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = { onConnectDirectLan(lanInput) },
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    text = localOfflineCode,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                IconButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("w2w_code", localOfflineCode))
-                                    onShowMessage(context.getString(R.string.msg_copied_local_code))
-                                }) {
-                                    Icon(
-                                        Icons.Default.ContentCopy,
-                                        contentDescription = context.getString(R.string.action_copy)
-                                    )
+                                Text(context.getString(R.string.home_btn_connect_lan))
+                            }
+                        }
+
+                        DirectConnectMode.IPV6 -> {
+                            OutlinedTextField(
+                                value = ipv6Input,
+                                onValueChange = { ipv6Input = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text(context.getString(R.string.home_ipv6_input_label)) },
+                                singleLine = true,
+                                trailingIcon = {
+                                    IconButton(onClick = {
+                                        readClipboardOrWarn()?.let { ipv6Input = it }
+                                    }) {
+                                        Icon(
+                                            Icons.Default.ContentPaste,
+                                            contentDescription = context.getString(R.string.action_paste)
+                                        )
+                                    }
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            val firstV6 = networkProfile.globalIpv6s.firstOrNull()
+                            Text(
+                                text = if (firstV6 != null) {
+                                    context.getString(R.string.home_ipv6_hint_ready, firstV6)
+                                } else {
+                                    context.getString(R.string.home_ipv6_hint_missing)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (firstV6 != null) W2wSafeGreen else W2wWarningAmber
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = { onConnectDirectIpv6(ipv6Input) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(context.getString(R.string.home_btn_connect_ipv6))
+                            }
+                        }
+
+                        DirectConnectMode.OFFLINE_CODE -> {
+                            Text(
+                                text = context.getString(R.string.home_offline_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = remoteCodeInput,
+                                onValueChange = { remoteCodeInput = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text(context.getString(R.string.home_offline_input_label)) },
+                                singleLine = true,
+                                trailingIcon = {
+                                    IconButton(onClick = {
+                                        readClipboardOrWarn()?.let { remoteCodeInput = it }
+                                    }) {
+                                        Icon(
+                                            Icons.Default.ContentPaste,
+                                            contentDescription = context.getString(R.string.action_paste)
+                                        )
+                                    }
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { onConnectOfflineCode(remoteCodeInput) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(context.getString(R.string.home_btn_connect_peer))
+                                }
+                                FilledTonalButton(
+                                    onClick = onGenerateMyOfflineCode,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(context.getString(R.string.home_btn_generate_code))
+                                }
+                            }
+
+                            if (localOfflineCode.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = localOfflineCode,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontFamily = FontFamily.Monospace,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        IconButton(onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("w2w_code", localOfflineCode))
+                                            onShowMessage(context.getString(R.string.msg_copied_local_code))
+                                        }) {
+                                            Icon(
+                                                Icons.Default.ContentCopy,
+                                                contentDescription = context.getString(R.string.action_copy)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -277,6 +423,7 @@ fun HomeScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NetworkSummaryCard(
     deviceName: String,
@@ -288,42 +435,101 @@ fun NetworkSummaryCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(16.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = deviceName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = profile.summaryLabel,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = context.getString(
-                        R.string.home_engine_summary,
-                        W2wNative.backendLabel,
-                        context.getString(profile.preferredChannel.labelRes)
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = deviceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = profile.summaryLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = context.getString(
+                            R.string.home_engine_summary,
+                            W2wNative.backendLabel,
+                            context.getString(profile.preferredChannel.labelRes)
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onRefresh) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = context.getString(R.string.action_refresh_network)
+                    )
+                }
             }
-            IconButton(onClick = onRefresh) {
-                Icon(
-                    Icons.Default.Refresh,
-                    contentDescription = context.getString(R.string.action_refresh_network)
+
+            Spacer(modifier = Modifier.height(10.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val lanIp = profile.lanIps.firstOrNull()
+                CompactStatusBadge(
+                    text = if (lanIp != null) {
+                        context.getString(R.string.net_badge_lan_ok, lanIp)
+                    } else {
+                        context.getString(R.string.net_badge_lan_none)
+                    },
+                    accent = if (lanIp != null) Color(0xFF2563EB) else Color(0xFF64748B)
                 )
+
+                val hasV6 = profile.globalIpv6s.isNotEmpty()
+                CompactStatusBadge(
+                    text = if (hasV6) {
+                        context.getString(R.string.net_badge_ipv6_ok)
+                    } else {
+                        context.getString(R.string.net_badge_ipv6_none)
+                    },
+                    accent = if (hasV6) Color(0xFF7C3AED) else Color(0xFF64748B)
+                )
+
+                val overlayIp = profile.overlayIps.firstOrNull()
+                if (overlayIp != null) {
+                    CompactStatusBadge(
+                        text = "${context.getString(R.string.channel_overlay)}: $overlayIp",
+                        accent = W2wSafeGreen
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun CompactStatusBadge(
+    text: String,
+    accent: Color
+) {
+    Surface(
+        color = accent.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Text(
+            text = text,
+            color = accent,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 

@@ -3,6 +3,7 @@ package com.w2w.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,18 +32,26 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.w2w.app.R
 import com.w2w.app.host.HostState
 import com.w2w.app.host.HostStatusSnapshot
+import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.LocalNetworkProfile
+import com.w2w.app.network.P2pTransport
+import com.w2w.app.protocol.W2wProtocol
+import com.w2w.app.qr.QrTools
 import com.w2w.app.state.PermissionChecklistState
 import com.w2w.app.ui.theme.W2wDangerRed
 import com.w2w.app.ui.theme.W2wSafeGreen
@@ -63,6 +73,25 @@ fun HostScreen(
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val activePort = if (hostStatus.listenPort > 0) hostStatus.listenPort else W2wProtocol.DEFAULT_SIGNAL_PORT
+
+    val qrBitmap = remember(localOfflineCode) {
+        if (localOfflineCode.isNotBlank()) QrTools.generateQrBitmap(localOfflineCode, 512) else null
+    }
+
+    val reachableAddresses = remember(networkProfile, activePort) {
+        buildList {
+            networkProfile.overlayIps.forEach { ip ->
+                add(ChannelKind.OVERLAY to P2pTransport.formatEndpoint(ip, activePort))
+            }
+            networkProfile.lanIps.forEach { ip ->
+                add(ChannelKind.LAN to P2pTransport.formatEndpoint(ip, activePort))
+            }
+            networkProfile.globalIpv6s.forEach { ip ->
+                add(ChannelKind.IPV6 to P2pTransport.formatEndpoint(ip, activePort))
+            }
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -178,6 +207,101 @@ fun HostScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(context.getString(R.string.host_btn_stop))
+                        }
+                    }
+
+                    // Host Direct Connect QR Code + Local Reachable Addresses when listening/active
+                    if (hostStatus.state != HostState.IDLE) {
+                        if (qrBitmap != null) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = context.getString(R.string.host_qr_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Surface(
+                                    color = Color.White,
+                                    shape = RoundedCornerShape(16.dp),
+                                    tonalElevation = 2.dp,
+                                    shadowElevation = 2.dp
+                                ) {
+                                    Image(
+                                        bitmap = qrBitmap.asImageBitmap(),
+                                        contentDescription = context.getString(R.string.host_qr_title),
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .size(220.dp)
+                                            .padding(12.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = context.getString(R.string.host_qr_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(
+                            text = context.getString(R.string.host_addresses_title),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        if (reachableAddresses.isEmpty()) {
+                            Text(
+                                text = context.getString(R.string.host_addresses_empty),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                reachableAddresses.forEach { (kind, endpoint) ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            ChannelBadge(kind)
+                                            Text(
+                                                text = endpoint,
+                                                modifier = Modifier.weight(1f),
+                                                fontFamily = FontFamily.Monospace,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("w2w_address", endpoint))
+                                                    onShowMessage(context.getString(R.string.msg_copied_address, endpoint))
+                                                },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.ContentCopy,
+                                                    contentDescription = context.getString(R.string.action_copy),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 

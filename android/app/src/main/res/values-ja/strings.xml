@@ -10,9 +10,11 @@
     <string name="topbar_home">w2w · 接続と検出</string>
     <string name="topbar_host">w2w · ホスト共有</string>
     <string name="topbar_viewer">w2w · リモート操作</string>
+    <string name="topbar_logs">w2w · 診断ログ</string>
     <string name="nav_home">接続・検出</string>
     <string name="nav_host">画面共有</string>
     <string name="nav_viewer">リモート画面</string>
+    <string name="nav_logs">ログ</string>
     <string name="cd_language_switch">言語を切り替え</string>
     <string name="lang_system">システムに従う</string>
     <string name="lang_en">English</string>
@@ -162,4 +164,71 @@
     <string name="p2p_connect_failed_reason">すべての直接接続候補がタイムアウトまたは拒否されました：%1$s</string>
     <string name="p2p_connect_failed_cell_action">現在モバイル回線（Overlay なし）です。同じ Wi-Fi に切り替えるか、両端末で Tailscale / EasyTier を有効にして再試行してください。</string>
     <string name="p2p_connect_failed_lan_action">両端末が同じ LAN または Overlay ネットワークにあり、ホスト共有が有効でファイアウォールがポートを遮断していないか確認してください。</string>
+
+    <!-- Direct LAN / IPv6 / QR Messages -->
+    <string name="msg_enter_lan_ip_first">LAN IPv4 アドレスを入力してください（例: 192.168.1.25）</string>
+    <string name="msg_invalid_lan_ip">IPv4 の形式が正しくありません。192.168.1.25 または 192.168.1.25:47821 を入力してください</string>
+    <string name="msg_enter_ipv6_first">IPv6 アドレスを入力してください（例: [240e:...]:47821）</string>
+    <string name="msg_invalid_ipv6">IPv6 の形式が正しくありません。240e:390::1 または [240e:390::1]:47821 を入力してください</string>
+    <string name="msg_qr_unsupported">QR コードを認識できません。w2w 接続 QR または IP:ポート の QR を読み取ってください</string>
+    <string name="msg_logs_cleared">ログを消去しました</string>
+    <string name="msg_logs_copied">ログをクリップボードにコピーしました</string>
+    <string name="msg_logs_empty_export">コピーまたは共有できるログがありません</string>
+    <string name="msg_copied_address">アドレスをコピーしました: %1$s</string>
+
+    <!-- Network Badges -->
+    <string name="net_badge_lan_ok">LAN: %1$s</string>
+    <string name="net_badge_lan_none">LAN: --</string>
+    <string name="net_badge_ipv6_ok">IPv6 利用可</string>
+    <string name="net_badge_ipv6_none">グローバル IPv6 なし</string>
+
+    <!-- Home Quick Direct Connect -->
+    <string name="home_quick_connect_title">クイック直接接続</string>
+    <string name="home_btn_scan_qr">QR コードをスキャンして接続</string>
+    <string name="home_mode_lan">LAN IP</string>
+    <string name="home_mode_ipv6">IPv6</string>
+    <string name="home_mode_offline">オフラインコード</string>
+    <string name="home_lan_input_label">192.168.1.25:47821 または 192.168.1.25</string>
+    <string name="home_lan_hint">ポートを省略した場合、自動的に 47821 が使用されます。</string>
+    <string name="home_btn_connect_lan">LAN IP に接続</string>
+    <string name="home_ipv6_input_label">[240e:...]:47821 または 240e:...</string>
+    <string name="home_ipv6_hint_ready">自端末のグローバル IPv6 利用可: %1$s</string>
+    <string name="home_ipv6_hint_missing">この端末でグローバル IPv6 が検出されていません。IPv6 直接接続には IPv6 環境が必要です。</string>
+    <string name="home_btn_connect_ipv6">IPv6 に接続</string>
+
+    <!-- Host QR & Reachable Addresses -->
+    <string name="host_qr_title">直接接続 QR コード</string>
+    <string name="host_qr_hint">別のスマートフォンやデスクトップ版 w2w でスキャンすると直接接続できます。</string>
+    <string name="host_addresses_title">到達可能なローカルアドレス</string>
+    <string name="host_addresses_empty">利用可能な LAN・IPv6・Overlay アドレスがまだ検出されていません。</string>
+
+    <!-- QR Scanner Overlay -->
+    <string name="qr_scan_title">接続 QR をスキャン</string>
+    <string name="qr_scan_hint">枠内に w2w QR コードを合わせてください</string>
+    <string name="qr_scan_torch_on">ライトをオン</string>
+    <string name="qr_scan_torch_off">ライトをオフ</string>
+    <string name="qr_scan_pick_gallery">ギャラリーから QR を選択</string>
+    <string name="qr_scan_close">閉じる</string>
+    <string name="qr_scan_permission_title">カメラ権限が必要です</string>
+    <string name="qr_scan_permission_desc">ライブスキャンにはカメラ権限が必要です。ギャラリーから QR 画像を選ぶこともできます。</string>
+    <string name="qr_scan_grant_camera">カメラ権限を許可</string>
+    <string name="qr_scan_gallery_not_found">選択した画像から QR コードが見つかりませんでした</string>
+    <string name="qr_scan_gallery_error">選択した画像を読み込めませんでした</string>
+    <string name="qr_scan_camera_error">カメラプレビューを開始できません。ギャラリーから QR 画像を選択できます。</string>
+
+    <!-- Logs Screen -->
+    <string name="logs_filter_all">すべて</string>
+    <string name="logs_filter_info">情報</string>
+    <string name="logs_filter_warn">警告</string>
+    <string name="logs_filter_error">エラー</string>
+    <string name="logs_search_placeholder">タグまたはメッセージを検索…</string>
+    <string name="logs_cd_clear_search">検索をクリア</string>
+    <string name="logs_action_copy">すべてコピー</string>
+    <string name="logs_action_share">共有</string>
+    <string name="logs_action_clear">消去</string>
+    <string name="logs_share_subject">w2w 診断ログ</string>
+    <string name="logs_file_path">ログファイル: %1$s</string>
+    <string name="logs_count_caption">%1$d 件</string>
+    <string name="logs_empty_title">一致するログはありません</string>
+    <string name="logs_empty_desc">接続試行、コーデック設定、診断情報がリアルタイムに記録されます。</string>
 </resources>

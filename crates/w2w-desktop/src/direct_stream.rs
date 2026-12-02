@@ -4,7 +4,7 @@
 //! 2. Android `P2pTransport.kt` direct framed TCP sessions.
 
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +14,8 @@ use w2w_proto::{
     CompactSignal, ControlMessage, MediaFrame, MediaFrameHeader, SignalRole, MEDIA_FRAME_HEADER_LEN,
     MEDIA_FRAME_MAGIC,
 };
+
+use crate::logger::{log_info, log_warn};
 
 /// Two-byte magic prefix for JSON control frames on Android `P2pTransport.kt` TCP streams.
 pub const CONTROL_STREAM_MAGIC: [u8; 2] = *b"WK";
@@ -182,13 +184,21 @@ pub fn split_direct_stream(
     Ok((writer, reader))
 }
 
-/// Connect as Controller to an Android or Desktop direct-stream host.
+/// Connect as Controller to an Android or Desktop direct-stream host (supports IPv4 & IPv6).
 pub fn connect_direct_stream(
     target: SocketAddr,
     connect_timeout: Duration,
     read_timeout: Option<Duration>,
 ) -> Result<(DirectStreamWriter, DirectStreamReader), StreamError> {
-    let stream = TcpStream::connect_timeout(&target, connect_timeout)?;
+    log_info("stream", format!("Connecting direct TCP stream to {target}"));
+    let stream = match TcpStream::connect_timeout(&target, connect_timeout) {
+        Ok(s) => s,
+        Err(e) => {
+            log_warn("stream", format!("Direct TCP connect to {target} failed: {e}"));
+            return Err(StreamError::Io(e));
+        }
+    };
+    log_info("stream", format!("Direct TCP stream established with {target}"));
     split_direct_stream(stream, None, read_timeout)
 }
 
@@ -209,24 +219,101 @@ pub enum AcceptedHostPeer {
     },
 }
 
-/// On-demand TCP listener for Desktop Host that transparently serves BOTH:
+/// On-demand dual-stack (IPv4 + IPv6) TCP listener for Desktop Host that transparently serves BOTH:
 /// - `w2w-core` `DirectSignalClient` WebRTC signaling (`4B length + CompactSignal JSON`), and
 /// - Android `P2pTransport.kt` direct framed streams (`"WK"` / `"W2"` magic).
 pub struct DualProtocolHostListener {
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     local_addr: SocketAddr,
+    ipv6_enabled: bool,
 }
 
 impl DualProtocolHostListener {
-    /// Bind on-demand to `preferred_port` (falling back to ephemeral port `0` if busy).
+    /// Bind on-demand to `preferred_port` (falling back to ephemeral port `0` if busy)
+    /// across both IPv4 (`0.0.0.0`) and IPv6 (`[::]`) whenever the OS supports IPv6.
     pub fn bind(preferred_port: u16) -> Result<Self, StreamError> {
-        let listener = TcpListener::bind(("0.0.0.0", preferred_port))
-            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?;
-        let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
+        let mut listeners = Vec::with_capacity(2);
+        let local_addr: SocketAddr;
+        let ipv6_enabled: bool;
+
+        #[cfg(target_os = "windows")]
+        {
+            // On Windows, IPv6 sockets default to IPV6_V6ONLY=1, so binding 0.0.0.0:<port>
+            // and [::]:<port> side-by-side cleanly serves both IPv4 and IPv6 on the same port.
+            let v4 = TcpListener::bind(("0.0.0.0", preferred_port))
+                .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?;
+            let bound_v4 = v4.local_addr()?;
+            v4.set_nonblocking(true)?;
+            let port = bound_v4.port();
+            listeners.push(v4);
+            local_addr = bound_v4;
+
+            match TcpListener::bind(("::", port)) {
+                Ok(v6) => {
+                    v6.set_nonblocking(true)?;
+                    listeners.push(v6);
+                    ipv6_enabled = true;
+                }
+                Err(e) => {
+                    log_warn(
+                        "host",
+                        format!("IPv6 host listener [::]:{port} unavailable (IPv4 still active): {e}"),
+                    );
+                    ipv6_enabled = false;
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            // On Linux and macOS, [::]:port typically defaults to IPV6_V6ONLY=0 (dual-stack).
+            // Bind [::] first; if the kernel has bindv6only=1, also bind 0.0.0.0 on the same port.
+            match TcpListener::bind(("::", preferred_port))
+                .or_else(|_| TcpListener::bind(("::", 0)))
+            {
+                Ok(v6) => {
+                    let bound_v6 = v6.local_addr()?;
+                    v6.set_nonblocking(true)?;
+                    let port = bound_v6.port();
+                    listeners.push(v6);
+                    local_addr = bound_v6;
+                    ipv6_enabled = true;
+
+                    if let Ok(v4) = TcpListener::bind(("0.0.0.0", port)) {
+                        let _ = v4.set_nonblocking(true);
+                        listeners.push(v4);
+                    }
+                }
+                Err(e) => {
+                    log_warn(
+                        "host",
+                        format!("IPv6 host listener unavailable, falling back to IPv4-only: {e}"),
+                    );
+                    let v4 = TcpListener::bind(("0.0.0.0", preferred_port))
+                        .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))?;
+                    let bound_v4 = v4.local_addr()?;
+                    v4.set_nonblocking(true)?;
+                    listeners.push(v4);
+                    local_addr = bound_v4;
+                    ipv6_enabled = false;
+                }
+            }
+        }
+
+        log_info(
+            "host",
+            format!(
+                "DualProtocolHostListener bound on port {} (ipv4=true, ipv6={}, sockets={})",
+                local_addr.port(),
+                ipv6_enabled,
+                listeners.len()
+            ),
+        );
+
         Ok(Self {
-            listener,
+            listeners,
             local_addr,
+            ipv6_enabled,
         })
     }
 
@@ -234,76 +321,141 @@ impl DualProtocolHostListener {
         self.local_addr
     }
 
+    /// Returns `true` if the host listener is actively accepting IPv6 connections.
+    pub fn is_ipv6_enabled(&self) -> bool {
+        self.ipv6_enabled
+    }
+
     /// Non-blocking accept: returns `Ok(None)` if no peer is currently connecting.
     pub fn try_accept<F>(&self, on_webrtc_offer: F) -> Result<Option<AcceptedHostPeer>, StreamError>
     where
         F: FnOnce(&CompactSignal) -> Result<(W2wRtcSession, CompactSignal, String), CoreError>,
     {
-        match self.listener.accept() {
-            Ok((mut stream, peer_addr)) => {
-                stream.set_nonblocking(false)?;
-                let _ = stream.set_nodelay(true);
-                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        self.try_accept_with_peer(|offer, _peer_addr| on_webrtc_offer(offer))
+    }
 
-                let mut prefix = [0u8; 2];
-                stream.read_exact(&mut prefix)?;
-
-                if prefix == CONTROL_STREAM_MAGIC || prefix == MEDIA_FRAME_MAGIC {
-                    let (writer, reader) = split_direct_stream(
-                        stream,
-                        Some(prefix),
-                        Some(Duration::from_millis(100)),
-                    )?;
-                    return Ok(Some(AcceptedHostPeer::DirectStream {
-                        writer,
-                        reader,
-                        peer_addr,
-                    }));
+    /// Non-blocking accept passing the normalized remote `SocketAddr` into the WebRTC callback
+    /// so the caller can choose IPv4 or IPv6 UDP binding to match the incoming peer.
+    pub fn try_accept_with_peer<F>(
+        &self,
+        on_webrtc_offer: F,
+    ) -> Result<Option<AcceptedHostPeer>, StreamError>
+    where
+        F: FnOnce(
+            &CompactSignal,
+            SocketAddr,
+        ) -> Result<(W2wRtcSession, CompactSignal, String), CoreError>,
+    {
+        let mut accepted_conn: Option<(TcpStream, SocketAddr)> = None;
+        for listener in &self.listeners {
+            match listener.accept() {
+                Ok((stream, raw_peer_addr)) => {
+                    accepted_conn = Some((stream, normalize_peer_addr(raw_peer_addr)));
+                    break;
                 }
-
-                // Otherwise treat as w2w-core DirectSignalClient 4-byte length-prefixed JSON Offer.
-                let mut rest_len = [0u8; 2];
-                stream.read_exact(&mut rest_len)?;
-                let total_len =
-                    u32::from_be_bytes([prefix[0], prefix[1], rest_len[0], rest_len[1]]) as usize;
-                if total_len == 0 || total_len > MAX_SIGNAL_PACKET_BYTES {
-                    return Err(StreamError::Protocol(format!(
-                        "invalid direct signaling frame length: {total_len}"
-                    )));
-                }
-                let mut json_buf = vec![0u8; total_len];
-                stream.read_exact(&mut json_buf)?;
-
-                let offer: CompactSignal = serde_json::from_slice(&json_buf)
-                    .map_err(|e| StreamError::Protocol(format!("invalid Offer JSON: {e}")))?;
-                offer
-                    .validate()
-                    .map_err(|e| StreamError::Protocol(e.to_string()))?;
-                if offer.role != SignalRole::Offer {
-                    return Err(StreamError::Protocol(
-                        "expected SignalRole::Offer on direct signal port".into(),
-                    ));
-                }
-
-                let (session, answer, host_nonce) = on_webrtc_offer(&offer)?;
-                let answer_bytes = serde_json::to_vec(&answer)
-                    .map_err(|e| StreamError::Protocol(e.to_string()))?;
-                stream.write_all(&(answer_bytes.len() as u32).to_be_bytes())?;
-                stream.write_all(&answer_bytes)?;
-                stream.flush()?;
-                let _ = stream.shutdown(Shutdown::Both);
-
-                Ok(Some(AcceptedHostPeer::WebRtc {
-                    offer,
-                    session,
-                    host_nonce,
-                    peer_addr,
-                }))
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(StreamError::Io(e)),
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(StreamError::Io(e)),
         }
+
+        let Some((mut stream, peer_addr)) = accepted_conn else {
+            return Ok(None);
+        };
+
+        stream.set_nonblocking(false)?;
+        let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+        let mut prefix = [0u8; 2];
+        if let Err(e) = stream.read_exact(&mut prefix) {
+            log_warn(
+                "host",
+                format!("Failed reading protocol header from {peer_addr}: {e}"),
+            );
+            return Err(StreamError::Io(e));
+        }
+
+        if prefix == CONTROL_STREAM_MAGIC || prefix == MEDIA_FRAME_MAGIC {
+            log_info(
+                "host",
+                format!("Accepted DirectStream connection from {peer_addr}"),
+            );
+            let (writer, reader) = split_direct_stream(
+                stream,
+                Some(prefix),
+                Some(Duration::from_millis(100)),
+            )?;
+            return Ok(Some(AcceptedHostPeer::DirectStream {
+                writer,
+                reader,
+                peer_addr,
+            }));
+        }
+
+        // Otherwise treat as w2w-core DirectSignalClient 4-byte length-prefixed JSON Offer.
+        let mut rest_len = [0u8; 2];
+        stream.read_exact(&mut rest_len)?;
+        let total_len =
+            u32::from_be_bytes([prefix[0], prefix[1], rest_len[0], rest_len[1]]) as usize;
+        if total_len == 0 || total_len > MAX_SIGNAL_PACKET_BYTES {
+            log_warn(
+                "host",
+                format!("Rejected invalid signaling length ({total_len}) from {peer_addr}"),
+            );
+            return Err(StreamError::Protocol(format!(
+                "invalid direct signaling frame length: {total_len}"
+            )));
+        }
+        let mut json_buf = vec![0u8; total_len];
+        stream.read_exact(&mut json_buf)?;
+
+        let offer: CompactSignal = serde_json::from_slice(&json_buf)
+            .map_err(|e| StreamError::Protocol(format!("invalid Offer JSON: {e}")))?;
+        offer
+            .validate()
+            .map_err(|e| StreamError::Protocol(e.to_string()))?;
+        if offer.role != SignalRole::Offer {
+            return Err(StreamError::Protocol(
+                "expected SignalRole::Offer on direct signal port".into(),
+            ));
+        }
+
+        log_info(
+            "host",
+            format!(
+                "Accepted WebRTC direct signaling Offer from '{}' ({}) at {}",
+                offer.device_name, offer.platform, peer_addr
+            ),
+        );
+
+        let (session, answer, host_nonce) = on_webrtc_offer(&offer, peer_addr)?;
+        let answer_bytes = serde_json::to_vec(&answer)
+            .map_err(|e| StreamError::Protocol(e.to_string()))?;
+        stream.write_all(&(answer_bytes.len() as u32).to_be_bytes())?;
+        stream.write_all(&answer_bytes)?;
+        stream.flush()?;
+        let _ = stream.shutdown(Shutdown::Both);
+
+        Ok(Some(AcceptedHostPeer::WebRtc {
+            offer,
+            session,
+            host_nonce,
+            peer_addr,
+        }))
+    }
+}
+
+fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::new(IpAddr::V4(v4), v6.port())
+            } else {
+                addr
+            }
+        }
+        other => other,
     }
 }
 
@@ -450,5 +602,120 @@ mod tests {
         assert!(matches!(accepted, AcceptedHostPeer::WebRtc { .. }));
         let answer = client_handle.join().unwrap();
         assert_eq!(answer.device_name, "Host-Linux");
+    }
+
+    #[test]
+    fn dual_protocol_listener_accepts_ipv6_and_ipv4_loopback() {
+        let host = DualProtocolHostListener::bind(0).unwrap();
+        let port = host.local_addr().port();
+
+        // 1. Verify IPv4 loopback works on the dual-stack listener.
+        let v4_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let v4_client = thread::spawn(move || {
+            let (writer, mut reader) =
+                connect_direct_stream(v4_addr, Duration::from_secs(3), Some(Duration::from_secs(3)))
+                    .unwrap();
+            writer
+                .send_control(&ControlMessage::AuthRequest {
+                    controller_name: "IPv4-Peer".into(),
+                    controller_platform: Platform::Windows,
+                    sas_code: "1234".into(),
+                })
+                .unwrap();
+            let pkt = reader.read_packet().unwrap().expect("expected decision");
+            assert!(matches!(
+                pkt,
+                DirectPacket::Control(ControlMessage::AuthDecision { accepted: true, .. })
+            ));
+        });
+
+        let accepted_v4 = loop {
+            if let Some(peer) = host
+                .try_accept(|_| unreachable!("direct stream expected"))
+                .unwrap()
+            {
+                break peer;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        match accepted_v4 {
+            AcceptedHostPeer::DirectStream {
+                writer,
+                mut reader,
+                peer_addr,
+            } => {
+                assert!(peer_addr.is_ipv4());
+                let req = reader.read_packet().unwrap().expect("AuthRequest");
+                assert!(matches!(
+                    req,
+                    DirectPacket::Control(ControlMessage::AuthRequest { .. })
+                ));
+                writer
+                    .send_control(&ControlMessage::AuthDecision {
+                        accepted: true,
+                        reason: None,
+                    })
+                    .unwrap();
+            }
+            AcceptedHostPeer::WebRtc { .. } => panic!("expected DirectStream for IPv4"),
+        }
+        v4_client.join().unwrap();
+
+        // 2. Verify IPv6 loopback ([::1]:port) works on the exact same listener when IPv6 is available.
+        if host.is_ipv6_enabled() {
+            let v6_addr: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+            let v6_client = thread::spawn(move || {
+                let (writer, mut reader) = connect_direct_stream(
+                    v6_addr,
+                    Duration::from_secs(3),
+                    Some(Duration::from_secs(3)),
+                )
+                .unwrap();
+                writer
+                    .send_control(&ControlMessage::AuthRequest {
+                        controller_name: "IPv6-Peer".into(),
+                        controller_platform: Platform::Linux,
+                        sas_code: "5678".into(),
+                    })
+                    .unwrap();
+                let pkt = reader.read_packet().unwrap().expect("expected decision");
+                assert!(matches!(
+                    pkt,
+                    DirectPacket::Control(ControlMessage::AuthDecision { accepted: true, .. })
+                ));
+            });
+
+            let accepted_v6 = loop {
+                if let Some(peer) = host
+                    .try_accept(|_| unreachable!("direct stream expected"))
+                    .unwrap()
+                {
+                    break peer;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            match accepted_v6 {
+                AcceptedHostPeer::DirectStream {
+                    writer,
+                    mut reader,
+                    peer_addr,
+                } => {
+                    assert!(peer_addr.is_ipv6());
+                    let req = reader.read_packet().unwrap().expect("AuthRequest");
+                    assert!(matches!(
+                        req,
+                        DirectPacket::Control(ControlMessage::AuthRequest { .. })
+                    ));
+                    writer
+                        .send_control(&ControlMessage::AuthDecision {
+                            accepted: true,
+                            reason: None,
+                        })
+                        .unwrap();
+                }
+                AcceptedHostPeer::WebRtc { .. } => panic!("expected DirectStream for IPv6"),
+            }
+            v6_client.join().unwrap();
+        }
     }
 }

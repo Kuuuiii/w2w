@@ -1,7 +1,8 @@
 //! Desktop session engine integrating `w2w-core` (`str0m` WebRTC, LAN discovery, Overlay
 //! scanner, STUN, HostConsentGuard, Diagnostics) and Android-compatible direct TCP streams.
 
-use std::net::{IpAddr, SocketAddr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -10,14 +11,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 use w2w_core::{
-    diagnose_connection, diagnose_single_endpoint, AddressKind, DirectSignalClient, DiscoveredPeer,
-    HostConsentGuard, LanDiscoverer, LocalInterfaceInfo, OfflineSignalExchange, OverlayScanner,
-    RtcSessionEvent, StunClient, W2wRtcSession, DEFAULT_PEER_TTL, DEFAULT_STUN_SERVER_A,
-    DEFAULT_STUN_SERVER_B,
+    diagnose_connection, diagnose_single_endpoint, AddressKind, CoreError, DirectSignalClient,
+    DiscoveredPeer, HostConsentGuard, LanDiscoverer, LocalInterfaceInfo, OfflineSignalExchange,
+    OverlayScanner, RtcSessionEvent, StunClient, W2wRtcSession, DEFAULT_PEER_TTL,
+    DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
 };
 use w2w_proto::{
-    compute_sas_code, ControlMessage, DiagnosticSeverity, DiagnosticTriplet, LanBeacon, MediaFrame,
-    NatType, NetworkProfile, Platform, VideoCodec,
+    compute_sas_code, decode_signal, encode_signal, CompactSignal, ControlMessage,
+    DiagnosticSeverity, DiagnosticTriplet, LanBeacon, MediaFrame, NatType, NetworkProfile,
+    Platform, SignalRole, VideoCodec, PROTOCOL_VERSION,
 };
 
 use crate::codec::{create_preferred_encoder, is_h264_compiled, AutoVideoDecoder, VideoDecoder};
@@ -25,10 +27,12 @@ use crate::direct_stream::{
     connect_direct_stream, AcceptedHostPeer, DirectPacket, DirectStreamReader, DirectStreamWriter,
     DualProtocolHostListener, DEFAULT_HOST_PORT,
 };
+use crate::logger::{log_error, log_info, log_warn};
 use crate::platform::{
     create_native_capturer, create_native_injector, InputInjector, NoopInputInjector,
     ScreenCapturer, ScreenFrame, SyntheticCapturer,
 };
+use crate::qr::{parse_direct_target, ParsedTarget};
 
 /// Connection transport preference for outbound controller sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,10 @@ pub struct HostSnapshot {
     pub bitrate_kbps: f32,
     pub status_text: String,
     pub offline_answer_code: String,
+    /// Android-compatible `w2w1:...` direct-connect QR payload encoding all local Overlay / LAN / IPv6 candidates.
+    pub host_direct_qr_code: String,
+    /// Whether the active host TCP listener is accepting IPv6 connections.
+    pub ipv6_listening: bool,
 }
 
 impl Default for HostSnapshot {
@@ -105,6 +113,8 @@ impl Default for HostSnapshot {
             bitrate_kbps: 0.0,
             status_text: "Not hosting (listener closed by default)".into(),
             offline_answer_code: String::new(),
+            host_direct_qr_code: String::new(),
+            ipv6_listening: false,
         }
     }
 }
@@ -243,6 +253,18 @@ impl DesktopEngine {
         let (interfaces, profile) = scan_local_network(platform, NatType::Unknown, Vec::new());
         let preflight = diagnose_single_endpoint(&profile);
 
+        log_info(
+            "engine",
+            format!(
+                "DesktopEngine initialized: name='{}', platform={}, lan_ipv4={}, global_ipv6={}, overlay_count={}",
+                device_name,
+                platform.as_str(),
+                profile.has_lan_ipv4,
+                profile.has_global_ipv6,
+                profile.overlay_ips.len()
+            ),
+        );
+
         let shared = Arc::new(SharedState {
             network: Mutex::new(NetworkSnapshot {
                 device_id: device_id.clone(),
@@ -362,6 +384,15 @@ impl DesktopEngine {
         if self.host_tx.lock().unwrap().is_some() {
             return;
         }
+        self.refresh_network_interfaces();
+        log_info(
+            "host",
+            format!(
+                "Starting on-demand host listener (preferred_port={}, prefer_h264={})",
+                self.preferred_host_port,
+                self.prefer_h264()
+            ),
+        );
         let (tx, rx) = mpsc::channel();
         *self.host_tx.lock().unwrap() = Some(tx);
 
@@ -378,6 +409,7 @@ impl DesktopEngine {
 
     /// Stop hosting immediately, closing all listening sockets and active sessions.
     pub fn stop_hosting(&self) {
+        let had_host = self.host_tx.lock().unwrap().is_some();
         if let Some(tx) = self.host_tx.lock().unwrap().take() {
             let _ = tx.send(HostCommand::Stop);
         }
@@ -386,12 +418,22 @@ impl DesktopEngine {
         }
         *self.shared.host_beacon_port.lock().unwrap() = None;
         *self.shared.host.lock().unwrap() = HostSnapshot::default();
+        if had_host {
+            log_info("host", "Host listener stopped and all sockets closed");
+        }
     }
 
     /// Confirm the pending remote assistance request after the local user checks the 4-digit SAS.
     pub fn host_accept_pending(&self) {
         let pending = self.shared.host.lock().unwrap().pending_approval.clone();
         if let Some(req) = pending {
+            log_info(
+                "host",
+                format!(
+                    "Local user ACCEPTED request from '{}' ({}) with SAS {}",
+                    req.controller_name, req.remote_addr, req.sas_code
+                ),
+            );
             if let Some(tx) = self.host_tx.lock().unwrap().as_ref() {
                 let _ = tx.send(HostCommand::Accept {
                     session_id: req.session_id,
@@ -403,6 +445,7 @@ impl DesktopEngine {
 
     /// Reject the pending remote assistance request.
     pub fn host_reject_pending(&self, reason: &str) {
+        log_warn("host", format!("Local user REJECTED request: {reason}"));
         if let Some(tx) = self.host_tx.lock().unwrap().as_ref() {
             let _ = tx.send(HostCommand::Reject {
                 reason: reason.to_string(),
@@ -450,6 +493,14 @@ impl DesktopEngine {
             other => other,
         };
 
+        log_info(
+            "connect",
+            format!(
+                "Connecting to discovered peer '{}' ({}) via {:?} candidates={:?}",
+                peer.beacon.device_name, peer.beacon.platform, effective_mode, addrs
+            ),
+        );
+
         self.connect_direct_targets(
             addrs,
             peer.beacon.device_name.clone(),
@@ -458,36 +509,238 @@ impl DesktopEngine {
         );
     }
 
-    /// Connect to a manually entered `ip:port` target.
+    /// Connect directly to a LAN / Overlay IPv4 address (with optional `:port`, defaulting to 47821).
+    pub fn connect_lan_ip(&self, raw: &str, mode: TransportMode) {
+        let trimmed = raw.trim();
+        log_info("connect", format!("LAN IPv4 direct connect requested: '{trimmed}' (mode={mode:?})"));
+
+        match parse_direct_target(trimmed, DEFAULT_HOST_PORT) {
+            Ok(ParsedTarget::DirectIpv4(addr)) => {
+                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+            }
+            Ok(ParsedTarget::DirectIpv6(addr)) => {
+                log_warn(
+                    "connect",
+                    format!("IPv6 address '{addr}' entered in LAN IPv4 field; connecting over IPv6"),
+                );
+                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+            }
+            Ok(ParsedTarget::DirectHost(host_port)) => {
+                let _ = self.connect_resolved_hostname(&host_port, mode);
+            }
+            Ok(ParsedTarget::OfflineCode(_)) => {
+                let _ = self.connect_qr_payload(trimmed, mode);
+            }
+            Err(err) => {
+                log_error("connect", format!("Invalid LAN IP target '{trimmed}': {err}"));
+                self.set_invalid_target_diagnostic(
+                    trimmed,
+                    &err,
+                    "Enter a valid LAN/Overlay IPv4 address, e.g. 192.168.1.25:47821 or 192.168.1.25.",
+                );
+            }
+        }
+    }
+
+    /// Connect directly to an IPv6 address (with or without brackets/port, defaulting to 47821).
+    pub fn connect_ipv6(&self, raw: &str, mode: TransportMode) {
+        let trimmed = raw.trim();
+        log_info("connect", format!("IPv6 direct connect requested: '{trimmed}' (mode={mode:?})"));
+
+        match parse_direct_target(trimmed, DEFAULT_HOST_PORT) {
+            Ok(ParsedTarget::DirectIpv6(addr)) => {
+                log_info("connect", format!("Resolved IPv6 target: {addr}"));
+                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+            }
+            Ok(other) => {
+                let err = format!("Expected an IPv6 address, got '{trimmed}' ({other:?})");
+                log_warn("connect", &err);
+                self.set_invalid_target_diagnostic(
+                    trimmed,
+                    "Target is not a valid IPv6 address.",
+                    "Enter an IPv6 address such as [240e:390::1]:47821 or 240e:390::1.",
+                );
+            }
+            Err(err) => {
+                log_error("connect", format!("Invalid IPv6 target '{trimmed}': {err}"));
+                self.set_invalid_target_diagnostic(
+                    trimmed,
+                    &err,
+                    "Enter a valid IPv6 address with or without brackets/port, e.g. [240e:390::1]:47821 or 240e:390::1.",
+                );
+            }
+        }
+    }
+
+    /// Parse and connect to a QR payload (`w2w1:...`, `w2w://...`, IPv4, IPv6, or `hostname:port`).
+    ///
+    /// If the payload is a `w2w1:...` host direct-connect code containing Overlay / LAN / IPv6
+    /// candidates (generated by Android or Desktop Host), candidates are sorted `Overlay > LAN > IPv6`
+    /// and dialed automatically.
+    pub fn connect_qr_payload(&self, payload: &str, mode: TransportMode) -> Result<String, String> {
+        let trimmed = payload.trim();
+        log_info(
+            "qr",
+            format!(
+                "Processing QR connect payload ({} chars, mode={mode:?})",
+                trimmed.len()
+            ),
+        );
+
+        let parsed = match parse_direct_target(trimmed, DEFAULT_HOST_PORT) {
+            Ok(p) => p,
+            Err(err) => {
+                log_error("qr", format!("QR payload parse failed: {err}"));
+                self.set_invalid_target_diagnostic(
+                    trimmed,
+                    &err,
+                    "Scan a w2w Host QR code (w2w1:...), w2w:// URI, or IPv4/IPv6 address.",
+                );
+                return Err(err);
+            }
+        };
+
+        match parsed {
+            ParsedTarget::OfflineCode(code) => {
+                let sig = match decode_signal(&code) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("Invalid w2w1: signal code: {e}");
+                        log_error("qr", &msg);
+                        self.set_invalid_target_diagnostic(
+                            "w2w1:...",
+                            &msg,
+                            "Ensure the QR code is a valid w2w Host or Offline code.",
+                        );
+                        return Err(msg);
+                    }
+                };
+
+                let candidates = extract_direct_candidates(&sig.sdp_or_offer);
+                if !candidates.is_empty() {
+                    let effective_mode = match mode {
+                        TransportMode::Auto => {
+                            if sig.platform == Platform::Android {
+                                TransportMode::DirectStream
+                            } else {
+                                TransportMode::Auto
+                            }
+                        }
+                        other => other,
+                    };
+                    let count = candidates.len();
+                    log_info(
+                        "qr",
+                        format!(
+                            "Decoded host QR for '{}' ({}) with {} direct candidate(s): {:?}",
+                            sig.device_name, sig.platform, count, candidates
+                        ),
+                    );
+                    self.connect_direct_targets(
+                        candidates,
+                        sig.device_name.clone(),
+                        Some(sig.platform),
+                        effective_mode,
+                    );
+                    return Ok(format!(
+                        "Connecting to {} ({}, {} candidate(s))",
+                        sig.device_name, sig.platform, count
+                    ));
+                }
+
+                // If this is a serverless WebRTC SDP Answer and we are waiting for one, apply it directly!
+                if sig.role == SignalRole::Answer
+                    && self.controller_snapshot().phase == ControllerPhase::WaitingOfflineAnswer
+                {
+                    log_info("qr", "Decoded offline WebRTC Answer QR; applying to waiting offer");
+                    self.controller_apply_offline_answer(code);
+                    return Ok(format!("Applied offline Answer from {}", sig.device_name));
+                }
+
+                let msg = if sig.role == SignalRole::Offer {
+                    "QR contains a serverless WebRTC Offer (no direct IP candidates). Paste it on the Host tab to generate an Answer."
+                        .to_string()
+                } else {
+                    "QR contains an offline Answer code, but no pending Offer is waiting."
+                        .to_string()
+                };
+                log_warn("qr", &msg);
+                Err(msg)
+            }
+            ParsedTarget::DirectIpv4(addr) => {
+                log_info("qr", format!("QR resolved to IPv4 direct target {addr}"));
+                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                Ok(format!("Connecting to {addr}"))
+            }
+            ParsedTarget::DirectIpv6(addr) => {
+                log_info("qr", format!("QR resolved to IPv6 direct target {addr}"));
+                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                Ok(format!("Connecting to {addr}"))
+            }
+            ParsedTarget::DirectHost(host_port) => {
+                log_info("qr", format!("QR resolved to hostname target {host_port}"));
+                self.connect_resolved_hostname(&host_port, mode)
+            }
+        }
+    }
+
+    /// Connect to any manually entered target (IPv4, IPv6, `w2w://`, `w2w1:`, or `hostname:port`).
     pub fn connect_manual(&self, target_str: &str, mode: TransportMode) {
         let trimmed = target_str.trim();
-        let addr_res: Result<SocketAddr, _> = if trimmed.contains(':') {
-            trimmed.parse()
-        } else {
-            format!("{trimmed}:{DEFAULT_HOST_PORT}").parse()
-        };
+        log_info("connect", format!("Manual direct connect requested: '{trimmed}' (mode={mode:?})"));
+        let _ = self.connect_qr_payload(trimmed, mode);
+    }
 
-        let Ok(addr) = addr_res else {
-            let net = self.network_snapshot();
-            let mut ctrl = self.shared.controller.lock().unwrap();
-            ctrl.phase = ControllerPhase::Disconnected;
-            ctrl.status_text = "Invalid address format".into();
-            ctrl.last_diagnostic = Some(DiagnosticTriplet {
-                local_net: net.profile.summary(),
-                remote_net: trimmed.to_string(),
-                failure_reason: format!("Could not parse target address '{trimmed}'."),
-                suggested_action: "Enter a valid IPv4/IPv6 address and port, e.g. 192.168.1.25:47821 or 100.64.0.5:47821.".into(),
-                severity: DiagnosticSeverity::Error,
-            });
-            return;
-        };
+    fn connect_resolved_hostname(
+        &self,
+        host_port: &str,
+        mode: TransportMode,
+    ) -> Result<String, String> {
+        match host_port.to_socket_addrs() {
+            Ok(iter) => {
+                let addrs: Vec<SocketAddr> = iter.collect();
+                if addrs.is_empty() {
+                    let msg = format!("DNS lookup for '{host_port}' returned no addresses");
+                    log_error("connect", &msg);
+                    self.set_invalid_target_diagnostic(
+                        host_port,
+                        &msg,
+                        "Verify the hostname or enter the host's IPv4/IPv6 address directly.",
+                    );
+                    return Err(msg);
+                }
+                log_info(
+                    "connect",
+                    format!("Resolved hostname '{host_port}' to {addrs:?}"),
+                );
+                self.connect_direct_targets(addrs, host_port.to_string(), None, mode);
+                Ok(format!("Connecting to {host_port}"))
+            }
+            Err(e) => {
+                let msg = format!("Failed to resolve hostname '{host_port}': {e}");
+                log_error("connect", &msg);
+                self.set_invalid_target_diagnostic(
+                    host_port,
+                    &msg,
+                    "Verify the hostname or enter the host's IPv4/IPv6 address directly.",
+                );
+                Err(msg)
+            }
+        }
+    }
 
-        let effective_mode = match mode {
-            TransportMode::Auto => TransportMode::WebRtc,
-            other => other,
-        };
-
-        self.connect_direct_targets(vec![addr], addr.to_string(), None, effective_mode);
+    fn set_invalid_target_diagnostic(&self, target: &str, reason: &str, suggestion: &str) {
+        let net = self.network_snapshot();
+        let mut ctrl = self.shared.controller.lock().unwrap();
+        ctrl.phase = ControllerPhase::Disconnected;
+        ctrl.status_text = reason.to_string();
+        ctrl.last_diagnostic = Some(DiagnosticTriplet {
+            local_net: net.profile.summary(),
+            remote_net: target.to_string(),
+            failure_reason: reason.to_string(),
+            suggested_action: suggestion.to_string(),
+            severity: DiagnosticSeverity::Error,
+        });
     }
 
     fn connect_direct_targets(
@@ -514,6 +767,7 @@ impl DesktopEngine {
 
     /// Start a serverless WAN/LAN connection by generating a compact `w2w1:...` Offer code.
     pub fn controller_generate_offline_offer(&self) {
+        log_info("offline", "Generating serverless offline WebRTC Offer code");
         self.disconnect_controller("new_offline_offer");
 
         let (tx, rx) = mpsc::channel();
@@ -529,6 +783,7 @@ impl DesktopEngine {
 
     /// Paste the host's `w2w1:...` Answer code to complete an offline WebRTC handshake.
     pub fn controller_apply_offline_answer(&self, answer_code: String) {
+        log_info("offline", "Applying remote Host offline Answer code");
         if let Some(tx) = self.ctrl_tx.lock().unwrap().as_ref() {
             let _ = tx.send(ControllerCommand::ApplyOfflineAnswer { code: answer_code });
         }
@@ -543,6 +798,7 @@ impl DesktopEngine {
 
     /// Disconnect the active controller session cleanly.
     pub fn disconnect_controller(&self, reason: &str) {
+        let had_ctrl = self.ctrl_tx.lock().unwrap().is_some();
         if let Some(tx) = self.ctrl_tx.lock().unwrap().take() {
             let _ = tx.send(ControllerCommand::Disconnect {
                 reason: reason.to_string(),
@@ -556,6 +812,9 @@ impl DesktopEngine {
         let prev_diag = ctrl.last_diagnostic.clone();
         *ctrl = ControllerSnapshot::default();
         ctrl.last_diagnostic = prev_diag;
+        if had_ctrl {
+            log_info("connect", format!("Controller disconnected (reason={reason})"));
+        }
     }
 }
 
@@ -639,6 +898,7 @@ fn run_host_worker(
     let listener = match DualProtocolHostListener::bind(preferred_port) {
         Ok(l) => l,
         Err(e) => {
+            log_error("host", format!("Failed to bind host listener: {e}"));
             let mut h = shared.host.lock().unwrap();
             h.phase = HostPhase::Idle;
             h.status_text = format!("Failed to bind host listener: {e}");
@@ -647,7 +907,20 @@ fn run_host_worker(
     };
 
     let listen_port = listener.local_addr().port();
+    let ipv6_listening = listener.is_ipv6_enabled();
     *shared.host_beacon_port.lock().unwrap() = Some(listen_port);
+
+    let host_direct_qr_code = {
+        let net = shared.network.lock().unwrap();
+        build_host_direct_qr_code(&net, listen_port).unwrap_or_default()
+    };
+    log_info(
+        "host",
+        format!(
+            "Host ready on port {listen_port} (ipv6={ipv6_listening}, qr_len={})",
+            host_direct_qr_code.len()
+        ),
+    );
 
     let mut guard = HostConsentGuard::new();
     let _ = guard.arm_listening();
@@ -656,6 +929,8 @@ fn run_host_worker(
         let mut h = shared.host.lock().unwrap();
         h.phase = HostPhase::Listening { port: listen_port };
         h.listen_port = listen_port;
+        h.ipv6_listening = ipv6_listening;
+        h.host_direct_qr_code = host_direct_qr_code;
         h.pending_approval = None;
         h.offline_answer_code.clear();
         h.status_text = format!("Hosting active on port {listen_port} — waiting for connection");
@@ -749,19 +1024,44 @@ fn run_host_worker(
                         let _ = send_host_control(&mut active_transport, &decision);
                         let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
                             Ok(c) => c,
-                            Err(_) => Box::new(SyntheticCapturer::new(1280, 720)),
+                            Err(err) => {
+                                log_warn(
+                                    "codec",
+                                    format!("Native capturer unavailable ({err}), using synthetic fallback"),
+                                );
+                                Box::new(SyntheticCapturer::new(1280, 720))
+                            }
                         };
                         let inj: Box<dyn InputInjector> = match create_native_injector() {
                             Ok(i) => i,
-                            Err(_) => Box::new(NoopInputInjector),
+                            Err(err) => {
+                                log_warn(
+                                    "host",
+                                    format!("Native input injector unavailable ({err}), using noop injector"),
+                                );
+                                Box::new(NoopInputInjector)
+                            }
                         };
-                        let enc = create_preferred_encoder(prefer_h264, 1600, 75).ok();
+                        let enc = match create_preferred_encoder(prefer_h264, 1600, 75) {
+                            Ok(e) => Some(e),
+                            Err(err) => {
+                                log_error("codec", format!("Video encoder init failed: {err}"));
+                                None
+                            }
+                        };
                         let cap_name = cap.backend_name().to_string();
                         let codec_name = enc
                             .as_ref()
                             .map(|e| codec_display_name(e.codec()))
                             .unwrap_or("None")
                             .to_string();
+                        log_info(
+                            "codec",
+                            format!(
+                                "Host pipeline initialized: capture='{}', codec='{}', transport='{}'",
+                                cap_name, codec_name, active_transport_label
+                            ),
+                        );
                         capturer = Some(cap);
                         injector = Some(inj);
                         encoder = enc;
@@ -784,6 +1084,7 @@ fn run_host_worker(
                         h.codec_label = codec_name;
                     }
                     Err(e) => {
+                        log_error("host", format!("Host confirmation failed: {e}"));
                         shared.host.lock().unwrap().status_text =
                             format!("Confirmation error: {e}");
                     }
@@ -806,16 +1107,21 @@ fn run_host_worker(
             }
         }
 
-        // 2. Accept incoming LAN/Overlay peers when idle in listening state
+        // 2. Accept incoming LAN/Overlay/IPv6 peers when idle in listening state
         if active_transport.is_none() {
             let (dev_name, platform) = {
                 let net = shared.network.lock().unwrap();
                 (net.device_name.clone(), net.platform)
             };
-            if let Ok(Some(accepted)) = listener.try_accept(|offer| {
+            match listener.try_accept_with_peer(|offer, peer_addr| {
                 let host_nonce = random_hex(8);
+                let rtc_bind: SocketAddr = if peer_addr.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
                 let (rtc, answer_sdp) = W2wRtcSession::new_answerer(
-                    "0.0.0.0:0".parse().unwrap(),
+                    rtc_bind,
                     Vec::new(),
                     &offer.sdp_or_offer,
                 )?;
@@ -828,7 +1134,7 @@ fn run_host_worker(
                 );
                 Ok((rtc, answer_sig, host_nonce))
             }) {
-                match accepted {
+                Ok(Some(accepted)) => match accepted {
                     AcceptedHostPeer::WebRtc {
                         offer,
                         session,
@@ -837,7 +1143,11 @@ fn run_host_worker(
                     } => {
                         active_session_id = offer.session_id.clone();
                         active_sas_expected = Some(compute_sas_code(&offer.sas_nonce, &host_nonce));
-                        active_transport_label = "WebRTC (DTLS-SRTP)".into();
+                        active_transport_label = if peer_addr.is_ipv6() {
+                            "WebRTC IPv6 (DTLS-SRTP)".into()
+                        } else {
+                            "WebRTC (DTLS-SRTP)".into()
+                        };
                         active_remote_addr = peer_addr.to_string();
                         active_transport = Some(HostTransport::WebRtc(Box::new(session)));
                         shared.host.lock().unwrap().status_text = format!(
@@ -852,12 +1162,20 @@ fn run_host_worker(
                     } => {
                         active_session_id = format!("direct-{}", random_hex(4));
                         active_sas_expected = None;
-                        active_transport_label = "LAN/Overlay Direct Stream".into();
+                        active_transport_label = if peer_addr.is_ipv6() {
+                            "IPv6 Direct Stream".into()
+                        } else {
+                            "LAN/Overlay Direct Stream".into()
+                        };
                         active_remote_addr = peer_addr.to_string();
                         active_transport = Some(HostTransport::Direct { writer, reader });
                         shared.host.lock().unwrap().status_text =
                             format!("Incoming direct stream from {peer_addr}…");
                     }
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    log_warn("host", format!("Incoming host connection rejected/failed: {e}"));
                 }
             }
         }
@@ -915,6 +1233,17 @@ fn run_host_worker(
                         &effective_sas,
                     ) {
                         Ok(req) => {
+                            log_info(
+                                "host",
+                                format!(
+                                    "Incoming AuthRequest from '{}' ({}) via {} [{}] — SAS {}",
+                                    req.controller_name,
+                                    req.controller_platform,
+                                    active_transport_label,
+                                    active_remote_addr,
+                                    req.sas_code
+                                ),
+                            );
                             let mut h = shared.host.lock().unwrap();
                             h.phase = HostPhase::AwaitingConfirm;
                             h.pending_approval = Some(PendingHostApproval {
@@ -931,6 +1260,7 @@ fn run_host_worker(
                             );
                         }
                         Err(e) => {
+                            log_warn("host", format!("Rejected AuthRequest by consent guard: {e}"));
                             let _ = send_host_control(
                                 &mut active_transport,
                                 &ControlMessage::AuthDecision {
@@ -1002,6 +1332,7 @@ fn run_host_worker(
         }
 
         if let Some(reason) = peer_disconnected {
+            log_info("host", format!("Peer disconnected; returning to listening: {reason}"));
             reset_host_to_listening(
                 &shared,
                 &mut guard,
@@ -1176,66 +1507,133 @@ fn run_controller_direct_worker(
         None;
 
     for target in &targets {
-        match mode {
-            TransportMode::DirectStream => {
-                match connect_direct_stream(
-                    *target,
-                    Duration::from_secs(4),
-                    Some(Duration::from_millis(80)),
-                ) {
-                    Ok((writer, reader)) => {
-                        let sas = compute_sas_code(&local_name, &random_hex(6));
+        let try_direct_only = mode == TransportMode::DirectStream
+            || (mode == TransportMode::Auto && remote_platform == Some(Platform::Android));
+
+        if try_direct_only {
+            match connect_direct_stream(
+                *target,
+                Duration::from_secs(4),
+                Some(Duration::from_millis(80)),
+            ) {
+                Ok((writer, reader)) => {
+                    let sas = compute_sas_code(&local_name, &random_hex(6));
+                    let label = if target.is_ipv6() {
+                        "IPv6 Direct Stream"
+                    } else {
+                        "LAN/Overlay Direct Stream"
+                    };
+                    established = Some((
+                        ControllerTransport::Direct { writer, reader },
+                        sas,
+                        target.to_string(),
+                        label.into(),
+                        remote_platform,
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{target}: {e}");
+                    log_warn("connect", format!("DirectStream attempt failed: {last_err}"));
+                }
+            }
+            continue;
+        }
+
+        // WebRTC (or Auto with automatic DirectStream fallback if remote speaks Android DirectStream)
+        let session_id = format!("w2w-{}", random_hex(6));
+        let ctrl_nonce = random_hex(8);
+        let rtc_bind: SocketAddr = if target.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        log_info(
+            "connect",
+            format!("Attempting WebRTC direct signaling to {target} (udp_bind={rtc_bind})"),
+        );
+
+        let allow_direct_fallback = match W2wRtcSession::new_offerer(rtc_bind, Vec::new()) {
+            Ok((mut rtc, offer_sdp)) => {
+                let offer_sig = rtc.build_compact_signal(
+                    &session_id,
+                    &local_name,
+                    local_platform,
+                    &ctrl_nonce,
+                    offer_sdp,
+                );
+                match DirectSignalClient::exchange(*target, &offer_sig, Duration::from_secs(4)) {
+                    Ok(answer_sig) => {
+                        if let Err(e) = rtc.accept_answer(&answer_sig.sdp_or_offer) {
+                            last_err = format!("SDP answer error: {e}");
+                            log_warn("connect", &last_err);
+                            continue;
+                        }
+                        let sas = compute_sas_code(&ctrl_nonce, &answer_sig.sas_nonce);
+                        let label = if target.is_ipv6() {
+                            "WebRTC IPv6 (DTLS-SRTP)"
+                        } else {
+                            "WebRTC (DTLS-SRTP)"
+                        };
+                        log_info(
+                            "connect",
+                            format!(
+                                "WebRTC signaling succeeded with '{}' ({}) at {} — SAS {}",
+                                answer_sig.device_name, answer_sig.platform, target, sas
+                            ),
+                        );
                         established = Some((
-                            ControllerTransport::Direct { writer, reader },
+                            ControllerTransport::WebRtc(Box::new(rtc)),
                             sas,
                             target.to_string(),
-                            "LAN/Overlay Direct Stream".into(),
-                            remote_platform,
+                            label.into(),
+                            Some(answer_sig.platform),
                         ));
                         break;
                     }
                     Err(e) => {
                         last_err = format!("{target}: {e}");
+                        log_warn("connect", format!("WebRTC signaling failed: {last_err}"));
+                        mode == TransportMode::Auto && should_fallback_to_direct_stream(&e)
                     }
                 }
             }
-            TransportMode::WebRtc | TransportMode::Auto => {
-                let session_id = format!("w2w-{}", random_hex(6));
-                let ctrl_nonce = random_hex(8);
-                match W2wRtcSession::new_offerer("0.0.0.0:0".parse().unwrap(), Vec::new()) {
-                    Ok((mut rtc, offer_sdp)) => {
-                        let offer_sig = rtc.build_compact_signal(
-                            &session_id,
-                            &local_name,
-                            local_platform,
-                            &ctrl_nonce,
-                            offer_sdp,
-                        );
-                        match DirectSignalClient::exchange(*target, &offer_sig, Duration::from_secs(4))
-                        {
-                            Ok(answer_sig) => {
-                                if let Err(e) = rtc.accept_answer(&answer_sig.sdp_or_offer) {
-                                    last_err = format!("SDP answer error: {e}");
-                                    continue;
-                                }
-                                let sas = compute_sas_code(&ctrl_nonce, &answer_sig.sas_nonce);
-                                established = Some((
-                                    ControllerTransport::WebRtc(Box::new(rtc)),
-                                    sas,
-                                    target.to_string(),
-                                    "WebRTC (DTLS-SRTP)".into(),
-                                    Some(answer_sig.platform),
-                                ));
-                                break;
-                            }
-                            Err(e) => {
-                                last_err = format!("{target}: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        last_err = format!("WebRTC init failed: {e}");
-                    }
+            Err(e) => {
+                last_err = format!("WebRTC init failed: {e}");
+                log_warn("connect", &last_err);
+                mode == TransportMode::Auto
+            }
+        };
+
+        if allow_direct_fallback {
+            log_info(
+                "connect",
+                format!("Auto mode falling back to DirectStream for {target}"),
+            );
+            match connect_direct_stream(
+                *target,
+                Duration::from_secs(4),
+                Some(Duration::from_millis(80)),
+            ) {
+                Ok((writer, reader)) => {
+                    let sas = compute_sas_code(&local_name, &random_hex(6));
+                    let label = if target.is_ipv6() {
+                        "IPv6 Direct Stream"
+                    } else {
+                        "LAN/Overlay Direct Stream"
+                    };
+                    established = Some((
+                        ControllerTransport::Direct { writer, reader },
+                        sas,
+                        target.to_string(),
+                        label.into(),
+                        remote_platform,
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{target}: {e}");
+                    log_warn("connect", format!("DirectStream fallback failed: {last_err}"));
                 }
             }
         }
@@ -1243,10 +1641,16 @@ fn run_controller_direct_worker(
 
     let Some((transport, sas_code, remote_addr, transport_label, resolved_platform)) = established
     else {
+        log_error(
+            "connect",
+            format!("All connection candidates to '{remote_name}' failed: {last_err}"),
+        );
+        let has_ipv6_target = targets.iter().any(|t| t.is_ipv6());
+        let has_ipv4_target = targets.iter().any(|t| t.is_ipv4());
         let remote_prof = NetworkProfile {
             platform: remote_platform.unwrap_or(Platform::Linux),
-            has_lan_ipv4: true,
-            has_global_ipv6: false,
+            has_lan_ipv4: has_ipv4_target,
+            has_global_ipv6: has_ipv6_target,
             overlay_ips: Vec::new(),
             nat_type: NatType::Unknown,
             is_cellular: false,
@@ -1507,11 +1911,22 @@ fn drive_controller_session(
                 ControlMessage::AuthDecision { accepted, reason } => {
                     if accepted {
                         approved = true;
+                        log_info(
+                            "connect",
+                            format!(
+                                "Host approved session with '{}' via {} (SAS {})",
+                                remote_name, transport_label, sas_code
+                            ),
+                        );
                         let mut c = shared.controller.lock().unwrap();
                         c.phase = ControllerPhase::Connected;
                         c.status_text = format!("Connected to {remote_name} (SAS {sas_code})");
                     } else {
                         let msg_text = reason.unwrap_or_else(|| "Host declined the request".into());
+                        log_warn(
+                            "connect",
+                            format!("Host rejected session with '{remote_name}': {msg_text}"),
+                        );
                         set_controller_failure(&shared, remote_platform, &remote_addr, &msg_text);
                         close_ctrl_transport(transport);
                         return;
@@ -1574,6 +1989,10 @@ fn drive_controller_session(
         }
 
         if let Some(reason) = disconnect_reason {
+            log_info(
+                "connect",
+                format!("Controller session ended ({remote_name}): {reason}"),
+            );
             let mut c = shared.controller.lock().unwrap();
             c.phase = ControllerPhase::Disconnected;
             c.status_text = reason;
@@ -1608,11 +2027,15 @@ fn set_controller_failure(
     remote_addr: &str,
     err_msg: &str,
 ) {
+    log_error(
+        "connect",
+        format!("Controller failure ({remote_addr}): {err_msg}"),
+    );
     let local_profile = shared.network.lock().unwrap().profile.clone();
     let remote_profile = NetworkProfile {
         platform: remote_platform.unwrap_or(Platform::Linux),
-        has_lan_ipv4: true,
-        has_global_ipv6: false,
+        has_lan_ipv4: !remote_addr.contains('['),
+        has_global_ipv6: remote_addr.contains('['),
         overlay_ips: Vec::new(),
         nat_type: NatType::Unknown,
         is_cellular: false,
@@ -1623,6 +2046,117 @@ fn set_controller_failure(
     c.phase = ControllerPhase::Disconnected;
     c.status_text = format!("Failed: {err_msg}");
     c.last_diagnostic = Some(diag);
+}
+
+fn should_fallback_to_direct_stream(err: &CoreError) -> bool {
+    match err {
+        CoreError::Io(io_err) => !matches!(
+            io_err.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::TimedOut
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::PermissionDenied
+        ),
+        _ => true,
+    }
+}
+
+/// Build an Android-compatible `w2w1:...` direct-connect QR signal containing all local
+/// Overlay, LAN IPv4, and Global IPv6 candidates for the currently bound host port.
+pub fn build_host_direct_qr_code(net: &NetworkSnapshot, listen_port: u16) -> Result<String, String> {
+    if listen_port == 0 {
+        return Err("Host listen port must be non-zero".into());
+    }
+
+    let mut candidates = Vec::new();
+    for iface in &net.interfaces {
+        let kind = match iface.kind {
+            AddressKind::Overlay => "overlay",
+            AddressKind::LanPrivate => "lan",
+            AddressKind::GlobalIpv6 => "ipv6",
+            _ => continue,
+        };
+        candidates.push(serde_json::json!({
+            "ip": iface.ip.to_string(),
+            "port": listen_port,
+            "kind": kind,
+            "transport": "tcp",
+        }));
+    }
+
+    let sdp_min = serde_json::json!({
+        "ice_ufrag": random_hex(4),
+        "ice_pwd": random_hex(12),
+        "dtls_fingerprint": net.device_id,
+        "candidates": candidates,
+    });
+
+    let signal = CompactSignal {
+        v: PROTOCOL_VERSION,
+        role: SignalRole::Offer,
+        session_id: format!("host-{}", random_hex(6)),
+        device_name: net.device_name.clone(),
+        platform: net.platform,
+        sas_nonce: random_hex(8),
+        sdp_or_offer: sdp_min.to_string(),
+    };
+
+    encode_signal(&signal).map_err(|e| e.to_string())
+}
+
+/// Extract direct TCP candidate addresses from an Android/Desktop host QR `sdp_or_offer` JSON,
+/// ordered by priority: `Overlay` > `LAN IPv4` > `Global IPv6` > other.
+pub fn extract_direct_candidates(sdp_or_offer: &str) -> Vec<SocketAddr> {
+    let trimmed = sdp_or_offer.trim();
+    if !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("candidates").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut scored: Vec<(u8, SocketAddr)> = Vec::new();
+    for item in arr {
+        let Some(ip_str) = item.get("ip").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(port_u64) = item.get("port").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        if port_u64 == 0 || port_u64 > u16::MAX as u64 {
+            continue;
+        }
+        let Ok(ip) = ip_str.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let prio = match kind.as_str() {
+            "overlay" => 0,
+            "lan" => 1,
+            "ipv6" => 2,
+            _ => {
+                if ip.is_ipv6() {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        let addr = SocketAddr::new(ip, port_u64 as u16);
+        if !scored.iter().any(|(_, existing)| *existing == addr) {
+            scored.push((prio, addr));
+        }
+    }
+
+    scored.sort_by_key(|(prio, _)| *prio);
+    scored.into_iter().map(|(_, addr)| addr).collect()
 }
 
 // =============================================================================
@@ -1961,5 +2495,67 @@ mod tests {
         assert_eq!(host.phase, HostPhase::Idle);
         assert_eq!(host.listen_port, 0);
         assert!(host.pending_approval.is_none());
+        assert!(host.host_direct_qr_code.is_empty());
+    }
+
+    #[test]
+    fn host_direct_qr_code_roundtrip_and_candidate_priority_sorting() {
+        let net = NetworkSnapshot {
+            device_id: "w2w-test-01".into(),
+            device_name: "DeskHost".into(),
+            platform: Platform::Windows,
+            interfaces: vec![
+                LocalInterfaceInfo {
+                    name: "eth0".into(),
+                    ip: "240e:390::10".parse().unwrap(),
+                    kind: AddressKind::GlobalIpv6,
+                },
+                LocalInterfaceInfo {
+                    name: "wlan0".into(),
+                    ip: "192.168.1.42".parse().unwrap(),
+                    kind: AddressKind::LanPrivate,
+                },
+                LocalInterfaceInfo {
+                    name: "tailscale0".into(),
+                    ip: "100.64.0.9".parse().unwrap(),
+                    kind: AddressKind::Overlay,
+                },
+            ],
+            profile: NetworkProfile {
+                platform: Platform::Windows,
+                has_lan_ipv4: true,
+                has_global_ipv6: true,
+                overlay_ips: vec!["100.64.0.9".into()],
+                nat_type: NatType::Unknown,
+                is_cellular: false,
+                public_endpoints: Vec::new(),
+            },
+            preflight_diagnostic: DiagnosticTriplet {
+                local_net: String::new(),
+                remote_net: String::new(),
+                failure_reason: String::new(),
+                suggested_action: String::new(),
+                severity: DiagnosticSeverity::Info,
+            },
+            peers: Vec::new(),
+            stun_probing: false,
+        };
+
+        let code = build_host_direct_qr_code(&net, 47821).expect("build QR code");
+        assert!(code.starts_with("w2w1:"));
+
+        let decoded = decode_signal(&code).expect("decode w2w1 host code");
+        assert_eq!(decoded.device_name, "DeskHost");
+        assert_eq!(decoded.platform, Platform::Windows);
+
+        let candidates = extract_direct_candidates(&decoded.sdp_or_offer);
+        assert_eq!(
+            candidates,
+            vec![
+                "100.64.0.9:47821".parse::<SocketAddr>().unwrap(),
+                "192.168.1.42:47821".parse::<SocketAddr>().unwrap(),
+                "[240e:390::10]:47821".parse::<SocketAddr>().unwrap(),
+            ]
+        );
     }
 }

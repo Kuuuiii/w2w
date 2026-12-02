@@ -10,9 +10,11 @@
     <string name="topbar_home">w2w · 连接与发现</string>
     <string name="topbar_host">w2w · 被控协助</string>
     <string name="topbar_viewer">w2w · 远程控制</string>
+    <string name="topbar_logs">w2w · 运行日志</string>
     <string name="nav_home">连接发现</string>
     <string name="nav_host">被控协助</string>
     <string name="nav_viewer">观看控制</string>
+    <string name="nav_logs">日志</string>
     <string name="cd_language_switch">切换语言</string>
     <string name="lang_system">跟随系统</string>
     <string name="lang_en">English</string>
@@ -162,4 +164,71 @@
     <string name="p2p_connect_failed_reason">直连所有候选地址超时或被拒：%1$s</string>
     <string name="p2p_connect_failed_cell_action">本机当前为蜂窝移动网且无 Overlay，建议切至同一 WiFi，或双端开启 Tailscale / EasyTier 后重试。</string>
     <string name="p2p_connect_failed_lan_action">请确认双方处于同一局域网或同一 Overlay 虚拟网，且被控端已开启协助、防火墙未拦截端口。</string>
+
+    <!-- Direct LAN / IPv6 / QR Messages -->
+    <string name="msg_enter_lan_ip_first">请输入局域网 IPv4 地址（例如 192.168.1.25）</string>
+    <string name="msg_invalid_lan_ip">IPv4 格式无效，请输入如 192.168.1.25 或 192.168.1.25:47821</string>
+    <string name="msg_enter_ipv6_first">请输入 IPv6 地址（例如 [240e:...]:47821）</string>
+    <string name="msg_invalid_ipv6">IPv6 格式无效，请输入如 240e:390::1 或 [240e:390::1]:47821</string>
+    <string name="msg_qr_unsupported">无法识别该二维码，请扫描 w2w 连接二维码或 IP:端口 二维码</string>
+    <string name="msg_logs_cleared">已清空日志</string>
+    <string name="msg_logs_copied">已复制日志到剪贴板</string>
+    <string name="msg_logs_empty_export">当前没有可复制或分享的日志内容</string>
+    <string name="msg_copied_address">已复制地址：%1$s</string>
+
+    <!-- Network Badges -->
+    <string name="net_badge_lan_ok">局域网: %1$s</string>
+    <string name="net_badge_lan_none">局域网: --</string>
+    <string name="net_badge_ipv6_ok">IPv6 可用</string>
+    <string name="net_badge_ipv6_none">无公网 IPv6</string>
+
+    <!-- Home Quick Direct Connect -->
+    <string name="home_quick_connect_title">快速直连</string>
+    <string name="home_btn_scan_qr">扫码连接</string>
+    <string name="home_mode_lan">局域网 IP</string>
+    <string name="home_mode_ipv6">IPv6</string>
+    <string name="home_mode_offline">离线码</string>
+    <string name="home_lan_input_label">192.168.1.25:47821 或 192.168.1.25</string>
+    <string name="home_lan_hint">未填端口时默认使用 47821。</string>
+    <string name="home_btn_connect_lan">直连局域网 IP</string>
+    <string name="home_ipv6_input_label">[240e:...]:47821 或 240e:...</string>
+    <string name="home_ipv6_hint_ready">本机公网 IPv6 可用：%1$s</string>
+    <string name="home_ipv6_hint_missing">当前设备未检测到公网 IPv6 地址；IPv6 直连需要双端具备 IPv6 网络。</string>
+    <string name="home_btn_connect_ipv6">直连 IPv6</string>
+
+    <!-- Host QR & Reachable Addresses -->
+    <string name="host_qr_title">本机直连二维码</string>
+    <string name="host_qr_hint">另一台手机或桌面端 w2w 直接扫码即可发起连接。</string>
+    <string name="host_addresses_title">本机可达直连地址</string>
+    <string name="host_addresses_empty">暂未检测到可用的局域网、IPv6 或 Overlay 地址。</string>
+
+    <!-- QR Scanner Overlay -->
+    <string name="qr_scan_title">扫描连接二维码</string>
+    <string name="qr_scan_hint">请将 w2w 连接二维码置于取景框内</string>
+    <string name="qr_scan_torch_on">打开手电筒</string>
+    <string name="qr_scan_torch_off">关闭手电筒</string>
+    <string name="qr_scan_pick_gallery">从相册选择二维码</string>
+    <string name="qr_scan_close">关闭</string>
+    <string name="qr_scan_permission_title">需要相机权限</string>
+    <string name="qr_scan_permission_desc">授予相机权限即可实时扫码，也可以直接从相册选取二维码图片。</string>
+    <string name="qr_scan_grant_camera">授予相机权限</string>
+    <string name="qr_scan_gallery_not_found">所选图片中未识别到二维码</string>
+    <string name="qr_scan_gallery_error">无法读取所选图片</string>
+    <string name="qr_scan_camera_error">无法启动相机预览，您仍可从相册选择二维码图片。</string>
+
+    <!-- Logs Screen -->
+    <string name="logs_filter_all">全部</string>
+    <string name="logs_filter_info">信息</string>
+    <string name="logs_filter_warn">警告</string>
+    <string name="logs_filter_error">错误</string>
+    <string name="logs_search_placeholder">搜索标签或日志内容…</string>
+    <string name="logs_cd_clear_search">清除搜索</string>
+    <string name="logs_action_copy">复制全部</string>
+    <string name="logs_action_share">分享</string>
+    <string name="logs_action_clear">清空</string>
+    <string name="logs_share_subject">w2w 诊断日志</string>
+    <string name="logs_file_path">日志文件：%1$s</string>
+    <string name="logs_count_caption">共 %1$d 条</string>
+    <string name="logs_empty_title">暂无匹配的日志记录</string>
+    <string name="logs_empty_desc">连接尝试、编解码配置与运行诊断将实时记录于此。</string>
 </resources>

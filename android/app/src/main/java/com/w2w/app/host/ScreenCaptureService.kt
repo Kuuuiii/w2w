@@ -25,6 +25,7 @@ import androidx.core.app.NotificationCompat
 import com.w2w.app.MainActivity
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.W2wProtocol
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,6 +61,7 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                AppLogger.i("ScreenCapture", "Stop requested from notification action")
                 stopCaptureInternal()
                 HostSessionController.stopAllSharingAndListening(
                     LocaleHelper.getString(this, R.string.host_status_stopped_notif)
@@ -148,12 +150,14 @@ class ScreenCaptureService : Service() {
         stopCaptureInternal()
         val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = pm.getMediaProjection(resultCode, projectionData) ?: run {
+            AppLogger.e("ScreenCapture", "getMediaProjection returned null (resultCode=$resultCode)")
             stopSelf()
             return
         }
         mediaProjection = projection
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                AppLogger.w("ScreenCapture", "MediaProjection stopped by system")
                 stopCaptureInternal()
                 HostSessionController.stopAllSharingAndListening(
                     LocaleHelper.getString(this@ScreenCaptureService, R.string.host_status_stopped_system)
@@ -165,6 +169,7 @@ class ScreenCaptureService : Service() {
         val (w, h, dpi) = computeCaptureDimensions()
         captureWidth = w
         captureHeight = h
+        AppLogger.i("ScreenCapture", "Configuring H.264 hardware encoder ${w}x${h} @ ${dpi}dpi")
 
         val baseFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(
@@ -194,7 +199,10 @@ class ScreenCaptureService : Service() {
             true
         }.getOrDefault(false)
         if (!configuredBaseline) {
+            AppLogger.w("ScreenCapture", "AVC Baseline profile rejected; falling back to default H.264 profile")
             codec.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } else {
+            AppLogger.i("ScreenCapture", "H.264 encoder configured with Baseline L4 profile (${codec.name})")
         }
         val surface = codec.createInputSurface()
         codec.start()
@@ -237,6 +245,7 @@ class ScreenCaptureService : Service() {
 
                         if (isCodecConfig) {
                             cachedSpsPps = raw
+                            AppLogger.i("ScreenCapture", "Cached H.264 SPS/PPS codec config (${raw.size} bytes)")
                         } else {
                             val payload = if (isKeyFrame && cachedSpsPps != null) {
                                 val csd = cachedSpsPps!!
@@ -297,7 +306,10 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopCaptureInternal() {
-        running.set(false)
+        val wasRunning = running.getAndSet(false)
+        if (wasRunning) {
+            AppLogger.i("ScreenCapture", "Stopping capture pipeline")
+        }
         drainThread?.interrupt()
         drainThread = null
         runCatching { virtualDisplay?.release() }

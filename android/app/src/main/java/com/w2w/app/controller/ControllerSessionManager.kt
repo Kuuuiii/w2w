@@ -5,6 +5,7 @@ import android.view.Surface
 import androidx.annotation.StringRes
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.log.AppLogger
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.DiscoveredPeer
 import com.w2w.app.network.LocalNetworkProfile
@@ -92,6 +93,7 @@ class ControllerSessionManager(
     }
 
     fun connectToPeer(peer: DiscoveredPeer, localProfile: LocalNetworkProfile) {
+        AppLogger.i("Controller", "Connecting to discovered peer '${peer.deviceName}' (${peer.primaryIp}:${peer.signalPort})")
         val candidates = buildList {
             peer.overlayIps.forEach { ip ->
                 add(W2wProtocol.IceCandidateInfo(ip = ip, port = peer.signalPort, kind = "overlay"))
@@ -114,8 +116,33 @@ class ControllerSessionManager(
         )
     }
 
+    fun connectDirectAddress(
+        host: String,
+        port: Int,
+        kind: String,
+        localProfile: LocalNetworkProfile
+    ) {
+        val displayEndpoint = P2pTransport.formatEndpoint(host, port)
+        val sas = W2wProtocol.deriveSas4(localDeviceName, displayEndpoint, System.currentTimeMillis().toString())
+        AppLogger.i("Controller", "Connecting direct target $displayEndpoint (kind=$kind, sas=$sas)")
+        val candidate = W2wProtocol.IceCandidateInfo(
+            ip = host,
+            port = port,
+            kind = kind,
+            transport = "tcp"
+        )
+        connectInternal(
+            remoteName = displayEndpoint,
+            remotePlatform = "direct",
+            candidates = listOf(candidate),
+            sasCode = sas,
+            localProfile = localProfile
+        )
+    }
+
     fun connectWithOfflineCode(code: String, localProfile: LocalNetworkProfile) {
         val signal = runCatching { W2wProtocol.decodeOfflineCode(code) }.getOrElse { err ->
+            AppLogger.w("Controller", "Offline code parse failed: ${err.message}")
             _snapshot.value = ControllerSessionSnapshot(
                 state = ControllerConnState.DISCONNECTED,
                 statusText = s(R.string.ctrl_status_code_parse_failed),
@@ -130,6 +157,10 @@ class ControllerSessionManager(
             return
         }
         val sas = W2wProtocol.deriveSas4(signal.sessionId, signal.sasNonce)
+        AppLogger.i(
+            "Controller",
+            "Decoded offline code for '${signal.deviceName}' (${signal.platform}), ${signal.sdpMin.candidates.size} candidates, sas=$sas"
+        )
         connectInternal(
             remoteName = signal.deviceName,
             remotePlatform = signal.platform,
@@ -158,6 +189,7 @@ class ControllerSessionManager(
         scope.launch {
             val result = P2pTransport.connectToTarget(candidates, localProfile, context = appContext)
             result.onFailure { err ->
+                AppLogger.e("Controller", "Connection to '$remoteName' failed: ${err.message}")
                 val diag = (err as? P2pDiagnosticException)?.diagnostic ?: DiagnosticTriplet(
                     localNet = localProfile.summaryLabel,
                     remoteNet = remoteName,
@@ -174,6 +206,7 @@ class ControllerSessionManager(
                 )
             }.onSuccess { session ->
                 activeSession = session
+                AppLogger.i("Controller", "TCP connected to ${session.remoteAddress} [${session.channelKind.wireName}]; awaiting host approval (SAS=$sasCode)")
                 _snapshot.value = ControllerSessionSnapshot(
                     state = ControllerConnState.AWAITING_HOST_APPROVAL,
                     remoteName = remoteName,
@@ -196,6 +229,7 @@ class ControllerSessionManager(
                     },
                     onDisconnected = { reason ->
                         if (activeSession === session) {
+                            AppLogger.w("Controller", "Session with '$remoteName' disconnected: $reason")
                             _snapshot.value = _snapshot.value.copy(
                                 state = ControllerConnState.DISCONNECTED,
                                 statusText = s(R.string.ctrl_status_session_ended, reason)
@@ -220,6 +254,7 @@ class ControllerSessionManager(
         when (message) {
             is ControlMessage.AuthDecision -> {
                 if (message.accepted) {
+                    AppLogger.i("Controller", "Host approved session (SAS=${_snapshot.value.sasCode})")
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.CONNECTED,
                         statusText = s(R.string.ctrl_status_connected, _snapshot.value.sasCode),
@@ -227,6 +262,7 @@ class ControllerSessionManager(
                     )
                 } else {
                     val reason = message.reason ?: s(R.string.ctrl_status_rejected_default)
+                    AppLogger.w("Controller", "Host rejected session: $reason")
                     disconnect("host_rejected")
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.DISCONNECTED,
@@ -243,6 +279,7 @@ class ControllerSessionManager(
             }
 
             is ControlMessage.Disconnect -> {
+                AppLogger.i("Controller", "Received remote Disconnect: ${message.reason}")
                 disconnect("remote_disconnect")
                 _snapshot.value = _snapshot.value.copy(
                     state = ControllerConnState.DISCONNECTED,
@@ -320,6 +357,9 @@ class ControllerSessionManager(
 
     fun disconnect(reason: String = "controller_disconnected") {
         val session = activeSession
+        if (session != null) {
+            AppLogger.i("Controller", "Disconnecting session (${session.remoteAddress}): $reason")
+        }
         activeSession = null
         sessionJobs?.first?.cancel()
         sessionJobs?.second?.cancel()
