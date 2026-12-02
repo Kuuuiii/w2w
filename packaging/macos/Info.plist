@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>w2w Remote Desktop</string>
+  <key>CFBundleExecutable</key>
+  <string>w2w-desktop</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.w2w.desktop</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>w2w</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1.0.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.3</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright (c) 2026 w2w Contributors. Dual-licensed under MIT OR Apache-2.0.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>w2w requires Screen Recording permission only when you explicitly start hosting a remote session and physically confirm the incoming SAS verification code. No background or unattended screen capture is ever performed.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>w2w uses the local network (UDP 47820) to automatically discover your other w2w devices on the same LAN and establish direct peer-to-peer connections without any cloud server.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>w2w requires Accessibility permission only when you explicitly accept an incoming remote assistance session so remote mouse and keyboard events can be injected on this Mac.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>w2w may use Accessibility and system input APIs while an explicitly authorized remote session is active.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_w2w._udp</string>
+  </array>
+</dict>
+</plist>

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=w2w Remote Desktop
+Name[zh_CN]=w2w 远程桌面
+GenericName=P2P Remote Desktop
+GenericName[zh_CN]=纯 P2P 跨平台远程桌面
+Comment=Open-source, zero-relay, zero-login P2P remote desktop across Windows, macOS, Linux, and Android
+Comment[zh_CN]=开源、免费、免登录、官方零中转的四端 P2P 远程桌面
+Exec=w2w-desktop %u
+Icon=w2w
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+Keywords=remote;desktop;p2p;webrtc;screen;share;w2w;
+StartupNotify=true
+StartupWMClass=w2w-desktop

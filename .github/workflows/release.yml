@@ -1,0 +1,431 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Preflight & Hygiene Gate
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: resolve
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "[ERROR] Invalid release tag format: ${TAG} (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "[OK] Release tag resolved: ${TAG}"
+
+      - name: Run hardcoded path, privacy & Info.plist checks
+        run: python3 packaging/check-hygiene.py --repo-root .
+
+      - name: Validate packaging scripts syntax
+        run: |
+          bash -n packaging/linux/install.sh
+          bash -n packaging/macos/package-macos.sh
+          bash -n packaging/macos/build-dmg.sh
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: preflight
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binaries
+        run: cargo build --release -p w2w-desktop -p w2w-netcheck
+
+      - name: Package w2w-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          $stage = Join-Path "dist" "win-stage"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/release/w2w-desktop.exe" $stage -Force
+          Copy-Item "target/release/w2w-netcheck.exe" $stage -Force
+          Copy-Item "README.md" $stage -Force
+          Copy-Item "LICENSE-MIT" $stage -Force
+          Copy-Item "LICENSE-APACHE" $stage -Force
+
+          python packaging/check-hygiene.py --repo-root . --scan-dir $stage
+
+          $zipPath = "dist/w2w-$env:RELEASE_TAG-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Path $stage -Recurse -Force
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/w2w-${{ needs.preflight.outputs.tag }}-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            nasm \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxtst-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgtk-3-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux release binaries
+        run: cargo build --release -p w2w-desktop -p w2w-netcheck
+
+      - name: Package w2w-${{ needs.preflight.outputs.tag }}-linux-x86_64.tar.gz
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          STAGE_DIR="dist/w2w-${RELEASE_TAG}-linux-x86_64"
+          mkdir -p "${STAGE_DIR}"
+          install -m 0755 target/release/w2w-desktop "${STAGE_DIR}/w2w-desktop"
+          install -m 0755 target/release/w2w-netcheck "${STAGE_DIR}/w2w-netcheck"
+          install -m 0644 packaging/linux/w2w.desktop "${STAGE_DIR}/w2w.desktop"
+          install -m 0755 packaging/linux/install.sh "${STAGE_DIR}/install.sh"
+          install -m 0644 README.md "${STAGE_DIR}/README.md"
+          install -m 0644 LICENSE-MIT "${STAGE_DIR}/LICENSE-MIT"
+          install -m 0644 LICENSE-APACHE "${STAGE_DIR}/LICENSE-APACHE"
+
+          python3 packaging/check-hygiene.py --repo-root . --scan-dir "${STAGE_DIR}"
+
+          tar -C dist -czf "dist/w2w-${RELEASE_TAG}-linux-x86_64.tar.gz" "w2w-${RELEASE_TAG}-linux-x86_64"
+          rm -rf "${STAGE_DIR}"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/w2w-${{ needs.preflight.outputs.tag }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            arch: arm64
+          - os: macos-13
+            target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p w2w-desktop -p w2w-netcheck
+
+      - name: Assemble w2w.app, .tar.gz, and .dmg
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          chmod +x packaging/macos/package-macos.sh
+          bash packaging/macos/package-macos.sh \
+            --version "${RELEASE_TAG}" \
+            --arch "${{ matrix.arch }}" \
+            --bin-dir "target/${{ matrix.target }}/release" \
+            --out-dir "dist"
+
+          python3 packaging/check-hygiene.py --repo-root . --scan-dir "dist"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            dist/w2w-${{ needs.preflight.outputs.tag }}-macos-${{ matrix.arch }}.dmg
+            dist/w2w-${{ needs.preflight.outputs.tag }}-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (universal APK)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Configure Android NDK & Build-Tools
+        shell: bash
+        run: |
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [[ -z "${NDK_PATH}" && -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk" ]]; then
+            NDK_PATH="$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [[ -z "${NDK_PATH}" || ! -d "${NDK_PATH}" ]]; then
+            echo "[ERROR] Android NDK not found." >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
+
+          BUILD_TOOLS_DIR=""
+          if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/build-tools" ]]; then
+            BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          if [[ -n "${BUILD_TOOLS_DIR}" ]]; then
+            echo "${BUILD_TOOLS_DIR}" >> "${GITHUB_PATH}"
+          fi
+
+      - name: Build native libw2w_core.so (arm64-v8a + armeabi-v7a)
+        shell: bash
+        run: |
+          mkdir -p android/app/src/main/jniLibs
+          EXTRA_ARGS=()
+          if [[ -f crates/w2w-core/Cargo.toml ]] && grep -Eq '^\s*jni\s*=' crates/w2w-core/Cargo.toml; then
+            EXTRA_ARGS+=(--features jni)
+          fi
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o android/app/src/main/jniLibs \
+            build --release -p w2w-core "${EXTRA_ARGS[@]}"
+
+      - name: Build Android APK
+        working-directory: android
+        shell: bash
+        run: |
+          if [[ -f ./gradlew ]]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          ${GRADLE_CMD} assembleRelease --no-daemon
+
+      - name: Align & Sign Android Universal APK
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist
+          RAW_APK=""
+          for candidate in \
+            android/app/build/outputs/apk/release/app-release.apk \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk; do
+            if [[ -f "${candidate}" ]]; then
+              RAW_APK="${candidate}"
+              break
+            fi
+          done
+          if [[ -z "${RAW_APK}" ]]; then
+            echo "[ERROR] Release APK not found in android/app/build/outputs/apk/release/" >&2
+            exit 1
+          fi
+
+          ALIGNED_APK="${RUNNER_TEMP}/w2w-aligned.apk"
+          FINAL_APK="dist/w2w-${RELEASE_TAG}-android-universal.apk"
+
+          if command -v zipalign >/dev/null 2>&1; then
+            zipalign -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
+          else
+            cp "${RAW_APK}" "${ALIGNED_APK}"
+          fi
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+
+            apksigner sign \
+              --ks "${KEYSTORE_FILE}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "${FINAL_APK}" \
+              "${ALIGNED_APK}"
+            apksigner verify --verbose "${FINAL_APK}"
+            echo "[OK] Signed and verified ${FINAL_APK}"
+          else
+            cp "${ALIGNED_APK}" "${FINAL_APK}"
+            echo "[WARN] ANDROID_KEYSTORE_BASE64 not configured; packaged unsigned/aligned release APK."
+          fi
+
+          python3 packaging/check-hygiene.py --repo-root . --scan-dir "dist"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-universal
+          path: dist/w2w-${{ needs.preflight.outputs.tag }}-android-universal.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums & GitHub Release
+    needs:
+      - preflight
+      - build-windows
+      - build-linux
+      - build-macos
+      - build-android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Run final privacy & forbidden file gate on release-assets
+        run: python3 packaging/check-hygiene.py --repo-root . --scan-dir release-assets
+
+      - name: Generate SHA256SUMS.txt and RELEASE_NOTES.md
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          cd release-assets
+          LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat > RELEASE_NOTES.md <<EOF
+          # w2w ${RELEASE_TAG}
+
+          > Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, and Android (full 4x4 host and controller support).
+
+          ## Release Artifacts
+
+          - **Windows (x86_64)**: \`w2w-${RELEASE_TAG}-windows-x86_64.zip\` (\`w2w-desktop.exe\`, \`w2w-netcheck.exe\`, README, licenses)
+          - **Linux (x86_64)**: \`w2w-${RELEASE_TAG}-linux-x86_64.tar.gz\` (\`w2w-desktop\`, \`w2w-netcheck\`, \`w2w.desktop\`, \`install.sh\`)
+          - **macOS (Apple Silicon / Intel)**: \`w2w-${RELEASE_TAG}-macos-arm64.dmg\` / \`.tar.gz\` and \`w2w-${RELEASE_TAG}-macos-x86_64.dmg\` / \`.tar.gz\`
+          - **Android (Universal)**: \`w2w-${RELEASE_TAG}-android-universal.apk\` (includes \`arm64-v8a\` and \`armeabi-v7a\` \`libw2w_core.so\`)
+          - **Checksums**: \`SHA256SUMS.txt\`
+
+          ## Verify Integrity (SHA-256)
+
+          \`\`\`bash
+          # Linux
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          # macOS
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+
+          ## Security Architecture
+
+          - **End-to-End Encrypted**: All media and input streams run directly over WebRTC DTLS-SRTP between peers.
+          - **On-Demand Listening**: Host endpoints do not listen by default; ephemeral UDP sockets are created only when hosting and closed on disconnect.
+          - **Explicit Confirmation & SAS Verification**: Incoming sessions require manual host approval and 4-digit SAS verification.
+          - **Active Session Indicator**: Always-visible desktop sharing bar and Android foreground service notification with one-click disconnect.
+          EOF
+
+      - name: Upload consolidated release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: w2w-${{ needs.preflight.outputs.tag }}-all-platforms
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: w2w ${{ needs.preflight.outputs.tag }}
+          body_path: release-assets/RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ contains(needs.preflight.outputs.tag, '-') }}
+          files: |
+            release-assets/*.zip
+            release-assets/*.tar.gz
+            release-assets/*.dmg
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt
