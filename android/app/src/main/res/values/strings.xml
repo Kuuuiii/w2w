@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">w2w 远程协助</string>
+    <string name="accessibility_service_label">w2w 远程触控协助</string>
+    <string name="accessibility_service_description">仅在您本机手动开启协助并核对 4 位安全码点击「允许」后，执行远端传入的点击、滑动与系统导航指令；断开共享后立即失效。</string>
+    <string name="notification_channel_sharing_name">屏幕共享状态</string>
+    <string name="notification_channel_sharing_desc">屏幕共享期间常驻显示，可一键停止共享。</string>
+</resources>

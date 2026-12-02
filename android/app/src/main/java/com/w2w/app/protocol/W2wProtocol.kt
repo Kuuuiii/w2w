@@ -1,0 +1,719 @@
+package com.w2w.app.protocol
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.zip.DataFormatException
+import java.util.zip.Deflater
+import java.util.zip.Inflater
+
+/**
+ * w2w 跨四端（Windows / macOS / Linux / Android）统一协议实现。
+ * 与 crates/w2w-proto 保持 100% 字节级互通。
+ */
+object W2wProtocol {
+    const val PROTOCOL_VERSION: Int = 1
+    const val UDP_DISCOVERY_PORT: Int = 47820
+    const val LAN_MULTICAST_ADDR_V4: String = "239.255.47.82"
+    const val DEFAULT_SIGNAL_PORT: Int = 47821
+    const val OFFLINE_CODE_PREFIX: String = "w2w1:"
+
+    val MEDIA_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), '2'.code.toByte())
+    val MEDIA_CHUNK_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), 'C'.code.toByte())
+    val CONTROL_STREAM_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), 'K'.code.toByte())
+
+    const val MEDIA_HEADER_SIZE: Int = 24
+    const val MEDIA_CHUNK_HEADER_SIZE: Int = 12
+    const val MAX_MEDIA_PAYLOAD_BYTES: Int = 32 * 1024 * 1024
+    const val MAX_CONTROL_PAYLOAD_BYTES: Int = 256 * 1024
+    const val MAX_INFLATED_SIGNAL_BYTES: Int = 256 * 1024
+
+    const val CODEC_H264: Int = 1
+    const val CODEC_JPEG: Int = 2
+    const val CODEC_RGBA: Int = 3
+
+    const val FLAG_KEYFRAME: Int = 0x01
+
+    const val PLATFORM_ANDROID: String = "android"
+    const val PLATFORM_WINDOWS: String = "windows"
+    const val PLATFORM_LINUX: String = "linux"
+    const val PLATFORM_MACOS: String = "macos"
+
+    // 键盘修饰键掩码，与 crates/w2w-proto/src/control.rs 完全一致
+    const val MOD_SHIFT: Int = 0x01
+    const val MOD_CTRL: Int = 0x02
+    const val MOD_ALT: Int = 0x04
+    const val MOD_META: Int = 0x08
+
+    // 鼠标按键编号，与 crates/w2w-proto/src/control.rs 完全一致
+    const val BUTTON_LEFT: Int = 0
+    const val BUTTON_RIGHT: Int = 1
+    const val BUTTON_MIDDLE: Int = 2
+
+    private val secureRandom = SecureRandom()
+
+    fun randomHex(byteCount: Int): String {
+        val bytes = ByteArray(byteCount)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 与 crates/w2w-proto::compute_sas_code 完全一致的顺序无关 4 位 SAS 校验码派生：
+     * SHA-256("w2w-sas-v1:" + min(a, b) + ":" + max(a, b)) 取前 4 字节大端 u32 % 10_000。
+     */
+    fun computeSasCode(nonceA: String, nonceB: String): String {
+        val (first, second) = if (nonceA <= nonceB) nonceA to nonceB else nonceB to nonceA
+        W2wNative.deriveSas4OrNull("$first:$second")?.let { return it }
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("w2w-sas-v1:".toByteArray(StandardCharsets.UTF_8))
+        md.update(first.toByteArray(StandardCharsets.UTF_8))
+        md.update(":".toByteArray(StandardCharsets.UTF_8))
+        md.update(second.toByteArray(StandardCharsets.UTF_8))
+        val digest = md.digest()
+        val value = ((digest[0].toInt() and 0xFF) shl 24) or
+            ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or
+            (digest[3].toInt() and 0xFF)
+        val positive = value.toLong() and 0xFFFFFFFFL
+        return "%04d".format(positive % 10_000L)
+    }
+
+    fun deriveSas4(vararg parts: String): String {
+        return when (parts.size) {
+            0 -> randomSas4()
+            1 -> computeSasCode(parts[0], "")
+            2 -> computeSasCode(parts[0], parts[1])
+            else -> computeSasCode(parts.first(), parts.drop(1).joinToString("|"))
+        }
+    }
+
+    fun randomSas4(): String = "%04d".format(secureRandom.nextInt(10_000))
+
+    // -------------------------------------------------------------------------
+    // L1: LAN UDP 47820 JSON 发现信标（与 w2w-proto::LanBeacon 严格一致）
+    // -------------------------------------------------------------------------
+
+    data class LanBeacon(
+        val v: Int = PROTOCOL_VERSION,
+        val deviceId: String,
+        val deviceName: String,
+        val platform: String = PLATFORM_ANDROID,
+        val signalPort: Int,
+        val hostReady: Boolean,
+        val overlayIps: List<String> = emptyList(),
+        val pubkeyFp: String? = null
+    ) {
+        fun toJsonString(): String {
+            val obj = JSONObject()
+            obj.put("v", v)
+            obj.put("device_id", deviceId)
+            obj.put("device_name", deviceName)
+            obj.put("platform", platform)
+            obj.put("signal_port", signalPort)
+            obj.put("host_ready", hostReady)
+            val arr = JSONArray()
+            overlayIps.forEach { arr.put(it) }
+            obj.put("overlay_ips", arr)
+            if (!pubkeyFp.isNullOrBlank()) {
+                obj.put("pubkey_fp", pubkeyFp)
+            }
+            return obj.toString()
+        }
+
+        companion object {
+            fun fromJsonString(raw: String): LanBeacon {
+                val obj = JSONObject(raw)
+                val port = when {
+                    obj.has("signal_port") -> obj.optInt("signal_port", DEFAULT_SIGNAL_PORT)
+                    obj.has("listen_port") -> obj.optInt("listen_port", DEFAULT_SIGNAL_PORT)
+                    else -> DEFAULT_SIGNAL_PORT
+                }
+                val overlayList = mutableListOf<String>()
+                val arr = obj.optJSONArray("overlay_ips")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val ip = arr.optString(i, "").trim()
+                        if (ip.isNotEmpty()) overlayList.add(ip)
+                    }
+                }
+                val fp = if (obj.has("pubkey_fp") && !obj.isNull("pubkey_fp")) {
+                    obj.optString("pubkey_fp").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                return LanBeacon(
+                    v = obj.optInt("v", PROTOCOL_VERSION),
+                    deviceId = obj.getString("device_id"),
+                    deviceName = obj.optString("device_name", "Unknown Device"),
+                    platform = obj.optString("platform", "unknown"),
+                    signalPort = port,
+                    hostReady = obj.optBoolean("host_ready", false),
+                    overlayIps = overlayList,
+                    pubkeyFp = fp
+                )
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // L2: 离线紧凑连接码 w2w1:<base64url(deflate(json))>
+    // 严格兼容 w2w-proto::CompactSignal (sdp_or_offer) 与结构化候选地址
+    // -------------------------------------------------------------------------
+
+    data class IceCandidateInfo(
+        val ip: String,
+        val port: Int,
+        val kind: String = "lan",
+        val transport: String = "tcp"
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("ip", ip)
+            put("port", port)
+            put("kind", kind)
+            put("transport", transport)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): IceCandidateInfo = IceCandidateInfo(
+                ip = obj.getString("ip"),
+                port = obj.getInt("port"),
+                kind = obj.optString("kind", "lan"),
+                transport = obj.optString("transport", "tcp")
+            )
+        }
+    }
+
+    data class SdpMin(
+        val iceUfrag: String,
+        val icePwd: String,
+        val dtlsFingerprint: String,
+        val candidates: List<IceCandidateInfo>
+    ) {
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("ice_ufrag", iceUfrag)
+            put("ice_pwd", icePwd)
+            put("dtls_fingerprint", dtlsFingerprint)
+            val arr = JSONArray()
+            candidates.forEach { arr.put(it.toJson()) }
+            put("candidates", arr)
+        }
+
+        companion object {
+            fun fromJson(obj: JSONObject): SdpMin {
+                val list = mutableListOf<IceCandidateInfo>()
+                val arr = obj.optJSONArray("candidates")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { list.add(IceCandidateInfo.fromJson(it)) }
+                    }
+                }
+                return SdpMin(
+                    iceUfrag = obj.optString("ice_ufrag", ""),
+                    icePwd = obj.optString("ice_pwd", ""),
+                    dtlsFingerprint = obj.optString("dtls_fingerprint", ""),
+                    candidates = list
+                )
+            }
+
+            /**
+             * 解析 Rust str0m 标准 SDP 文本里的 `a=candidate:` 行，提取 IP 与端口候选。
+             */
+            fun parseFromSdpOrJson(raw: String): SdpMin {
+                val trimmed = raw.trim()
+                if (trimmed.startsWith("{")) {
+                    runCatching { return fromJson(JSONObject(trimmed)) }
+                }
+                val candidates = mutableListOf<IceCandidateInfo>()
+                var ufrag = ""
+                var pwd = ""
+                var fp = ""
+                trimmed.lineSequence().forEach { line ->
+                    val l = line.trim()
+                    when {
+                        l.startsWith("a=ice-ufrag:") -> ufrag = l.removePrefix("a=ice-ufrag:").trim()
+                        l.startsWith("a=ice-pwd:") -> pwd = l.removePrefix("a=ice-pwd:").trim()
+                        l.startsWith("a=fingerprint:") -> fp = l.removePrefix("a=fingerprint:").trim()
+                        l.startsWith("a=candidate:") -> {
+                            // RFC 8445: a=candidate:<foundation> <component> <proto> <prio> <ip> <port> typ <type> ...
+                            val parts = l.removePrefix("a=candidate:").trim().split(Regex("\\s+"))
+                            if (parts.size >= 6) {
+                                val proto = parts[2].lowercase()
+                                val ip = parts[4]
+                                val port = parts[5].toIntOrNull()
+                                if (port != null && port in 1..65535) {
+                                    val kind = when {
+                                        ip.startsWith("100.") || ip.startsWith("fd7a:115c:a1e0:") -> "overlay"
+                                        ip.contains(':') -> "ipv6"
+                                        else -> "lan"
+                                    }
+                                    candidates.add(IceCandidateInfo(ip, port, kind, proto))
+                                }
+                            }
+                        }
+                    }
+                }
+                return SdpMin(ufrag, pwd, fp, candidates)
+            }
+        }
+    }
+
+    data class CompactSignal(
+        val v: Int = PROTOCOL_VERSION,
+        val role: String, // "offer" | "answer"
+        val sessionId: String,
+        val deviceName: String,
+        val platform: String = PLATFORM_ANDROID,
+        val sasNonce: String,
+        val sdpMin: SdpMin,
+        val rawSdpOrOffer: String? = null
+    ) {
+        fun toJsonString(): String {
+            val sdpString = rawSdpOrOffer ?: sdpMin.toJson().toString()
+            return JSONObject().apply {
+                put("v", v)
+                put("role", role)
+                put("session_id", sessionId)
+                put("device_name", deviceName)
+                put("platform", platform)
+                put("sas_nonce", sasNonce)
+                put("sdp_or_offer", sdpString)
+            }.toString()
+        }
+
+        companion object {
+            fun fromJsonString(raw: String): CompactSignal {
+                val obj = JSONObject(raw)
+                val sdpText = if (obj.has("sdp_or_offer") && !obj.isNull("sdp_or_offer")) {
+                    obj.getString("sdp_or_offer")
+                } else {
+                    null
+                }
+                val parsedSdpMin = when {
+                    obj.has("sdp_min") && !obj.isNull("sdp_min") ->
+                        SdpMin.fromJson(obj.getJSONObject("sdp_min"))
+                    sdpText != null ->
+                        SdpMin.parseFromSdpOrJson(sdpText)
+                    else ->
+                        SdpMin("", "", "", emptyList())
+                }
+                return CompactSignal(
+                    v = obj.optInt("v", PROTOCOL_VERSION),
+                    role = obj.optString("role", "offer"),
+                    sessionId = obj.getString("session_id"),
+                    deviceName = obj.optString("device_name", "w2w-peer"),
+                    platform = obj.optString("platform", "unknown"),
+                    sasNonce = obj.optString("sas_nonce", ""),
+                    sdpMin = parsedSdpMin,
+                    rawSdpOrOffer = sdpText
+                )
+            }
+        }
+    }
+
+    fun encodeOfflineCode(signal: CompactSignal): String {
+        val json = signal.toJsonString()
+        W2wNative.encodeOfflineCodeOrNull(json)?.let { return it }
+        val compressed = deflateRaw(json.toByteArray(StandardCharsets.UTF_8))
+        val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(compressed)
+        return OFFLINE_CODE_PREFIX + b64
+    }
+
+    fun decodeOfflineCode(code: String): CompactSignal {
+        val trimmed = code.trim().replace("\n", "").replace("\r", "").replace(" ", "")
+        require(trimmed.startsWith(OFFLINE_CODE_PREFIX)) {
+            "连接码格式无效，必须以 $OFFLINE_CODE_PREFIX 开头"
+        }
+        W2wNative.decodeOfflineCodeOrNull(trimmed)?.let { json ->
+            return CompactSignal.fromJsonString(json)
+        }
+        val payload = trimmed.removePrefix(OFFLINE_CODE_PREFIX)
+        val compressed = Base64.getUrlDecoder().decode(payload)
+        val jsonBytes = inflateAuto(compressed)
+        val json = String(jsonBytes, StandardCharsets.UTF_8)
+        return CompactSignal.fromJsonString(json)
+    }
+
+    private fun deflateRaw(input: ByteArray): ByteArray {
+        val deflater = Deflater(Deflater.BEST_COMPRESSION, true)
+        return try {
+            deflater.setInput(input)
+            deflater.finish()
+            val out = ByteArrayOutputStream(input.size)
+            val buffer = ByteArray(1024)
+            while (!deflater.finished()) {
+                val count = deflater.deflate(buffer)
+                if (count <= 0) break
+                out.write(buffer, 0, count)
+            }
+            out.toByteArray()
+        } finally {
+            deflater.end()
+        }
+    }
+
+    private fun inflateAuto(compressed: ByteArray): ByteArray {
+        return try {
+            inflateWithMode(compressed, nowrap = true)
+        } catch (_: DataFormatException) {
+            inflateWithMode(compressed, nowrap = false)
+        }
+    }
+
+    private fun inflateWithMode(compressed: ByteArray, nowrap: Boolean): ByteArray {
+        val inflater = Inflater(nowrap)
+        return try {
+            inflater.setInput(compressed)
+            val out = ByteArrayOutputStream(compressed.size * 2)
+            val buffer = ByteArray(1024)
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buffer)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                } else {
+                    out.write(buffer, 0, count)
+                    if (out.size() > MAX_INFLATED_SIGNAL_BYTES) {
+                        throw IllegalArgumentException("Offline signal payload exceeds limit")
+                    }
+                }
+            }
+            val result = out.toByteArray()
+            if (result.isEmpty()) throw DataFormatException("Empty inflated payload")
+            result
+        } finally {
+            inflater.end()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 媒体帧大端头 (24 字节) 与分片头 (12 字节 "WC")
+    // -------------------------------------------------------------------------
+
+    data class MediaFrameHeader(
+        val codec: Int,
+        val flags: Int,
+        val width: Int,
+        val height: Int,
+        val seq: Long,
+        val timestampMs: Long,
+        val payloadLen: Int
+    ) {
+        val isKeyframe: Boolean get() = (flags and FLAG_KEYFRAME) != 0
+
+        fun encode(): ByteArray {
+            require(width in 0..0xFFFF) { "width out of u16 range: $width" }
+            require(height in 0..0xFFFF) { "height out of u16 range: $height" }
+            require(payloadLen in 0..MAX_MEDIA_PAYLOAD_BYTES) {
+                "payloadLen out of range: $payloadLen"
+            }
+            val buf = ByteBuffer.allocate(MEDIA_HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
+            buf.put(MEDIA_MAGIC[0])
+            buf.put(MEDIA_MAGIC[1])
+            buf.put(codec.toByte())
+            buf.put(flags.toByte())
+            buf.putShort(width.toShort())
+            buf.putShort(height.toShort())
+            buf.putInt((seq and 0xFFFFFFFFL).toInt())
+            buf.putLong(timestampMs)
+            buf.putInt(payloadLen)
+            return buf.array()
+        }
+
+        companion object {
+            fun decode(bytes: ByteArray, offset: Int = 0): MediaFrameHeader {
+                require(bytes.size - offset >= MEDIA_HEADER_SIZE) {
+                    "MediaFrameHeader requires $MEDIA_HEADER_SIZE bytes"
+                }
+                require(bytes[offset] == MEDIA_MAGIC[0] && bytes[offset + 1] == MEDIA_MAGIC[1]) {
+                    "Invalid media frame magic"
+                }
+                val buf = ByteBuffer.wrap(bytes, offset + 2, MEDIA_HEADER_SIZE - 2)
+                    .order(ByteOrder.BIG_ENDIAN)
+                val codec = buf.get().toInt() and 0xFF
+                val flags = buf.get().toInt() and 0xFF
+                val width = buf.short.toInt() and 0xFFFF
+                val height = buf.short.toInt() and 0xFFFF
+                val seq = buf.int.toLong() and 0xFFFFFFFFL
+                val timestampMs = buf.long
+                val payloadLen = buf.int
+                require(payloadLen in 0..MAX_MEDIA_PAYLOAD_BYTES) {
+                    "Invalid media payload length: $payloadLen"
+                }
+                return MediaFrameHeader(
+                    codec = codec,
+                    flags = flags,
+                    width = width,
+                    height = height,
+                    seq = seq,
+                    timestampMs = timestampMs,
+                    payloadLen = payloadLen
+                )
+            }
+        }
+    }
+
+    data class MediaFrame(
+        val header: MediaFrameHeader,
+        val payload: ByteArray
+    ) {
+        fun encode(): ByteArray {
+            val headerBytes = header.copy(payloadLen = payload.size).encode()
+            val out = ByteArray(MEDIA_HEADER_SIZE + payload.size)
+            System.arraycopy(headerBytes, 0, out, 0, MEDIA_HEADER_SIZE)
+            System.arraycopy(payload, 0, out, MEDIA_HEADER_SIZE, payload.size)
+            return out
+        }
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is MediaFrame) return false
+            return header == other.header && payload.contentEquals(other.payload)
+        }
+
+        override fun hashCode(): Int = 31 * header.hashCode() + payload.contentHashCode()
+
+        companion object {
+            fun decode(bytes: ByteArray): MediaFrame {
+                val header = MediaFrameHeader.decode(bytes, 0)
+                require(bytes.size >= MEDIA_HEADER_SIZE + header.payloadLen) {
+                    "Truncated media frame payload"
+                }
+                val payload = bytes.copyOfRange(
+                    MEDIA_HEADER_SIZE,
+                    MEDIA_HEADER_SIZE + header.payloadLen
+                )
+                return MediaFrame(header, payload)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 控制通道消息 (JSON, 与 crates/w2w-proto/src/control.rs 严格对齐)
+    // -------------------------------------------------------------------------
+
+    enum class PointerAction(val wireName: String) {
+        MOVE("move"),
+        DOWN("down"),
+        UP("up"),
+        SCROLL("scroll");
+
+        companion object {
+            fun fromWire(value: String): PointerAction =
+                entries.firstOrNull { it.wireName.equals(value, ignoreCase = true) } ?: MOVE
+        }
+    }
+
+    enum class NavActionType(val wireName: String) {
+        BACK("back"),
+        HOME("home"),
+        RECENTS("recents"),
+        POWER_DIALOG("power_dialog"),
+        NOTIFICATIONS("notifications");
+
+        companion object {
+            fun fromWire(value: String): NavActionType =
+                entries.firstOrNull { it.wireName.equals(value, ignoreCase = true) } ?: BACK
+        }
+    }
+
+    sealed class ControlMessage {
+        abstract fun toJsonString(): String
+
+        data class AuthRequest(
+            val controllerName: String,
+            val controllerPlatform: String = PLATFORM_ANDROID,
+            val sasCode: String
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "auth_request")
+                put("controller_name", controllerName)
+                put("controller_platform", controllerPlatform)
+                put("sas_code", sasCode)
+            }.toString()
+        }
+
+        data class AuthDecision(
+            val accepted: Boolean,
+            val reason: String? = null
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "auth_decision")
+                put("accepted", accepted)
+                if (reason != null) put("reason", reason)
+            }.toString()
+        }
+
+        data class PointerEvent(
+            val action: PointerAction,
+            val xNorm: Float,
+            val yNorm: Float,
+            val button: Int = BUTTON_LEFT,
+            val deltaY: Float = 0f
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "pointer_event")
+                put("action", action.wireName)
+                put("x_norm", xNorm.coerceIn(0f, 1f).toDouble())
+                put("y_norm", yNorm.coerceIn(0f, 1f).toDouble())
+                put("button", button)
+                put("delta_y", deltaY.toDouble())
+            }.toString()
+        }
+
+        data class KeyEvent(
+            val keyCode: Int,
+            val pressed: Boolean,
+            val modifiers: Int = 0
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "key_event")
+                put("key_code", keyCode)
+                put("pressed", pressed)
+                put("modifiers", modifiers)
+            }.toString()
+        }
+
+        data class AndroidNavAction(
+            val action: NavActionType
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "android_nav_action")
+                put("action", action.wireName)
+            }.toString()
+        }
+
+        data class Ping(
+            val seq: Long,
+            val sentMs: Long
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "ping")
+                put("seq", seq)
+                put("sent_ms", sentMs)
+            }.toString()
+        }
+
+        data class Pong(
+            val seq: Long,
+            val echoedMs: Long
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "pong")
+                put("seq", seq)
+                put("echoed_ms", echoedMs)
+            }.toString()
+        }
+
+        data class Disconnect(
+            val reason: String
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "disconnect")
+                put("reason", reason)
+            }.toString()
+        }
+
+        data class FrameAck(
+            val seq: Long,
+            val receivedMs: Long
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "frame_ack")
+                put("seq", seq)
+                put("received_ms", receivedMs)
+            }.toString()
+        }
+
+        companion object {
+            fun fromJsonString(raw: String): ControlMessage {
+                val obj = JSONObject(raw)
+                return when (val type = obj.getString("type").lowercase()) {
+                    "auth_request" -> AuthRequest(
+                        controllerName = obj.optString("controller_name", "Unknown Controller"),
+                        controllerPlatform = obj.optString("controller_platform", "unknown"),
+                        sasCode = obj.optString("sas_code", "0000")
+                    )
+
+                    "auth_decision" -> {
+                        val reasonVal = if (obj.has("reason") && !obj.isNull("reason")) {
+                            obj.optString("reason")
+                        } else {
+                            null
+                        }
+                        AuthDecision(
+                            accepted = obj.optBoolean("accepted", false),
+                            reason = reasonVal
+                        )
+                    }
+
+                    "pointer_event" -> PointerEvent(
+                        action = PointerAction.fromWire(obj.optString("action", "move")),
+                        xNorm = obj.optDouble("x_norm", 0.0).toFloat().coerceIn(0f, 1f),
+                        yNorm = obj.optDouble("y_norm", 0.0).toFloat().coerceIn(0f, 1f),
+                        button = obj.optInt("button", BUTTON_LEFT),
+                        deltaY = obj.optDouble("delta_y", 0.0).toFloat()
+                    )
+
+                    "key_event" -> KeyEvent(
+                        keyCode = obj.optInt("key_code", 0),
+                        pressed = obj.optBoolean("pressed", false),
+                        modifiers = obj.optInt("modifiers", 0)
+                    )
+
+                    "android_nav_action" -> AndroidNavAction(
+                        action = NavActionType.fromWire(obj.optString("action", "back"))
+                    )
+
+                    "ping" -> Ping(
+                        seq = obj.optLong("seq", 0L),
+                        sentMs = obj.optLong("sent_ms", 0L)
+                    )
+
+                    "pong" -> Pong(
+                        seq = obj.optLong("seq", 0L),
+                        echoedMs = if (obj.has("echoed_ms")) {
+                            obj.optLong("echoed_ms", 0L)
+                        } else {
+                            obj.optLong("sent_ms", 0L)
+                        }
+                    )
+
+                    "disconnect" -> Disconnect(
+                        reason = obj.optString("reason", "peer_disconnected")
+                    )
+
+                    "frame_ack" -> FrameAck(
+                        seq = obj.optLong("seq", 0L),
+                        receivedMs = obj.optLong("received_ms", 0L)
+                    )
+
+                    else -> throw IllegalArgumentException("Unknown ControlMessage type: $type")
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // L3: 结构化失败诊断三元组
+    // -------------------------------------------------------------------------
+
+    enum class DiagnosticSeverity {
+        INFO,
+        WARNING,
+        ERROR
+    }
+
+    data class DiagnosticTriplet(
+        val localNet: String,
+        val remoteNet: String,
+        val failureReason: String,
+        val suggestedAction: String,
+        val severity: DiagnosticSeverity = DiagnosticSeverity.ERROR
+    )
+}
