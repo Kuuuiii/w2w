@@ -279,11 +279,11 @@ jobs:
             echo "[WARN] W2W_KEYSTORE_BASE64 not configured for manual workflow_dispatch; output will be explicitly named *-unsigned.apk."
           fi
 
-      - name: Setup JDK 21
+      - name: Setup JDK 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: Setup Rust toolchain with Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -387,16 +387,69 @@ jobs:
           KEY_ALIAS="${W2W_KEY_ALIAS:-${ANDROID_KEY_ALIAS:-}}"
           KEY_PASS="${W2W_KEY_PASSWORD:-${ANDROID_KEY_PASSWORD:-${KS_PASS}}}"
 
+          # Guard against accidental trailing CR/LF when pasting GitHub Secrets.
+          KS_PASS="${KS_PASS//$'\r'/}"
+          KS_PASS="${KS_PASS%$'\n'}"
+          KEY_ALIAS="${KEY_ALIAS//$'\r'/}"
+          KEY_ALIAS="${KEY_ALIAS%$'\n'}"
+          KEY_PASS="${KEY_PASS//$'\r'/}"
+          KEY_PASS="${KEY_PASS%$'\n'}"
+
           KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
-          trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+          VERIFY_JAVA="${RUNNER_TEMP}/VerifyKeystore.java"
+          trap 'rm -f "${KEYSTORE_FILE}" "${VERIFY_JAVA}"' EXIT
 
           HAS_RELEASE_SIGNING=0
           if [[ -n "${KS_B64}" && -n "${KS_PASS}" && -n "${KEY_ALIAS}" && -n "${KEY_PASS}" ]]; then
-            printf '%s' "${KS_B64}" | base64 --decode > "${KEYSTORE_FILE}"
+            printf '%s' "${KS_B64}" | tr -d '\r\n\t ' | base64 --decode > "${KEYSTORE_FILE}"
             export W2W_KEYSTORE_PATH="${KEYSTORE_FILE}"
             export W2W_KEYSTORE_PASSWORD="${KS_PASS}"
             export W2W_KEY_ALIAS="${KEY_ALIAS}"
             export W2W_KEY_PASSWORD="${KEY_PASS}"
+
+            cat > "${VERIFY_JAVA}" <<'JAVA'
+          import java.io.File;
+          import java.security.KeyStore;
+
+          public class VerifyKeystore {
+            public static void main(String[] args) throws Exception {
+              File ksFile = new File(System.getenv("W2W_KEYSTORE_PATH"));
+              char[] storePass = System.getenv("W2W_KEYSTORE_PASSWORD").toCharArray();
+              String alias = System.getenv("W2W_KEY_ALIAS");
+              char[] keyPass = System.getenv("W2W_KEY_PASSWORD").toCharArray();
+              KeyStore ks = KeyStore.getInstance(ksFile, storePass);
+              System.out.println("[OK] Keystore opened: type=" + ks.getType() + ", entries=" + ks.size());
+              if (!ks.containsAlias(alias)) {
+                System.err.println("[ERROR] Keystore does not contain configured W2W_KEY_ALIAS.");
+                System.exit(2);
+              }
+              try {
+                if (ks.getKey(alias, keyPass) != null) {
+                  System.out.println("[OK] Private key decrypted with W2W_KEY_PASSWORD.");
+                  return;
+                }
+              } catch (Exception firstErr) {
+                try {
+                  if (ks.getKey(alias, storePass) != null) {
+                    System.out.println("USE_STORE_PASS");
+                    return;
+                  }
+                } catch (Exception ignored) {
+                }
+                System.err.println("[ERROR] Failed to decrypt private key (storePassLen=" + storePass.length
+                    + ", keyPassLen=" + keyPass.length + "): " + firstErr.getMessage());
+                System.exit(3);
+              }
+            }
+          }
+          JAVA
+            VERIFY_OUT="$(java "${VERIFY_JAVA}")"
+            echo "${VERIFY_OUT}" | grep -v '^USE_STORE_PASS$' || true
+            if grep -qx 'USE_STORE_PASS' <<< "${VERIFY_OUT}"; then
+              echo "[WARN] PKCS12 keystore decrypts private key with W2W_KEYSTORE_PASSWORD; aligning W2W_KEY_PASSWORD."
+              export W2W_KEY_PASSWORD="${KS_PASS}"
+              KEY_PASS="${KS_PASS}"
+            fi
             HAS_RELEASE_SIGNING=1
           fi
 
