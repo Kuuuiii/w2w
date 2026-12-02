@@ -17,7 +17,7 @@ w2w/
 ├── README.md                    # 项目说明、分级承诺、构建与发版指南
 ├── crates/
 │   ├── w2w-proto/               # 共享数据协议：控制/输入事件、媒体帧头、离线连接码、诊断三元组、安全握手消息
-│   ├── w2w-core/                # 共享 P2P 引擎：多通道枚举(LAN/Overlay/IPv6/STUN)、str0m WebRTC 引擎、离线码带外交换、会话与反诈状态机、C ABI / JNI 导出
+│   ├── w2w-core/                # 共享 P2P 引擎：多通道枚举(LAN/Overlay/IPv6/STUN)、str0m WebRTC 引擎、离线码带外交换、会话确认状态机、C ABI / JNI 导出
 │   ├── w2w-netcheck/            # 阶段 0 网络实测探针（含 10 分钟 2Mbps 稳态流 + 2×20s 静默老化测试）
 │   └── w2w-desktop/             # 桌面三端（Win/macOS/Linux）主控+被控一体应用（wgpu/egui UI + 平台采集/注入/编解码 Trait + 局域网自动发现 + 强制确认弹窗）
 ├── android/                     # Android 原生工程（Kotlin + Jetpack Compose + MediaProjection + MediaCodec + SurfaceView + AccessibilityService + JNI/Core 桥接）
