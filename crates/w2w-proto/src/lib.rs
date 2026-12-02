@@ -7,14 +7,17 @@ pub mod media;
 pub mod signal;
 pub mod types;
 
-pub use control::{AndroidNavButton, ControlMessage, PointerAction};
+pub use control::{
+    AndroidNavButton, ControlMessage, PointerAction, CAP_DISPLAY_INFO, CAP_KEYFRAME_REQUEST,
+    CAP_LOW_LATENCY, LOCAL_CAPABILITIES,
+};
 pub use diagnostics::{
     compute_sas_code, DiagnosticSeverity, DiagnosticTriplet, NatType, NetworkProfile,
 };
 pub use error::ProtoError;
 pub use media::{
     MediaChunk, MediaFrame, MediaFrameHeader, MediaFrameReassembler, VideoCodec,
-    FRAME_FLAG_KEYFRAME, MAX_MEDIA_FRAME_PAYLOAD,
+    FRAME_FLAG_KEYFRAME, FRAME_FLAG_ROTATION_MASK, MAX_MEDIA_FRAME_PAYLOAD,
 };
 pub use signal::{decode_signal, encode_signal, CompactSignal, SignalRole};
 pub use types::{
@@ -159,5 +162,136 @@ mod tests {
         let json = serde_json::to_string(&beacon).unwrap();
         let parsed: LanBeacon = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, beacon);
+    }
+
+    #[test]
+    fn control_auth_v1_backward_compat_defaults_caps_to_zero() {
+        let v1_req = br#"{"type":"auth_request","controller_name":"OldClient","controller_platform":"windows","sas_code":"4829"}"#;
+        let decoded_req = ControlMessage::from_json_bytes(v1_req).unwrap();
+        assert_eq!(
+            decoded_req,
+            ControlMessage::AuthRequest {
+                controller_name: "OldClient".into(),
+                controller_platform: Platform::Windows,
+                sas_code: "4829".into(),
+                caps: 0,
+            }
+        );
+
+        let v1_dec = br#"{"type":"auth_decision","accepted":true}"#;
+        let decoded_dec = ControlMessage::from_json_bytes(v1_dec).unwrap();
+        assert_eq!(
+            decoded_dec,
+            ControlMessage::AuthDecision {
+                accepted: true,
+                reason: None,
+                caps: 0,
+            }
+        );
+
+        // Capability bitmask sanity check
+        assert_eq!(
+            LOCAL_CAPABILITIES,
+            CAP_KEYFRAME_REQUEST | CAP_DISPLAY_INFO | CAP_LOW_LATENCY
+        );
+    }
+
+    #[test]
+    fn control_request_keyframe_and_display_info_roundtrip() {
+        let kf = ControlMessage::RequestKeyframe;
+        let kf_bytes = kf.to_json_bytes().unwrap();
+        assert_eq!(ControlMessage::from_json_bytes(&kf_bytes).unwrap(), kf);
+        assert_eq!(
+            ControlMessage::from_json_tolerant(&kf_bytes).unwrap(),
+            Some(kf)
+        );
+
+        let info = ControlMessage::DisplayInfo {
+            width: 1080,
+            height: 2400,
+            rotation_deg: 90,
+            content_left: 0.05,
+            content_top: 0.1,
+            content_right: 0.95,
+            content_bottom: 0.9,
+        };
+        let info_bytes = info.to_json_bytes().unwrap();
+        assert_eq!(ControlMessage::from_json_bytes(&info_bytes).unwrap(), info);
+        assert_eq!(
+            ControlMessage::from_json_tolerant(&info_bytes).unwrap(),
+            Some(info)
+        );
+
+        // Omitted optional content rect fields default to (0.0, 0.0, 1.0, 1.0)
+        let minimal_info = br#"{"type":"display_info","width":1920,"height":1080,"rotation_deg":0}"#;
+        assert_eq!(
+            ControlMessage::from_json_tolerant(minimal_info).unwrap(),
+            Some(ControlMessage::DisplayInfo {
+                width: 1920,
+                height: 1080,
+                rotation_deg: 0,
+                content_left: 0.0,
+                content_top: 0.0,
+                content_right: 1.0,
+                content_bottom: 1.0,
+            })
+        );
+    }
+
+    #[test]
+    fn control_from_json_tolerant_skips_unknown_future_type() {
+        let future = br#"{"type":"future_msg_v9","payload":{"foo":123},"extra":true}"#;
+        assert_eq!(ControlMessage::from_json_tolerant(future).unwrap(), None);
+
+        // Missing "type" still errors
+        let missing_type = br#"{"foo":123}"#;
+        assert!(ControlMessage::from_json_tolerant(missing_type).is_err());
+
+        // Malformed JSON still errors
+        assert!(ControlMessage::from_json_tolerant(b"{not-json").is_err());
+    }
+
+    #[test]
+    fn media_frame_header_rotation_bits_preserve_keyframe_flag() {
+        let base_kf = MediaFrameHeader {
+            codec: VideoCodec::H264,
+            flags: FRAME_FLAG_KEYFRAME,
+            width: 1080,
+            height: 1920,
+            seq: 10,
+            timestamp_ms: 555,
+            payload_len: 128,
+        };
+        let base_delta = MediaFrameHeader {
+            flags: 0,
+            ..base_kf
+        };
+
+        for deg in [0u16, 90, 180, 270] {
+            let kf_rot = base_kf.with_rotation_deg(deg);
+            assert!(kf_rot.is_keyframe());
+            assert_eq!(kf_rot.rotation_deg(), deg);
+            let encoded = kf_rot.encode();
+            let decoded = MediaFrameHeader::decode(&encoded).unwrap();
+            assert!(decoded.is_keyframe());
+            assert_eq!(decoded.rotation_deg(), deg);
+
+            let delta_rot = base_delta.with_rotation_deg(deg);
+            assert!(!delta_rot.is_keyframe());
+            assert_eq!(delta_rot.rotation_deg(), deg);
+            let decoded_delta = MediaFrameHeader::decode(&delta_rot.encode()).unwrap();
+            assert!(!decoded_delta.is_keyframe());
+            assert_eq!(decoded_delta.rotation_deg(), deg);
+        }
+
+        // Preserve unrelated higher flag bits (bits 3..=7)
+        let extra_flags = MediaFrameHeader {
+            flags: 0xA0 | FRAME_FLAG_KEYFRAME,
+            ..base_kf
+        }
+        .with_rotation_deg(270);
+        assert!(extra_flags.is_keyframe());
+        assert_eq!(extra_flags.rotation_deg(), 270);
+        assert_eq!(extra_flags.flags & 0xF8, 0xA0);
     }
 }

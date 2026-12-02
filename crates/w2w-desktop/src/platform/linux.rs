@@ -4,6 +4,7 @@
 //! on `x86_64-unknown-linux-musl`.
 
 use std::env;
+use std::time::{Duration, Instant};
 
 use w2w_proto::{AndroidNavButton, PointerAction};
 use x11rb::connection::Connection;
@@ -15,8 +16,8 @@ use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 
 use super::{
-    InputInjector, PlatformError, ScreenCapturer, ScreenFrame, MOD_ALT, MOD_CTRL, MOD_META,
-    MOD_SHIFT,
+    InputInjector, PixelFormat, PlatformError, ScreenCapturer, ScreenFrame, MOD_ALT, MOD_CTRL,
+    MOD_META, MOD_SHIFT,
 };
 
 /// Detect whether the current Linux desktop session is Wayland.
@@ -108,16 +109,9 @@ impl ScreenCapturer for LinuxScreenCapturer {
             )));
         }
 
-        // Typical 24/32-bit little-endian X11 ZPixmap layout is BGRX -> RGBA8888.
-        let mut rgba = Vec::with_capacity(expected);
-        for px in img.data[..expected].chunks_exact(4) {
-            rgba.push(px[2]); // R
-            rgba.push(px[1]); // G
-            rgba.push(px[0]); // B
-            rgba.push(255); // A
-        }
-
-        ScreenFrame::new(width as u32, height as u32, rgba)
+        // Typical 24/32-bit little-endian X11 ZPixmap layout is BGRX -> pass directly as BGRA.
+        let bgra = img.data[..expected].to_vec();
+        ScreenFrame::new_with_format(width as u32, height as u32, PixelFormat::Bgra, bgra)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -135,6 +129,7 @@ pub struct LinuxInputInjector {
     root: Window,
     screen_w: u16,
     screen_h: u16,
+    last_dim_refresh: Instant,
     min_keycode: u8,
     keysyms_per_keycode: usize,
     keysyms: Vec<u32>,
@@ -174,13 +169,18 @@ impl LinuxInputInjector {
             root,
             screen_w,
             screen_h,
+            last_dim_refresh: Instant::now(),
             min_keycode,
             keysyms_per_keycode,
             keysyms,
         })
     }
 
-    fn refresh_dimensions(&mut self) {
+    fn refresh_dimensions_if_stale(&mut self) {
+        if self.last_dim_refresh.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_dim_refresh = Instant::now();
         if let Ok(cookie) = self.conn.get_geometry(self.root) {
             if let Ok(geom) = cookie.reply() {
                 if geom.width > 0 && geom.height > 0 {
@@ -228,7 +228,7 @@ impl InputInjector for LinuxInputInjector {
         button: u8,
         delta_y: f32,
     ) -> Result<(), PlatformError> {
-        self.refresh_dimensions();
+        self.refresh_dimensions_if_stale();
         let x = (x_norm.clamp(0.0, 1.0) * (self.screen_w.saturating_sub(1)) as f32).round() as i16;
         let y = (y_norm.clamp(0.0, 1.0) * (self.screen_h.saturating_sub(1)) as f32).round() as i16;
 

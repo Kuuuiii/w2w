@@ -15,14 +15,15 @@ pub use diagnostics::{diagnose_connection, diagnose_single_endpoint};
 pub use direct_signal::{DirectSignalClient, DirectSignalHost, OfflineSignalExchange};
 pub use discovery::{
     build_binding_request, build_binding_response, classify_interface_ip, classify_nat,
-    is_cgnat_overlay_v4, is_overlay_interface_name, is_tailscale_ipv6, parse_binding_response,
-    AddressKind, DiscoveredPeer, LanDiscoverer, LocalInterfaceInfo, OverlayScanner, StunClient,
-    StunProbeReport, DEFAULT_PEER_TTL, DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
+    compute_directed_broadcast_v4, is_cgnat_overlay_v4, is_lan_broadcast_candidate,
+    is_overlay_interface_name, is_tailscale_ipv6, parse_binding_response, AddressKind,
+    DiscoveredPeer, LanDiscoverer, LocalInterfaceInfo, OverlayScanner, StunClient, StunProbeReport,
+    DEFAULT_PEER_TTL, DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
 };
 pub use error::CoreError;
 pub use rtc::{
     RtcRole, RtcSessionEvent, W2wRtcSession, CONTROL_CHANNEL_LABEL, MAX_DC_CHUNK_PAYLOAD,
-    MEDIA_CHANNEL_LABEL,
+    MAX_MEDIA_QUEUE_CHUNKS, MEDIA_CHANNEL_LABEL,
 };
 pub use security::{ConsentState, HostConsentGuard, PendingConsentRequest};
 
@@ -39,8 +40,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
     use w2w_proto::{
-        compute_sas_code, AndroidNavButton, ControlMessage, DiagnosticSeverity, LanBeacon,
-        MediaFrame, NatType, NetworkProfile, Platform, PointerAction, VideoCodec,
+        compute_sas_code, AndroidNavButton, CompactSignal, ControlMessage, DiagnosticSeverity,
+        LanBeacon, MediaFrame, NatType, NetworkProfile, Platform, PointerAction, SignalRole,
+        VideoCodec, LOCAL_CAPABILITIES, PROTOCOL_VERSION,
     };
 
     #[test]
@@ -81,7 +83,8 @@ mod tests {
             decision,
             ControlMessage::AuthDecision {
                 accepted: true,
-                reason: None
+                reason: None,
+                caps: LOCAL_CAPABILITIES,
             }
         );
         assert!(guard.can_send_media());
@@ -338,6 +341,7 @@ mod tests {
                 controller_name: "Controller-Mac".into(),
                 controller_platform: Platform::MacOS,
                 sas_code: sas_ctrl.clone(),
+                caps: LOCAL_CAPABILITIES,
             })
             .unwrap();
 
@@ -378,7 +382,9 @@ mod tests {
                             controller_name,
                             controller_platform,
                             sas_code,
+                            caps,
                         } => {
+                            assert_eq!(caps, LOCAL_CAPABILITIES);
                             host_got_auth = true;
                             host_guard
                                 .submit_remote_request(
@@ -438,5 +444,46 @@ mod tests {
 
         controller.disconnect();
         host.disconnect();
+    }
+
+    #[test]
+    fn direct_signal_client_distinguishes_connect_error_from_post_connect_timeout() {
+        use std::net::TcpListener;
+
+        let offer = CompactSignal {
+            v: PROTOCOL_VERSION,
+            role: SignalRole::Offer,
+            session_id: "sess-classify".into(),
+            device_name: "Ctrl".into(),
+            platform: Platform::Windows,
+            sas_nonce: "nonce-1".into(),
+            sdp_or_offer: "v=0\r\n".into(),
+        };
+
+        // 1. Bind & immediately drop a listener to guarantee a closed port -> TCP connect error
+        let closed_addr = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap()
+        };
+        let connect_err =
+            DirectSignalClient::exchange(closed_addr, &offer, Duration::from_millis(300))
+                .unwrap_err();
+        assert!(matches!(connect_err, CoreError::Io(_)));
+        assert!(!connect_err.is_post_connect_signal_error());
+
+        // 2. Listener accepts TCP but never sends an Answer (mimics DirectStream host) -> SignalRead
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent_listener.local_addr().unwrap();
+        let silent_thread = thread::spawn(move || {
+            let (_stream, _) = silent_listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(500));
+        });
+
+        let post_err =
+            DirectSignalClient::exchange(silent_addr, &offer, Duration::from_millis(150))
+                .unwrap_err();
+        silent_thread.join().unwrap();
+        assert!(matches!(post_err, CoreError::SignalRead(_)));
+        assert!(post_err.is_post_connect_signal_error());
     }
 }

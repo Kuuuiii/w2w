@@ -6,7 +6,7 @@
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use w2w_core::{CoreError, W2wRtcSession};
@@ -25,6 +25,10 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 256 * 1024;
 
 /// Maximum accepted signaling JSON length (256 KiB, matching `w2w-core::direct_signal`).
 const MAX_SIGNAL_PACKET_BYTES: usize = 256 * 1024;
+
+/// Per-frame completion deadline once a 2-byte frame magic has been read, preventing framing
+/// corruption under short probe timeouts or transient network jitter.
+const MID_FRAME_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Default signaling/direct-stream TCP port shared with Android `W2wProtocol.DEFAULT_SIGNAL_PORT`.
 pub const DEFAULT_HOST_PORT: u16 = 47821;
@@ -96,7 +100,7 @@ impl DirectStreamWriter {
         Ok(())
     }
 
-    /// Shut down the underlying TCP socket immediately.
+    /// Shut down the underlying TCP socket immediately (unblocks blocking reader threads in <1ms).
     pub fn close(&self) {
         if let Ok(guard) = self.inner.lock() {
             let _ = guard.get_ref().shutdown(Shutdown::Both);
@@ -108,57 +112,152 @@ impl DirectStreamWriter {
 pub struct DirectStreamReader {
     reader: BufReader<TcpStream>,
     prefetched_magic: Option<[u8; 2]>,
+    pending_magic: Option<u8>,
 }
 
 impl DirectStreamReader {
-    /// Read the next packet (blocking until data arrives, timeout, or EOF).
-    /// Returns `Ok(None)` on non-fatal read timeout (`WouldBlock`/`TimedOut`).
-    pub fn read_packet(&mut self) -> Result<Option<DirectPacket>, StreamError> {
-        let magic = if let Some(m) = self.prefetched_magic.take() {
-            m
-        } else {
-            let mut m = [0u8; 2];
-            match self.reader.read_exact(&mut m) {
-                Ok(()) => m,
-                Err(e)
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                {
-                    return Ok(None);
-                }
-                Err(e) => return Err(StreamError::Io(e)),
-            }
-        };
+    /// Update the underlying TCP socket read timeout (`None` for pure blocking `recv`).
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)
+    }
 
-        if magic == MEDIA_FRAME_MAGIC {
-            let mut header_buf = [0u8; MEDIA_FRAME_HEADER_LEN];
-            header_buf[0..2].copy_from_slice(&magic);
-            self.reader.read_exact(&mut header_buf[2..])?;
-            let header = MediaFrameHeader::decode(&header_buf)
-                .map_err(|e| StreamError::Protocol(e.to_string()))?;
-            let mut payload = vec![0u8; header.payload_len as usize];
-            self.reader.read_exact(&mut payload)?;
-            Ok(Some(DirectPacket::Media(MediaFrame { header, payload })))
-        } else if magic == CONTROL_STREAM_MAGIC {
-            let mut len_buf = [0u8; 4];
-            self.reader.read_exact(&mut len_buf)?;
-            let len = u32::from_be_bytes(len_buf) as usize;
-            if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
+    /// Read the next packet (blocking until data arrives, timeout, or EOF).
+    /// Returns `Ok(None)` on non-fatal read timeout (`WouldBlock`/`TimedOut`) between packets
+    /// while preserving any partially read first magic byte.
+    pub fn read_packet(&mut self) -> Result<Option<DirectPacket>, StreamError> {
+        loop {
+            let magic = if let Some(m) = self.prefetched_magic.take() {
+                m
+            } else {
+                let b0 = if let Some(first) = self.pending_magic {
+                    first
+                } else {
+                    match read_single_byte(&mut self.reader)? {
+                        Some(b) => {
+                            self.pending_magic = Some(b);
+                            b
+                        }
+                        None => return Ok(None),
+                    }
+                };
+
+                let b1 = match read_single_byte(&mut self.reader)? {
+                    Some(b) => b,
+                    None => {
+                        // Preserve `pending_magic` so the next call completes the 2-byte magic cleanly.
+                        return Ok(None);
+                    }
+                };
+                self.pending_magic = None;
+                [b0, b1]
+            };
+
+            if magic == MEDIA_FRAME_MAGIC {
+                let mut header_buf = [0u8; MEDIA_FRAME_HEADER_LEN];
+                header_buf[0..2].copy_from_slice(&magic);
+                read_exact_with_deadline(
+                    &mut self.reader,
+                    &mut header_buf[2..],
+                    MID_FRAME_READ_DEADLINE,
+                )?;
+                let header = MediaFrameHeader::decode(&header_buf)
+                    .map_err(|e| StreamError::Protocol(e.to_string()))?;
+                let mut payload = vec![0u8; header.payload_len as usize];
+                read_exact_with_deadline(
+                    &mut self.reader,
+                    &mut payload,
+                    MID_FRAME_READ_DEADLINE,
+                )?;
+                return Ok(Some(DirectPacket::Media(MediaFrame { header, payload })));
+            } else if magic == CONTROL_STREAM_MAGIC {
+                let mut len_buf = [0u8; 4];
+                read_exact_with_deadline(&mut self.reader, &mut len_buf, MID_FRAME_READ_DEADLINE)?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len == 0 || len > MAX_CONTROL_FRAME_BYTES {
+                    return Err(StreamError::Protocol(format!(
+                        "invalid control frame length: {len}"
+                    )));
+                }
+                let mut payload = vec![0u8; len];
+                read_exact_with_deadline(&mut self.reader, &mut payload, MID_FRAME_READ_DEADLINE)?;
+                match ControlMessage::from_json_tolerant(&payload) {
+                    Ok(Some(msg)) => return Ok(Some(DirectPacket::Control(msg))),
+                    Ok(None) => {
+                        log_warn(
+                            "stream",
+                            format!(
+                                "Skipping unknown future control message ({len} bytes)"
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(StreamError::Protocol(e.to_string())),
+                }
+            } else {
                 return Err(StreamError::Protocol(format!(
-                    "invalid control frame length: {len}"
+                    "unknown stream frame magic: 0x{:02X} 0x{:02X}",
+                    magic[0], magic[1]
                 )));
             }
-            let mut payload = vec![0u8; len];
-            self.reader.read_exact(&mut payload)?;
-            let msg = ControlMessage::from_json_bytes(&payload)
-                .map_err(|e| StreamError::Protocol(e.to_string()))?;
-            Ok(Some(DirectPacket::Control(msg)))
-        } else {
-            Err(StreamError::Protocol(format!(
-                "unknown stream frame magic: 0x{:02X} 0x{:02X}",
-                magic[0], magic[1]
-            )))
         }
     }
+}
+
+/// Read one byte from `reader`, returning `Ok(None)` on `WouldBlock`/`TimedOut` and
+/// `Err(UnexpectedEof)` on EOF.
+fn read_single_byte<R: Read>(reader: &mut R) -> Result<Option<u8>, std::io::Error> {
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Fill `buf` completely once a frame magic has already been consumed, tolerating transient
+/// `WouldBlock`/`TimedOut`/`Interrupted` up to `deadline_dur` so a frame is never split or lost.
+fn read_exact_with_deadline<R: Read>(
+    reader: &mut R,
+    mut buf: &mut [u8],
+    deadline_dur: Duration,
+) -> Result<(), std::io::Error> {
+    let deadline = Instant::now() + deadline_dur;
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                let tmp = buf;
+                buf = &mut tmp[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                if Instant::now() >= deadline {
+                    return Err(e);
+                }
+                if e.kind() == ErrorKind::WouldBlock {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Split a connected `TcpStream` into `(DirectStreamWriter, DirectStreamReader)`.
@@ -180,6 +279,7 @@ pub fn split_direct_stream(
     let reader = DirectStreamReader {
         reader: BufReader::with_capacity(64 * 1024, stream),
         prefetched_magic,
+        pending_magic: None,
     };
     Ok((writer, reader))
 }
@@ -381,11 +481,7 @@ impl DualProtocolHostListener {
                 "host",
                 format!("Accepted DirectStream connection from {peer_addr}"),
             );
-            let (writer, reader) = split_direct_stream(
-                stream,
-                Some(prefix),
-                Some(Duration::from_millis(100)),
-            )?;
+            let (writer, reader) = split_direct_stream(stream, Some(prefix), None)?;
             return Ok(Some(AcceptedHostPeer::DirectStream {
                 writer,
                 reader,
@@ -464,7 +560,7 @@ mod tests {
     use super::*;
     use std::thread;
     use w2w_core::DirectSignalClient;
-    use w2w_proto::{Platform, VideoCodec};
+    use w2w_proto::{Platform, VideoCodec, LOCAL_CAPABILITIES};
 
     #[test]
     fn dual_protocol_listener_accepts_android_direct_stream() {
@@ -480,6 +576,7 @@ mod tests {
                     controller_name: "Pixel-Test".into(),
                     controller_platform: Platform::Android,
                     sas_code: "4829".into(),
+                    caps: LOCAL_CAPABILITIES,
                 })
                 .unwrap();
 
@@ -521,10 +618,12 @@ mod tests {
                         controller_name,
                         controller_platform,
                         sas_code,
+                        caps,
                     }) => {
                         assert_eq!(controller_name, "Pixel-Test");
                         assert_eq!(controller_platform, Platform::Android);
                         assert_eq!(sas_code, "4829");
+                        assert_eq!(caps, LOCAL_CAPABILITIES);
                     }
                     other => panic!("unexpected first packet: {other:?}"),
                 }
@@ -533,6 +632,7 @@ mod tests {
                     .send_control(&ControlMessage::AuthDecision {
                         accepted: true,
                         reason: None,
+                        caps: LOCAL_CAPABILITIES,
                     })
                     .unwrap();
                 let frame = MediaFrame::new(
@@ -620,6 +720,7 @@ mod tests {
                     controller_name: "IPv4-Peer".into(),
                     controller_platform: Platform::Windows,
                     sas_code: "1234".into(),
+                    caps: LOCAL_CAPABILITIES,
                 })
                 .unwrap();
             let pkt = reader.read_packet().unwrap().expect("expected decision");
@@ -654,6 +755,7 @@ mod tests {
                     .send_control(&ControlMessage::AuthDecision {
                         accepted: true,
                         reason: None,
+                        caps: LOCAL_CAPABILITIES,
                     })
                     .unwrap();
             }
@@ -676,6 +778,7 @@ mod tests {
                         controller_name: "IPv6-Peer".into(),
                         controller_platform: Platform::Linux,
                         sas_code: "5678".into(),
+                        caps: LOCAL_CAPABILITIES,
                     })
                     .unwrap();
                 let pkt = reader.read_packet().unwrap().expect("expected decision");
@@ -710,6 +813,7 @@ mod tests {
                         .send_control(&ControlMessage::AuthDecision {
                             accepted: true,
                             reason: None,
+                            caps: LOCAL_CAPABILITIES,
                         })
                         .unwrap();
                 }
@@ -717,5 +821,85 @@ mod tests {
             }
             v6_client.join().unwrap();
         }
+    }
+
+    #[test]
+    fn direct_stream_reader_preserves_partial_magic_skips_unknown_control_and_hands_off_blocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_nodelay(true);
+
+            // 1. Send only byte 0 of magic ("W"), then pause so reader hits a short read timeout.
+            sock.write_all(b"W").unwrap();
+            sock.flush().unwrap();
+            thread::sleep(Duration::from_millis(120));
+
+            // 2. Complete magic ("K") + an unknown future control message that must be skipped.
+            let future_json = br#"{"type":"future_v9_telemetry","val":42}"#;
+            sock.write_all(b"K").unwrap();
+            sock.write_all(&(future_json.len() as u32).to_be_bytes())
+                .unwrap();
+            sock.write_all(future_json).unwrap();
+
+            // 3. Immediately follow with a real Ping control packet.
+            let ping = ControlMessage::Ping {
+                seq: 7,
+                sent_ms: 12345,
+            };
+            let ping_json = ping.to_json_bytes().unwrap();
+            sock.write_all(&CONTROL_STREAM_MAGIC).unwrap();
+            sock.write_all(&(ping_json.len() as u32).to_be_bytes())
+                .unwrap();
+            sock.write_all(&ping_json).unwrap();
+            sock.flush().unwrap();
+
+            // 4. Wait briefly, then send a Pong after client switches to blocking (timeout=None).
+            thread::sleep(Duration::from_millis(80));
+            let pong = ControlMessage::Pong {
+                seq: 7,
+                echoed_ms: 12345,
+            };
+            let pong_json = pong.to_json_bytes().unwrap();
+            sock.write_all(&CONTROL_STREAM_MAGIC).unwrap();
+            sock.write_all(&(pong_json.len() as u32).to_be_bytes())
+                .unwrap();
+            sock.write_all(&pong_json).unwrap();
+            sock.flush().unwrap();
+        });
+
+        // Start with short 40ms timeout so reading after byte 0 times out cleanly.
+        let (_writer, mut reader) =
+            connect_direct_stream(addr, Duration::from_secs(2), Some(Duration::from_millis(40)))
+                .unwrap();
+
+        // First call should time out after buffering b'W' in `pending_magic`.
+        assert!(reader.read_packet().unwrap().is_none());
+
+        // Subsequent call(s) must complete "WK", skip unknown future control message, and return Ping(7).
+        let first_pkt = loop {
+            if let Some(pkt) = reader.read_packet().unwrap() {
+                break pkt;
+            }
+        };
+        assert!(matches!(
+            first_pkt,
+            DirectPacket::Control(ControlMessage::Ping { seq: 7, sent_ms: 12345 })
+        ));
+
+        // Switch to pure blocking mode (`None`) and read Pong(7).
+        reader.set_read_timeout(None).unwrap();
+        let second_pkt = reader.read_packet().unwrap().expect("blocking read should yield Pong");
+        assert!(matches!(
+            second_pkt,
+            DirectPacket::Control(ControlMessage::Pong {
+                seq: 7,
+                echoed_ms: 12345
+            })
+        ));
+
+        server.join().unwrap();
     }
 }

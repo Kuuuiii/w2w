@@ -1,7 +1,9 @@
 package com.w2w.app.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.ViewGroup
@@ -101,17 +103,22 @@ fun QrScannerOverlay(
     var torchEnabled by remember { mutableStateOf(false) }
     var hasFlashUnit by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var statusText by remember { mutableStateOf<String?>(null) }
     var cameraError by remember { mutableStateOf(false) }
 
     val delivered = remember { AtomicBoolean(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
             runCatching { boundCamera?.cameraControl?.enableTorch(false) }
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
-            analyzerExecutor.shutdown()
+            runCatching { cameraProvider?.unbindAll() }
+            cameraProvider = null
+            boundCamera = null
+            runCatching { analyzerExecutor.shutdownNow() }
         }
     }
 
@@ -130,13 +137,11 @@ fun QrScannerOverlay(
         coroutineScope.launch {
             val decoded = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val bmp = BitmapFactory.decodeStream(stream) ?: return@use null
-                        try {
-                            QrTools.decodeQrFromBitmap(bmp)
-                        } finally {
-                            if (!bmp.isRecycled) bmp.recycle()
-                        }
+                    val bmp = decodeDownsampledBitmap(context, uri, maxDim = 1600) ?: return@runCatching null
+                    try {
+                        QrTools.decodeQrFromBitmap(bmp)
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
                     }
                 }.onFailure { err ->
                     AppLogger.w("QrScanner", "Gallery QR decode failed: ${err.message}")
@@ -174,12 +179,29 @@ fun QrScannerOverlay(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
+                        // COMPATIBLE (TextureView) avoids SurfaceView z-order punch-through with BlendMode.Clear
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                         scaleType = PreviewView.ScaleType.FILL_CENTER
                     }
                     val cameraProviderFuture = ProcessCameraProvider.getInstance(viewCtx)
                     cameraProviderFuture.addListener({
+                        if (isDisposed.get()) return@addListener
                         runCatching {
-                            val cameraProvider = cameraProviderFuture.get()
+                            val provider = cameraProviderFuture.get()
+                            if (isDisposed.get()) {
+                                runCatching { provider.unbindAll() }
+                                return@addListener
+                            }
+                            cameraProvider = provider
+
+                            val cameraSelector = when {
+                                runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false) ->
+                                    CameraSelector.DEFAULT_BACK_CAMERA
+                                runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) ->
+                                    CameraSelector.DEFAULT_FRONT_CAMERA
+                                else -> throw IllegalStateException("No available back or front camera")
+                            }
+
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
@@ -187,32 +209,40 @@ fun QrScannerOverlay(
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
                                 .also { imageAnalysis ->
-                                    imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                                        analyzeImageProxy(
-                                            imageProxy = imageProxy,
-                                            delivered = delivered,
-                                            onDecoded = { decoded ->
-                                                ContextCompat.getMainExecutor(viewCtx).execute {
-                                                    onQrScanned(decoded)
+                                    if (!analyzerExecutor.isShutdown) {
+                                        imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                                            analyzeImageProxy(
+                                                imageProxy = imageProxy,
+                                                delivered = delivered,
+                                                isDisposed = isDisposed,
+                                                onDecoded = { decoded ->
+                                                    ContextCompat.getMainExecutor(viewCtx).execute {
+                                                        if (!isDisposed.get()) {
+                                                            onQrScanned(decoded)
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
                                 }
 
-                            cameraProvider.unbindAll()
-                            val camera = cameraProvider.bindToLifecycle(
+                            provider.unbindAll()
+                            if (isDisposed.get()) return@addListener
+                            val camera = provider.bindToLifecycle(
                                 lifecycleOwner,
-                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                cameraSelector,
                                 preview,
                                 analysis
                             )
                             boundCamera = camera
                             hasFlashUnit = camera.cameraInfo.hasFlashUnit()
                         }.onFailure { err ->
-                            AppLogger.e("QrScanner", "Failed to bind CameraX preview", err)
-                            cameraError = true
-                            statusText = context.getString(R.string.qr_scan_camera_error)
+                            if (!isDisposed.get()) {
+                                AppLogger.e("QrScanner", "Failed to bind CameraX preview", err)
+                                cameraError = true
+                                statusText = context.getString(R.string.qr_scan_camera_error)
+                            }
                         }
                     }, ContextCompat.getMainExecutor(viewCtx))
                     previewView
@@ -372,6 +402,32 @@ fun QrScannerOverlay(
     }
 }
 
+private fun decodeDownsampledBitmap(context: Context, uri: Uri, maxDim: Int = 1600): Bitmap? {
+    val boundsOptions = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, boundsOptions)
+    } ?: return null
+
+    val rawW = boundsOptions.outWidth
+    val rawH = boundsOptions.outHeight
+    if (rawW <= 0 || rawH <= 0) return null
+
+    var sampleSize = 1
+    while (maxOf(rawW, rawH) / sampleSize > maxDim) {
+        sampleSize *= 2
+    }
+
+    val decodeOptions = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    return context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, decodeOptions)
+    }
+}
+
 @Composable
 private fun QrViewfinderMask(modifier: Modifier = Modifier) {
     Canvas(
@@ -426,16 +482,17 @@ private fun QrViewfinderMask(modifier: Modifier = Modifier) {
 private fun analyzeImageProxy(
     imageProxy: ImageProxy,
     delivered: AtomicBoolean,
+    isDisposed: AtomicBoolean,
     onDecoded: (String) -> Unit
 ) {
     try {
-        if (delivered.get()) return
+        if (delivered.get() || isDisposed.get()) return
         val yPlane = imageProxy.planes.firstOrNull() ?: return
         val width = imageProxy.width
         val height = imageProxy.height
         val yBytes = extractYPlaneBytes(yPlane, width, height)
         val decoded = QrTools.decodeQrFromYuv(yBytes, width, height)
-        if (!decoded.isNullOrBlank() && delivered.compareAndSet(false, true)) {
+        if (!decoded.isNullOrBlank() && !isDisposed.get() && delivered.compareAndSet(false, true)) {
             AppLogger.i("QrScanner", "Live camera decoded QR (${decoded.length} chars)")
             onDecoded(decoded)
         }

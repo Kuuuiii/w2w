@@ -25,6 +25,10 @@ pub const MEDIA_CHANNEL_LABEL: &str = "w2w-media";
 /// Conservative per-chunk payload cap for SCTP DataChannel framing (~14 KiB).
 pub const MAX_DC_CHUNK_PAYLOAD: usize = 14_000;
 
+/// Maximum number of outbound media chunks buffered before dropping stale queued chunks
+/// (`32 * 14 KiB ≈ 448 KiB`), preventing unbounded latency buildup or control starvation.
+pub const MAX_MEDIA_QUEUE_CHUNKS: usize = 32;
+
 /// Session negotiation role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtcRole {
@@ -47,12 +51,6 @@ pub enum RtcSessionEvent {
     MediaFrame(MediaFrame),
 }
 
-struct QueuedWrite {
-    is_media: bool,
-    binary: bool,
-    payload: Vec<u8>,
-}
-
 /// Pure-Rust Sans-I/O WebRTC P2P session driven over a single UDP socket via `str0m` + `rust-crypto`.
 ///
 /// Strictly maintains `str0m`'s single-mutation invariant: every mutation of the underlying `Rtc`
@@ -72,7 +70,8 @@ pub struct W2wRtcSession {
     media_open: bool,
     channels_ready_emitted: bool,
     events: VecDeque<RtcSessionEvent>,
-    outbound_queue: VecDeque<QueuedWrite>,
+    ctrl_queue: VecDeque<Vec<u8>>,
+    media_queue: VecDeque<Vec<u8>>,
     reassembler: MediaFrameReassembler,
 }
 
@@ -123,7 +122,8 @@ impl W2wRtcSession {
             media_open: false,
             channels_ready_emitted: false,
             events: VecDeque::new(),
-            outbound_queue: VecDeque::new(),
+            ctrl_queue: VecDeque::new(),
+            media_queue: VecDeque::new(),
             reassembler: MediaFrameReassembler::new(16),
         };
         session.drain_outputs()?;
@@ -170,7 +170,8 @@ impl W2wRtcSession {
             media_open: false,
             channels_ready_emitted: false,
             events: VecDeque::new(),
-            outbound_queue: VecDeque::new(),
+            ctrl_queue: VecDeque::new(),
+            media_queue: VecDeque::new(),
             reassembler: MediaFrameReassembler::new(16),
         };
         session.drain_outputs()?;
@@ -268,11 +269,7 @@ impl W2wRtcSession {
             return Err(CoreError::ChannelNotReady(CONTROL_CHANNEL_LABEL));
         }
         let payload = msg.to_json_bytes()?;
-        self.outbound_queue.push_back(QueuedWrite {
-            is_media: false,
-            binary: false,
-            payload,
-        });
+        self.ctrl_queue.push_back(payload);
         self.flush_outbound()?;
         Ok(())
     }
@@ -285,18 +282,16 @@ impl W2wRtcSession {
         }
         let encoded = frame.encode()?;
         if encoded.len() <= MAX_DC_CHUNK_PAYLOAD {
-            self.outbound_queue.push_back(QueuedWrite {
-                is_media: true,
-                binary: true,
-                payload: encoded,
-            });
+            if self.media_queue.len() >= MAX_MEDIA_QUEUE_CHUNKS {
+                self.flush_outbound()?;
+            }
+            push_media_chunk_bounded(&mut self.media_queue, encoded);
         } else {
             for chunk in frame.to_chunks(MAX_DC_CHUNK_PAYLOAD)? {
-                self.outbound_queue.push_back(QueuedWrite {
-                    is_media: true,
-                    binary: true,
-                    payload: chunk,
-                });
+                if self.media_queue.len() >= MAX_MEDIA_QUEUE_CHUNKS {
+                    self.flush_outbound()?;
+                }
+                push_media_chunk_bounded(&mut self.media_queue, chunk);
             }
         }
         self.flush_outbound()?;
@@ -365,28 +360,48 @@ impl W2wRtcSession {
     }
 
     fn flush_outbound(&mut self) -> Result<(), CoreError> {
-        while let Some(front) = self.outbound_queue.front() {
-            let chan_id = if front.is_media {
-                self.media_channel
-            } else {
-                self.ctrl_channel
-            };
-            let Some(cid) = chan_id else {
-                break;
-            };
-            let wrote = match self.rtc.channel(cid) {
-                Some(mut chan) => chan
-                    .write(front.binary, &front.payload)
-                    .map_err(|e| CoreError::Rtc(format!("channel write failed: {e}")))?,
-                None => false,
-            };
-            // Every mutation of Rtc (via Channel::write) must drain poll_output!
-            self.drain_outputs()?;
-            if wrote {
-                self.outbound_queue.pop_front();
-            } else {
-                // SCTP send buffer temporarily full; retry on next poll().
-                break;
+        // 1. ALWAYS drain ctrl_queue completely before touching media_queue so input/auth/ping
+        //    messages are never starved behind queued video chunks.
+        if let Some(ctrl_cid) = self.ctrl_channel {
+            while let Some(front) = self.ctrl_queue.front() {
+                let wrote = match self.rtc.channel(ctrl_cid) {
+                    Some(mut chan) => chan
+                        .write(false, front)
+                        .map_err(|e| CoreError::Rtc(format!("control channel write failed: {e}")))?,
+                    None => false,
+                };
+                // Every mutation of Rtc (via Channel::write) must drain poll_output!
+                self.drain_outputs()?;
+                if wrote {
+                    self.ctrl_queue.pop_front();
+                } else {
+                    // SCTP send buffer temporarily full; do not let media overtake control.
+                    return Ok(());
+                }
+            }
+        }
+
+        if !self.ctrl_queue.is_empty() {
+            return Ok(());
+        }
+
+        // 2. Drain bounded media_queue only after ctrl_queue is empty.
+        if let Some(media_cid) = self.media_channel {
+            while let Some(front) = self.media_queue.front() {
+                let wrote = match self.rtc.channel(media_cid) {
+                    Some(mut chan) => chan
+                        .write(true, front)
+                        .map_err(|e| CoreError::Rtc(format!("media channel write failed: {e}")))?,
+                    None => false,
+                };
+                // Every mutation of Rtc (via Channel::write) must drain poll_output!
+                self.drain_outputs()?;
+                if wrote {
+                    self.media_queue.pop_front();
+                } else {
+                    // SCTP send buffer temporarily full; retry on next poll().
+                    break;
+                }
             }
         }
         Ok(())
@@ -450,7 +465,7 @@ impl W2wRtcSession {
             }
             Event::ChannelData(data) => {
                 if Some(data.id) == self.ctrl_channel {
-                    if let Ok(msg) = ControlMessage::from_json_bytes(&data.data) {
+                    if let Ok(Some(msg)) = ControlMessage::from_json_tolerant(&data.data) {
                         self.events.push_back(RtcSessionEvent::ControlMessage(msg));
                     }
                 } else if Some(data.id) == self.media_channel {
@@ -546,4 +561,97 @@ fn register_local_candidates(
         ));
     }
     Ok(registered)
+}
+
+fn push_media_chunk_bounded(queue: &mut VecDeque<Vec<u8>>, chunk: Vec<u8>) {
+    while queue.len() >= MAX_MEDIA_QUEUE_CHUNKS {
+        queue.pop_front();
+    }
+    queue.push_back(chunk);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn media_queue_is_bounded_and_drops_oldest_stale_chunks() {
+        let mut queue = VecDeque::new();
+        for seq in 0u32..(MAX_MEDIA_QUEUE_CHUNKS as u32 + 18) {
+            push_media_chunk_bounded(&mut queue, seq.to_be_bytes().to_vec());
+        }
+
+        assert_eq!(queue.len(), MAX_MEDIA_QUEUE_CHUNKS);
+        assert_eq!(
+            queue.front().map(Vec::as_slice),
+            Some(18u32.to_be_bytes().as_slice())
+        );
+        assert_eq!(
+            queue.back().map(Vec::as_slice),
+            Some((MAX_MEDIA_QUEUE_CHUNKS as u32 + 17).to_be_bytes().as_slice())
+        );
+    }
+
+    #[test]
+    fn flush_outbound_prioritizes_ctrl_queue_completely_before_media_queue() {
+        let (mut offerer, offer_sdp) =
+            W2wRtcSession::new_offerer("127.0.0.1:0".parse().unwrap(), vec![]).unwrap();
+        let (mut answerer, answer_sdp) =
+            W2wRtcSession::new_answerer("127.0.0.1:0".parse().unwrap(), vec![], &offer_sdp)
+                .unwrap();
+        offerer.accept_answer(&answer_sdp).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(offerer.channels_ready() && answerer.channels_ready()) {
+            assert!(Instant::now() < deadline, "timed out opening RTC channels");
+            let _ = offerer.poll().unwrap();
+            let _ = answerer.poll().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Queue media chunks first, then control messages.
+        for i in 0..5u8 {
+            push_media_chunk_bounded(&mut offerer.media_queue, vec![i; 64]);
+        }
+        let ping_a = ControlMessage::Ping { seq: 1, sent_ms: 10 }.to_json_bytes().unwrap();
+        let ping_b = ControlMessage::Ping { seq: 2, sent_ms: 20 }.to_json_bytes().unwrap();
+        offerer.ctrl_queue.push_back(ping_a);
+        offerer.ctrl_queue.push_back(ping_b);
+
+        // Temporarily detach ctrl_channel so ctrl_queue cannot drain yet:
+        // flush_outbound MUST NOT drain media_queue while ctrl_queue is non-empty!
+        let saved_ctrl = offerer.ctrl_channel.take();
+        offerer.flush_outbound().unwrap();
+        assert_eq!(offerer.ctrl_queue.len(), 2);
+        assert_eq!(
+            offerer.media_queue.len(),
+            5,
+            "media_queue must not drain while ctrl_queue still has pending messages"
+        );
+
+        // Restore ctrl_channel: now ctrl_queue drains completely, followed by media_queue.
+        offerer.ctrl_channel = saved_ctrl;
+        offerer.flush_outbound().unwrap();
+        assert!(offerer.ctrl_queue.is_empty());
+        assert!(offerer.media_queue.is_empty());
+
+        // Verify both control messages arrive intact at the peer.
+        let mut received_pings = Vec::new();
+        let rx_deadline = Instant::now() + Duration::from_secs(5);
+        while received_pings.len() < 2 {
+            assert!(Instant::now() < rx_deadline, "timed out receiving pings");
+            let _ = offerer.poll().unwrap();
+            for ev in answerer.poll().unwrap() {
+                if let RtcSessionEvent::ControlMessage(ControlMessage::Ping { seq, .. }) = ev {
+                    received_pings.push(seq);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(received_pings, vec![1, 2]);
+
+        offerer.disconnect();
+        answerer.disconnect();
+    }
 }

@@ -33,8 +33,13 @@ import java.util.concurrent.atomic.AtomicLong
 class P2pSession(
     private val socket: Socket,
     val remoteAddress: String,
-    val channelKind: ChannelKind
+    val channelKind: ChannelKind,
+    private val prefetchedMagic: ByteArray? = null
 ) {
+    init {
+        P2pTransport.tuneLowLatencySocket(socket)
+    }
+
     private val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
     private val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
     private val writeLock = Any()
@@ -96,8 +101,15 @@ class P2pSession(
         val readJob = scope.launch(Dispatchers.IO) {
             try {
                 val magic = ByteArray(2)
+                var initialMagic = prefetchedMagic?.takeIf { it.size == 2 }
                 while (isActive && !isClosed) {
-                    input.readFully(magic)
+                    if (initialMagic != null) {
+                        magic[0] = initialMagic[0]
+                        magic[1] = initialMagic[1]
+                        initialMagic = null
+                    } else {
+                        input.readFully(magic)
+                    }
                     when {
                         magic[0] == W2wProtocol.MEDIA_MAGIC[0] && magic[1] == W2wProtocol.MEDIA_MAGIC[1] -> {
                             val headerBuf = ByteArray(W2wProtocol.MEDIA_HEADER_SIZE)
@@ -118,7 +130,7 @@ class P2pSession(
                             val payload = ByteArray(len)
                             input.readFully(payload)
                             val json = String(payload, StandardCharsets.UTF_8)
-                            val msg = ControlMessage.fromJsonString(json)
+                            val msg = ControlMessage.fromJsonString(json) ?: continue
                             when (msg) {
                                 is ControlMessage.Ping -> {
                                     sendControl(ControlMessage.Pong(msg.seq, msg.sentMs))
@@ -173,6 +185,16 @@ class P2pSession(
 }
 
 object P2pTransport {
+    private const val SOCKET_BUFFER_BYTES = 262_144
+    private const val IPTOS_LOWDELAY = 0x10
+
+    fun tuneLowLatencySocket(socket: Socket) {
+        runCatching { socket.tcpNoDelay = true }
+        runCatching { socket.trafficClass = IPTOS_LOWDELAY }
+        runCatching { socket.sendBufferSize = SOCKET_BUFFER_BYTES }
+        runCatching { socket.receiveBufferSize = SOCKET_BUFFER_BYTES }
+    }
+
     fun formatEndpoint(host: String, port: Int): String =
         if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
 
@@ -226,7 +248,7 @@ object P2pTransport {
             AppLogger.i("P2pTransport", "Trying candidate $endpoint (kind=${cand.kind}, timeout=${timeoutMs}ms)")
             val socket = Socket()
             try {
-                socket.tcpNoDelay = true
+                tuneLowLatencySocket(socket)
                 val resolvedAddr = InetAddress.getByName(cleanIp)
                 socket.connect(InetSocketAddress(resolvedAddr, cand.port), timeoutMs)
                 val kind = when (cand.kind.lowercase()) {

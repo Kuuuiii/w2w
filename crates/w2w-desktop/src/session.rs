@@ -1,14 +1,17 @@
 //! Desktop session engine integrating `w2w-core` (`str0m` WebRTC, LAN discovery, Overlay
-//! scanner, STUN, HostConsentGuard, Diagnostics) and Android-compatible direct TCP streams.
+//! scanner, STUN, HostConsentGuard, Diagnostics) and full-duplex 120 FPS Android-compatible
+//! direct TCP streams.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use eframe::egui;
 use rand::RngCore;
 use w2w_core::{
     diagnose_connection, diagnose_single_endpoint, AddressKind, CoreError, DirectSignalClient,
@@ -19,20 +22,45 @@ use w2w_core::{
 use w2w_proto::{
     compute_sas_code, decode_signal, encode_signal, CompactSignal, ControlMessage,
     DiagnosticSeverity, DiagnosticTriplet, LanBeacon, MediaFrame, NatType, NetworkProfile,
-    Platform, SignalRole, VideoCodec, PROTOCOL_VERSION,
+    Platform, SignalRole, VideoCodec, CAP_DISPLAY_INFO, CAP_KEYFRAME_REQUEST, LOCAL_CAPABILITIES,
+    PROTOCOL_VERSION,
 };
 
-use crate::codec::{create_preferred_encoder, is_h264_compiled, AutoVideoDecoder, VideoDecoder};
+use crate::codec::{
+    create_preferred_encoder, is_h264_compiled, AutoVideoDecoder, VideoDecoder, VideoEncoder,
+    MIN_H264_BITRATE_BPS,
+};
 use crate::direct_stream::{
     connect_direct_stream, AcceptedHostPeer, DirectPacket, DirectStreamReader, DirectStreamWriter,
-    DualProtocolHostListener, DEFAULT_HOST_PORT,
+    DualProtocolHostListener, StreamError, DEFAULT_HOST_PORT,
 };
 use crate::logger::{log_error, log_info, log_warn};
 use crate::platform::{
-    create_native_capturer, create_native_injector, InputInjector, NoopInputInjector,
-    ScreenCapturer, ScreenFrame, SyntheticCapturer,
+    create_native_capturer, create_native_injector, fast_frame_hash, CaptureOutcome, InputInjector,
+    NoopInputInjector, ScreenCapturer, ScreenFrame, SyntheticCapturer,
 };
 use crate::qr::{parse_direct_target, ParsedTarget};
+
+/// Target host capture interval: 8 ms (~120 FPS ceiling).
+const HOST_CAPTURE_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Periodic keepalive frame interval when screen is completely static.
+const HOST_STATIC_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Maximum buffered media frames in the host outbound writer queue (drops stale non-IDR frames).
+const HOST_MEDIA_QUEUE_CAPACITY: usize = 2;
+
+/// DirectStream TCP connect timeout per candidate.
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// DirectStream liveness probe window waiting for the first `"WK"` / `"W2"` packet.
+const DIRECT_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_millis(2800);
+
+/// Heartbeat ping interval once a session is approved.
+const CONTROLLER_PING_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Dead-peer watchdog timeout on the controller side.
+const CONTROLLER_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connection transport preference for outbound controller sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,12 +157,25 @@ pub enum ControllerPhase {
     Connected,
 }
 
+/// Display geometry & rotation advertised by the remote Host via `ControlMessage::DisplayInfo`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemoteDisplayInfo {
+    pub width: u16,
+    pub height: u16,
+    pub rotation_deg: u16,
+    pub content_left: f32,
+    pub content_top: f32,
+    pub content_right: f32,
+    pub content_bottom: f32,
+}
+
 /// Latest decoded remote screen frame shared with the UI renderer.
 #[derive(Debug, Clone)]
 pub struct DecodedRemoteFrame {
     pub seq: u64,
     pub width: u32,
     pub height: u32,
+    pub rotation_deg: u16,
     pub codec: VideoCodec,
     pub rgba: Vec<u8>,
 }
@@ -148,10 +189,11 @@ pub struct ControllerSnapshot {
     pub remote_addr: String,
     pub transport_label: String,
     pub sas_code: String,
-    pub rtt_ms: Option<u64>,
+    pub rtt_ms: Option<u32>,
     pub fps: f32,
     pub codec_label: String,
     pub resolution: (u32, u32),
+    pub remote_display_info: Option<RemoteDisplayInfo>,
     pub status_text: String,
     pub offline_offer_code: String,
     pub last_diagnostic: Option<DiagnosticTriplet>,
@@ -170,6 +212,7 @@ impl Default for ControllerSnapshot {
             fps: 0.0,
             codec_label: String::new(),
             resolution: (0, 0),
+            remote_display_info: None,
             status_text: "Disconnected".into(),
             offline_offer_code: String::new(),
             last_diagnostic: None,
@@ -203,19 +246,169 @@ enum ControllerCommand {
     Disconnect { reason: String },
 }
 
-enum HostTransport {
-    WebRtc(Box<W2wRtcSession>),
-    Direct {
-        writer: DirectStreamWriter,
-        reader: DirectStreamReader,
+enum HostReaderEvent {
+    AuthRequest {
+        controller_name: String,
+        controller_platform: Platform,
+        sas_code: String,
+        caps: u32,
     },
+    Disconnected(String),
 }
 
-enum ControllerTransport {
+/// Priority outbound queue for the Host DirectStream writer thread:
+/// - Control messages (`Pong`, `AuthDecision`, `DisplayInfo`, `Disconnect`) are ALWAYS drained
+///   strictly before any media frame.
+/// - Media queue is bounded to capacity 2; stale non-IDR frames are dropped on backpressure and
+///   trigger an immediate IDR request.
+struct HostOutboundState {
+    controls: VecDeque<ControlMessage>,
+    media: VecDeque<MediaFrame>,
+    closed: bool,
+}
+
+struct HostOutboundQueue {
+    state: Mutex<HostOutboundState>,
+    cv: Condvar,
+    dropped_frames: AtomicU32,
+}
+
+impl HostOutboundQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HostOutboundState {
+                controls: VecDeque::new(),
+                media: VecDeque::with_capacity(HOST_MEDIA_QUEUE_CAPACITY),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            dropped_frames: AtomicU32::new(0),
+        }
+    }
+
+    fn push_control(&self, msg: ControlMessage) {
+        if let Ok(mut st) = self.state.lock() {
+            if !st.closed {
+                st.controls.push_back(msg);
+                self.cv.notify_one();
+            }
+        }
+    }
+
+    fn push_media(&self, frame: MediaFrame, keyframe_requested: &AtomicBool) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.closed {
+                return;
+            }
+            while st.media.len() >= HOST_MEDIA_QUEUE_CAPACITY {
+                // Prefer dropping an older non-IDR delta frame over a keyframe.
+                if let Some(pos) = st.media.iter().position(|f| !f.header.is_keyframe()) {
+                    st.media.remove(pos);
+                    keyframe_requested.store(true, Ordering::Release);
+                    self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    st.media.pop_front();
+                    self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            st.media.push_back(frame);
+            self.cv.notify_one();
+        }
+    }
+
+    fn take_dropped_count(&self) -> u32 {
+        self.dropped_frames.swap(0, Ordering::Relaxed)
+    }
+
+    fn pop_next(&self) -> Option<HostOutboundItem> {
+        let mut st = self.state.lock().ok()?;
+        loop {
+            if let Some(ctrl) = st.controls.pop_front() {
+                return Some(HostOutboundItem::Control(ctrl));
+            }
+            if st.closed {
+                return None;
+            }
+            if let Some(media) = st.media.pop_front() {
+                return Some(HostOutboundItem::Media(media));
+            }
+            st = self.cv.wait(st).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+            st.media.clear();
+            self.cv.notify_all();
+        }
+    }
+}
+
+enum HostOutboundItem {
+    Control(ControlMessage),
+    Media(MediaFrame),
+}
+
+struct HostDirectHandle {
+    writer: DirectStreamWriter,
+    outbound: Arc<HostOutboundQueue>,
+    reader_rx: Receiver<HostReaderEvent>,
+    reader_handle: Option<JoinHandle<()>>,
+    writer_handle: Option<JoinHandle<()>>,
+}
+
+impl HostDirectHandle {
+    fn shutdown(mut self, disconnect_reason: Option<&str>) {
+        if let Some(reason) = disconnect_reason {
+            let _ = self.writer.send_control(&ControlMessage::Disconnect {
+                reason: reason.to_string(),
+            });
+        }
+        self.outbound.close();
+        self.writer.close();
+        if let Some(h) = self.reader_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.writer_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+enum HostTransport {
     WebRtc(Box<W2wRtcSession>),
+    Direct(HostDirectHandle),
+}
+
+/// Established DirectStream connection after passing the 2.8s TUN-proof liveness probe.
+pub(crate) struct ProbedDirectConnection {
+    pub writer: DirectStreamWriter,
+    pub reader: DirectStreamReader,
+    pub first_packet: DirectPacket,
+    pub sas_code: String,
+    pub target: SocketAddr,
+}
+
+/// Failure detail when probing one or more DirectStream candidates.
+#[derive(Debug)]
+pub(crate) struct DirectProbeFailure {
+    pub last_error: String,
+    pub saw_post_connect_eof: bool,
+}
+
+enum EstablishedController {
+    WebRtc {
+        session: Box<W2wRtcSession>,
+        sas_code: String,
+        remote_addr: String,
+        transport_label: String,
+        resolved_platform: Option<Platform>,
+    },
     Direct {
-        writer: DirectStreamWriter,
-        reader: DirectStreamReader,
+        probed: ProbedDirectConnection,
+        transport_label: String,
+        resolved_platform: Option<Platform>,
     },
 }
 
@@ -226,7 +419,16 @@ struct SharedState {
     controller: Mutex<ControllerSnapshot>,
     latest_frame: Mutex<Option<Arc<DecodedRemoteFrame>>>,
     host_beacon_port: Mutex<Option<u16>>,
+    egui_ctx: Mutex<Option<egui::Context>>,
     shutdown_flag: AtomicBool,
+}
+
+fn request_ui_repaint(shared: &SharedState) {
+    if let Ok(guard) = shared.egui_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// Main desktop P2P coordinator owned by the UI (or headless runner).
@@ -280,6 +482,7 @@ impl DesktopEngine {
             controller: Mutex::new(ControllerSnapshot::default()),
             latest_frame: Mutex::new(None),
             host_beacon_port: Mutex::new(None),
+            egui_ctx: Mutex::new(None),
             shutdown_flag: AtomicBool::new(false),
         });
 
@@ -302,6 +505,13 @@ impl DesktopEngine {
                 preferred_host_port
             },
             prefer_h264: AtomicBool::new(is_h264_compiled()),
+        }
+    }
+
+    /// Store the `egui::Context` so decoded video frames and session events immediately wake UI repaints.
+    pub fn set_egui_context(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.shared.egui_ctx.lock() {
+            *guard = Some(ctx);
         }
     }
 
@@ -372,6 +582,8 @@ impl DesktopEngine {
                 net.preflight_diagnostic = diagnose_single_endpoint(&profile);
                 net.profile = profile;
                 net.stun_probing = false;
+                drop(net);
+                request_ui_repaint(&shared);
             });
     }
 
@@ -418,6 +630,7 @@ impl DesktopEngine {
         }
         *self.shared.host_beacon_port.lock().unwrap() = None;
         *self.shared.host.lock().unwrap() = HostSnapshot::default();
+        request_ui_repaint(&self.shared);
         if had_host {
             log_info("host", "Host listener stopped and all sockets closed");
         }
@@ -457,7 +670,6 @@ impl DesktopEngine {
     pub fn host_import_offline_offer(&self, offer_code: String) {
         if self.host_tx.lock().unwrap().is_none() {
             self.start_hosting();
-            // Brief yield so host listener initializes before receiving the command.
             thread::sleep(Duration::from_millis(20));
         }
         if let Some(tx) = self.host_tx.lock().unwrap().as_ref() {
@@ -468,6 +680,24 @@ impl DesktopEngine {
     // -------------------------------------------------------------------------
     // Controller (Viewer) lifecycle
     // -------------------------------------------------------------------------
+
+    /// Infer platform (especially `Platform::Android`) from recently discovered LAN/Overlay peers
+    /// matching any candidate IP so Android targets skip the WebRTC probe automatically.
+    fn infer_peer_platform(&self, targets: &[SocketAddr]) -> Option<Platform> {
+        let net = self.shared.network.lock().unwrap();
+        for target in targets {
+            let ip = target.ip();
+            let ip_str = ip.to_string();
+            for peer in &net.peers {
+                if peer.source_addr.ip() == ip
+                    || peer.beacon.overlay_ips.iter().any(|o| o == &ip_str)
+                {
+                    return Some(peer.beacon.platform);
+                }
+            }
+        }
+        None
+    }
 
     /// Connect to a LAN/Overlay discovered peer with automatic Overlay-first candidate ordering.
     pub fn connect_to_peer(&self, peer: &DiscoveredPeer, mode: TransportMode) {
@@ -487,7 +717,7 @@ impl DesktopEngine {
                 if peer.beacon.platform == Platform::Android {
                     TransportMode::DirectStream
                 } else {
-                    TransportMode::WebRtc
+                    TransportMode::Auto
                 }
             }
             other => other,
@@ -512,18 +742,23 @@ impl DesktopEngine {
     /// Connect directly to a LAN / Overlay IPv4 address (with optional `:port`, defaulting to 47821).
     pub fn connect_lan_ip(&self, raw: &str, mode: TransportMode) {
         let trimmed = raw.trim();
-        log_info("connect", format!("LAN IPv4 direct connect requested: '{trimmed}' (mode={mode:?})"));
+        log_info(
+            "connect",
+            format!("LAN IPv4 direct connect requested: '{trimmed}' (mode={mode:?})"),
+        );
 
         match parse_direct_target(trimmed, DEFAULT_HOST_PORT) {
             Ok(ParsedTarget::DirectIpv4(addr)) => {
-                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                let inferred = self.infer_peer_platform(&[addr]);
+                self.connect_direct_targets(vec![addr], addr.to_string(), inferred, mode);
             }
             Ok(ParsedTarget::DirectIpv6(addr)) => {
                 log_warn(
                     "connect",
                     format!("IPv6 address '{addr}' entered in LAN IPv4 field; connecting over IPv6"),
                 );
-                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                let inferred = self.infer_peer_platform(&[addr]);
+                self.connect_direct_targets(vec![addr], addr.to_string(), inferred, mode);
             }
             Ok(ParsedTarget::DirectHost(host_port)) => {
                 let _ = self.connect_resolved_hostname(&host_port, mode);
@@ -545,12 +780,16 @@ impl DesktopEngine {
     /// Connect directly to an IPv6 address (with or without brackets/port, defaulting to 47821).
     pub fn connect_ipv6(&self, raw: &str, mode: TransportMode) {
         let trimmed = raw.trim();
-        log_info("connect", format!("IPv6 direct connect requested: '{trimmed}' (mode={mode:?})"));
+        log_info(
+            "connect",
+            format!("IPv6 direct connect requested: '{trimmed}' (mode={mode:?})"),
+        );
 
         match parse_direct_target(trimmed, DEFAULT_HOST_PORT) {
             Ok(ParsedTarget::DirectIpv6(addr)) => {
                 log_info("connect", format!("Resolved IPv6 target: {addr}"));
-                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                let inferred = self.infer_peer_platform(&[addr]);
+                self.connect_direct_targets(vec![addr], addr.to_string(), inferred, mode);
             }
             Ok(other) => {
                 let err = format!("Expected an IPv6 address, got '{trimmed}' ({other:?})");
@@ -573,10 +812,6 @@ impl DesktopEngine {
     }
 
     /// Parse and connect to a QR payload (`w2w1:...`, `w2w://...`, IPv4, IPv6, or `hostname:port`).
-    ///
-    /// If the payload is a `w2w1:...` host direct-connect code containing Overlay / LAN / IPv6
-    /// candidates (generated by Android or Desktop Host), candidates are sorted `Overlay > LAN > IPv6`
-    /// and dialed automatically.
     pub fn connect_qr_payload(&self, payload: &str, mode: TransportMode) -> Result<String, String> {
         let trimmed = payload.trim();
         log_info(
@@ -648,11 +883,13 @@ impl DesktopEngine {
                     ));
                 }
 
-                // If this is a serverless WebRTC SDP Answer and we are waiting for one, apply it directly!
                 if sig.role == SignalRole::Answer
                     && self.controller_snapshot().phase == ControllerPhase::WaitingOfflineAnswer
                 {
-                    log_info("qr", "Decoded offline WebRTC Answer QR; applying to waiting offer");
+                    log_info(
+                        "qr",
+                        "Decoded offline WebRTC Answer QR; applying to waiting offer",
+                    );
                     self.controller_apply_offline_answer(code);
                     return Ok(format!("Applied offline Answer from {}", sig.device_name));
                 }
@@ -669,12 +906,14 @@ impl DesktopEngine {
             }
             ParsedTarget::DirectIpv4(addr) => {
                 log_info("qr", format!("QR resolved to IPv4 direct target {addr}"));
-                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                let inferred = self.infer_peer_platform(&[addr]);
+                self.connect_direct_targets(vec![addr], addr.to_string(), inferred, mode);
                 Ok(format!("Connecting to {addr}"))
             }
             ParsedTarget::DirectIpv6(addr) => {
                 log_info("qr", format!("QR resolved to IPv6 direct target {addr}"));
-                self.connect_direct_targets(vec![addr], addr.to_string(), None, mode);
+                let inferred = self.infer_peer_platform(&[addr]);
+                self.connect_direct_targets(vec![addr], addr.to_string(), inferred, mode);
                 Ok(format!("Connecting to {addr}"))
             }
             ParsedTarget::DirectHost(host_port) => {
@@ -687,7 +926,10 @@ impl DesktopEngine {
     /// Connect to any manually entered target (IPv4, IPv6, `w2w://`, `w2w1:`, or `hostname:port`).
     pub fn connect_manual(&self, target_str: &str, mode: TransportMode) {
         let trimmed = target_str.trim();
-        log_info("connect", format!("Manual direct connect requested: '{trimmed}' (mode={mode:?})"));
+        log_info(
+            "connect",
+            format!("Manual direct connect requested: '{trimmed}' (mode={mode:?})"),
+        );
         let _ = self.connect_qr_payload(trimmed, mode);
     }
 
@@ -713,7 +955,8 @@ impl DesktopEngine {
                     "connect",
                     format!("Resolved hostname '{host_port}' to {addrs:?}"),
                 );
-                self.connect_direct_targets(addrs, host_port.to_string(), None, mode);
+                let inferred = self.infer_peer_platform(&addrs);
+                self.connect_direct_targets(addrs, host_port.to_string(), inferred, mode);
                 Ok(format!("Connecting to {host_port}"))
             }
             Err(e) => {
@@ -741,6 +984,8 @@ impl DesktopEngine {
             suggested_action: suggestion.to_string(),
             severity: DiagnosticSeverity::Error,
         });
+        drop(ctrl);
+        request_ui_repaint(&self.shared);
     }
 
     fn connect_direct_targets(
@@ -812,6 +1057,8 @@ impl DesktopEngine {
         let prev_diag = ctrl.last_diagnostic.clone();
         *ctrl = ControllerSnapshot::default();
         ctrl.last_diagnostic = prev_diag;
+        drop(ctrl);
+        request_ui_repaint(&self.shared);
         if had_ctrl {
             log_info("connect", format!("Controller disconnected (reason={reason})"));
         }
@@ -830,7 +1077,7 @@ impl Drop for DesktopEngine {
 }
 
 // =============================================================================
-// Background Workers
+// Background Workers: LAN Discovery
 // =============================================================================
 
 fn run_discovery_loop(shared: Arc<SharedState>) {
@@ -889,6 +1136,182 @@ fn run_discovery_loop(shared: Arc<SharedState>) {
     }
 }
 
+// =============================================================================
+// Background Workers: Desktop Host (3-Thread Full-Duplex 120 FPS Architecture)
+// =============================================================================
+
+fn spawn_host_direct_threads(
+    writer: DirectStreamWriter,
+    mut reader: DirectStreamReader,
+    guard: Arc<Mutex<HostConsentGuard>>,
+    injector: Arc<Mutex<Option<Box<dyn InputInjector>>>>,
+    keyframe_requested: Arc<AtomicBool>,
+) -> HostDirectHandle {
+    let outbound = Arc::new(HostOutboundQueue::new());
+    let (reader_tx, reader_rx) = mpsc::channel();
+
+    // Immediately send Ping(seq=0) so connecting v1.0.4 controllers complete their liveness probe in <2ms!
+    outbound.push_control(ControlMessage::Ping {
+        seq: 0,
+        sent_ms: now_unix_ms(),
+    });
+
+    // Dedicated Thread 1: blocking reader dispatching inputs & Pong in <1-2ms.
+    let reader_outbound = Arc::clone(&outbound);
+    let reader_tx_clone = reader_tx.clone();
+    let reader_handle = thread::Builder::new()
+        .name("w2w-host-reader".into())
+        .spawn(move || {
+            let _ = reader.set_read_timeout(None);
+            loop {
+                match reader.read_packet() {
+                    Ok(Some(DirectPacket::Control(msg))) => match msg {
+                        ControlMessage::AuthRequest {
+                            controller_name,
+                            controller_platform,
+                            sas_code,
+                            caps,
+                        } => {
+                            let _ = reader_tx_clone.send(HostReaderEvent::AuthRequest {
+                                controller_name,
+                                controller_platform,
+                                sas_code,
+                                caps,
+                            });
+                        }
+                        ControlMessage::Ping { seq, sent_ms } => {
+                            reader_outbound.push_control(ControlMessage::Pong {
+                                seq,
+                                echoed_ms: sent_ms,
+                            });
+                        }
+                        ControlMessage::RequestKeyframe => {
+                            keyframe_requested.store(true, Ordering::Release);
+                        }
+                        ControlMessage::Disconnect { reason } => {
+                            let _ = reader_tx_clone.send(HostReaderEvent::Disconnected(format!(
+                                "Peer disconnected: {reason}"
+                            )));
+                            break;
+                        }
+                        ControlMessage::PointerEvent {
+                            action,
+                            x_norm,
+                            y_norm,
+                            button,
+                            delta_y,
+                        } => {
+                            let authorized = guard
+                                .lock()
+                                .map(|g| {
+                                    g.authorize_input_event(&ControlMessage::PointerEvent {
+                                        action,
+                                        x_norm,
+                                        y_norm,
+                                        button,
+                                        delta_y,
+                                    })
+                                    .is_ok()
+                                })
+                                .unwrap_or(false);
+                            if authorized {
+                                if let Ok(mut inj_guard) = injector.lock() {
+                                    if let Some(inj) = inj_guard.as_mut() {
+                                        let _ = inj.inject_pointer(
+                                            action, x_norm, y_norm, button, delta_y,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ControlMessage::KeyEvent {
+                            key_code,
+                            pressed,
+                            modifiers,
+                        } => {
+                            let authorized = guard
+                                .lock()
+                                .map(|g| {
+                                    g.authorize_input_event(&ControlMessage::KeyEvent {
+                                        key_code,
+                                        pressed,
+                                        modifiers,
+                                    })
+                                    .is_ok()
+                                })
+                                .unwrap_or(false);
+                            if authorized {
+                                if let Ok(mut inj_guard) = injector.lock() {
+                                    if let Some(inj) = inj_guard.as_mut() {
+                                        let _ = inj.inject_key(key_code, pressed, modifiers);
+                                    }
+                                }
+                            }
+                        }
+                        ControlMessage::AndroidNavAction { action } => {
+                            let authorized = guard
+                                .lock()
+                                .map(|g| {
+                                    g.authorize_input_event(&ControlMessage::AndroidNavAction {
+                                        action,
+                                    })
+                                    .is_ok()
+                                })
+                                .unwrap_or(false);
+                            if authorized {
+                                if let Ok(mut inj_guard) = injector.lock() {
+                                    if let Some(inj) = inj_guard.as_mut() {
+                                        let _ = inj.inject_android_nav(action);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Ok(Some(DirectPacket::Media(_))) | Ok(None) => {}
+                    Err(e) => {
+                        let _ = reader_tx_clone.send(HostReaderEvent::Disconnected(format!(
+                            "Direct stream closed: {e}"
+                        )));
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+
+    // Dedicated Thread 2: strict control-before-media writer thread.
+    let writer_clone = writer.clone();
+    let writer_outbound = Arc::clone(&outbound);
+    let writer_handle = thread::Builder::new()
+        .name("w2w-host-writer".into())
+        .spawn(move || {
+            while let Some(item) = writer_outbound.pop_next() {
+                let res = match item {
+                    HostOutboundItem::Control(msg) => writer_clone.send_control(&msg),
+                    HostOutboundItem::Media(frame) => writer_clone.send_media_frame(&frame),
+                };
+                if let Err(err) = res {
+                    let _ = reader_tx.send(HostReaderEvent::Disconnected(format!(
+                        "Stream write closed: {err}"
+                    )));
+                    writer_outbound.close();
+                    writer_clone.close();
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    HostDirectHandle {
+        writer,
+        outbound,
+        reader_rx,
+        reader_handle,
+        writer_handle,
+    }
+}
+
 fn run_host_worker(
     shared: Arc<SharedState>,
     rx: Receiver<HostCommand>,
@@ -902,6 +1325,8 @@ fn run_host_worker(
             let mut h = shared.host.lock().unwrap();
             h.phase = HostPhase::Idle;
             h.status_text = format!("Failed to bind host listener: {e}");
+            drop(h);
+            request_ui_repaint(&shared);
             return;
         }
     };
@@ -922,8 +1347,10 @@ fn run_host_worker(
         ),
     );
 
-    let mut guard = HostConsentGuard::new();
-    let _ = guard.arm_listening();
+    let guard = Arc::new(Mutex::new(HostConsentGuard::new()));
+    let _ = guard.lock().unwrap().arm_listening();
+    let injector: Arc<Mutex<Option<Box<dyn InputInjector>>>> = Arc::new(Mutex::new(None));
+    let keyframe_requested = Arc::new(AtomicBool::new(false));
 
     {
         let mut h = shared.host.lock().unwrap();
@@ -935,22 +1362,28 @@ fn run_host_worker(
         h.offline_answer_code.clear();
         h.status_text = format!("Hosting active on port {listen_port} — waiting for connection");
     }
+    request_ui_repaint(&shared);
 
     let mut active_transport: Option<HostTransport> = None;
     let mut active_session_id = String::new();
     let mut active_sas_expected: Option<String> = None;
     let mut active_transport_label = String::new();
     let mut active_remote_addr = String::new();
+    let mut active_peer_platform: Option<Platform> = None;
+    let mut effective_caps: u32 = 0;
 
     let mut capturer: Option<Box<dyn ScreenCapturer>> = None;
-    let mut injector: Option<Box<dyn InputInjector>> = None;
-    let mut encoder = None;
+    let mut encoder: Option<Box<dyn VideoEncoder>> = None;
     let mut frame_seq: u32 = 1;
-    let mut last_capture = Instant::now();
+    let mut last_sent_dims: Option<(u16, u16)> = None;
+    let mut last_frame_hash: Option<u64> = None;
+    let mut last_frame_sent = Instant::now() - HOST_STATIC_REFRESH_INTERVAL;
+    let mut next_capture_at = Instant::now();
     let mut stat_window_start = Instant::now();
     let mut stat_frames: u32 = 0;
     let mut stat_bytes: usize = 0;
-    let frame_interval = Duration::from_millis(45); // ~22 FPS smooth desktop cadence
+    let mut drop_window_start = Instant::now();
+    let mut drop_window_count: u32 = 0;
 
     while !shared.shutdown_flag.load(Ordering::Relaxed) {
         // 1. Handle UI commands
@@ -958,7 +1391,8 @@ fn run_host_worker(
             match cmd {
                 HostCommand::Stop => {
                     send_host_disconnect(&mut active_transport, "host_stopped");
-                    guard.disconnect("host_stopped");
+                    *injector.lock().unwrap() = None;
+                    guard.lock().unwrap().disconnect("host_stopped");
                     *shared.host_beacon_port.lock().unwrap() = None;
                     return;
                 }
@@ -989,7 +1423,8 @@ fn run_host_worker(
                                             active_sas_expected = Some(sas);
                                             active_transport_label = "WebRTC (Offline)".into();
                                             active_remote_addr = offer.device_name.clone();
-                                            active_transport = Some(HostTransport::WebRtc(Box::new(rtc)));
+                                            active_transport =
+                                                Some(HostTransport::WebRtc(Box::new(rtc)));
 
                                             let mut h = shared.host.lock().unwrap();
                                             h.offline_answer_code = answer_code;
@@ -997,6 +1432,8 @@ fn run_host_worker(
                                                 "Answer generated for {} — send Answer back and wait for peer",
                                                 offer.device_name
                                             );
+                                            drop(h);
+                                            request_ui_repaint(&shared);
                                         }
                                         Err(e) => {
                                             shared.host.lock().unwrap().status_text =
@@ -1019,87 +1456,116 @@ fn run_host_worker(
                 HostCommand::Accept {
                     session_id,
                     sas_code,
-                } => match guard.confirm_by_local_user(&session_id, &sas_code) {
-                    Ok(decision) => {
-                        let _ = send_host_control(&mut active_transport, &decision);
-                        let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
-                            Ok(c) => c,
-                            Err(err) => {
-                                log_warn(
-                                    "codec",
-                                    format!("Native capturer unavailable ({err}), using synthetic fallback"),
-                                );
-                                Box::new(SyntheticCapturer::new(1280, 720))
-                            }
-                        };
-                        let inj: Box<dyn InputInjector> = match create_native_injector() {
-                            Ok(i) => i,
-                            Err(err) => {
-                                log_warn(
-                                    "host",
-                                    format!("Native input injector unavailable ({err}), using noop injector"),
-                                );
-                                Box::new(NoopInputInjector)
-                            }
-                        };
-                        let enc = match create_preferred_encoder(prefer_h264, 1600, 75) {
-                            Ok(e) => Some(e),
-                            Err(err) => {
-                                log_error("codec", format!("Video encoder init failed: {err}"));
-                                None
-                            }
-                        };
-                        let cap_name = cap.backend_name().to_string();
-                        let codec_name = enc
-                            .as_ref()
-                            .map(|e| codec_display_name(e.codec()))
-                            .unwrap_or("None")
-                            .to_string();
-                        log_info(
-                            "codec",
-                            format!(
-                                "Host pipeline initialized: capture='{}', codec='{}', transport='{}'",
-                                cap_name, codec_name, active_transport_label
-                            ),
-                        );
-                        capturer = Some(cap);
-                        injector = Some(inj);
-                        encoder = enc;
-                        frame_seq = 1;
-                        stat_window_start = Instant::now();
-                        stat_frames = 0;
-                        stat_bytes = 0;
+                } => {
+                    let confirm_res = guard
+                        .lock()
+                        .unwrap()
+                        .confirm_by_local_user(&session_id, &sas_code);
+                    match confirm_res {
+                        Ok(decision) => {
+                            let _ = send_host_control(&mut active_transport, &decision);
+                            let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    log_warn(
+                                        "codec",
+                                        format!(
+                                            "Native capturer unavailable ({err}), using synthetic fallback"
+                                        ),
+                                    );
+                                    Box::new(SyntheticCapturer::new(1280, 720))
+                                }
+                            };
+                            let inj: Box<dyn InputInjector> = match create_native_injector() {
+                                Ok(i) => i,
+                                Err(err) => {
+                                    log_warn(
+                                        "host",
+                                        format!(
+                                            "Native input injector unavailable ({err}), using noop injector"
+                                        ),
+                                    );
+                                    Box::new(NoopInputInjector)
+                                }
+                            };
+                            // 1280px long-edge for Android peers (mobile decode efficiency), 1600px for Desktop-to-Desktop.
+                            let max_long_edge = if active_peer_platform == Some(Platform::Android) {
+                                1280
+                            } else {
+                                1600
+                            };
+                            let enc = match create_preferred_encoder(prefer_h264, max_long_edge, 75)
+                            {
+                                Ok(e) => Some(e),
+                                Err(err) => {
+                                    log_error("codec", format!("Video encoder init failed: {err}"));
+                                    None
+                                }
+                            };
+                            let cap_name = cap.backend_name().to_string();
+                            let codec_name = enc
+                                .as_ref()
+                                .map(|e| codec_display_name(e.codec()))
+                                .unwrap_or("None")
+                                .to_string();
+                            log_info(
+                                "codec",
+                                format!(
+                                    "Host pipeline initialized: capture='{}', codec='{}', max_long_edge={}, caps=0x{:X}, transport='{}'",
+                                    cap_name, codec_name, max_long_edge, effective_caps, active_transport_label
+                                ),
+                            );
+                            capturer = Some(cap);
+                            *injector.lock().unwrap() = Some(inj);
+                            encoder = enc;
+                            frame_seq = 1;
+                            last_sent_dims = None;
+                            last_frame_hash = None;
+                            keyframe_requested.store(true, Ordering::Release);
+                            next_capture_at = Instant::now();
+                            stat_window_start = Instant::now();
+                            stat_frames = 0;
+                            stat_bytes = 0;
+                            drop_window_start = Instant::now();
+                            drop_window_count = 0;
 
-                        let mut h = shared.host.lock().unwrap();
-                        if let Some(req) = h.pending_approval.take() {
-                            h.active_peer_name = Some(req.controller_name.clone());
-                            h.active_peer_platform = Some(req.controller_platform);
-                            h.active_sas_code = Some(req.sas_code.clone());
-                            h.status_text =
-                                format!("Sharing screen with {} (SAS {})", req.controller_name, req.sas_code);
+                            let mut h = shared.host.lock().unwrap();
+                            if let Some(req) = h.pending_approval.take() {
+                                h.active_peer_name = Some(req.controller_name.clone());
+                                h.active_peer_platform = Some(req.controller_platform);
+                                h.active_sas_code = Some(req.sas_code.clone());
+                                h.status_text = format!(
+                                    "Sharing screen with {} (SAS {})",
+                                    req.controller_name, req.sas_code
+                                );
+                            }
+                            h.phase = HostPhase::Sharing;
+                            h.transport_label = active_transport_label.clone();
+                            h.capture_backend = cap_name;
+                            h.codec_label = codec_name;
+                            drop(h);
+                            request_ui_repaint(&shared);
                         }
-                        h.phase = HostPhase::Sharing;
-                        h.transport_label = active_transport_label.clone();
-                        h.capture_backend = cap_name;
-                        h.codec_label = codec_name;
+                        Err(e) => {
+                            log_error("host", format!("Host confirmation failed: {e}"));
+                            shared.host.lock().unwrap().status_text =
+                                format!("Confirmation error: {e}");
+                        }
                     }
-                    Err(e) => {
-                        log_error("host", format!("Host confirmation failed: {e}"));
-                        shared.host.lock().unwrap().status_text =
-                            format!("Confirmation error: {e}");
-                    }
-                },
+                }
                 HostCommand::Reject { reason } => {
-                    let decision = guard.reject_by_local_user(&reason);
+                    let decision = guard.lock().unwrap().reject_by_local_user(&reason);
                     let _ = send_host_control(&mut active_transport, &decision);
                     send_host_disconnect(&mut active_transport, &reason);
                     reset_host_to_listening(
                         &shared,
-                        &mut guard,
+                        &guard,
+                        &injector,
                         &mut active_transport,
                         &mut capturer,
-                        &mut injector,
                         &mut encoder,
+                        &mut active_peer_platform,
+                        &mut effective_caps,
                         listen_port,
                         "Request rejected — waiting for new connection",
                     );
@@ -1120,11 +1586,8 @@ fn run_host_worker(
                 } else {
                     "0.0.0.0:0".parse().unwrap()
                 };
-                let (rtc, answer_sdp) = W2wRtcSession::new_answerer(
-                    rtc_bind,
-                    Vec::new(),
-                    &offer.sdp_or_offer,
-                )?;
+                let (rtc, answer_sdp) =
+                    W2wRtcSession::new_answerer(rtc_bind, Vec::new(), &offer.sdp_or_offer)?;
                 let answer_sig = rtc.build_compact_signal(
                     &offer.session_id,
                     dev_name.clone(),
@@ -1142,7 +1605,8 @@ fn run_host_worker(
                         peer_addr,
                     } => {
                         active_session_id = offer.session_id.clone();
-                        active_sas_expected = Some(compute_sas_code(&offer.sas_nonce, &host_nonce));
+                        active_sas_expected =
+                            Some(compute_sas_code(&offer.sas_nonce, &host_nonce));
                         active_transport_label = if peer_addr.is_ipv6() {
                             "WebRTC IPv6 (DTLS-SRTP)".into()
                         } else {
@@ -1154,6 +1618,7 @@ fn run_host_worker(
                             "Establishing encrypted WebRTC channel with {}…",
                             offer.device_name
                         );
+                        request_ui_repaint(&shared);
                     }
                     AcceptedHostPeer::DirectStream {
                         writer,
@@ -1168,30 +1633,64 @@ fn run_host_worker(
                             "LAN/Overlay Direct Stream".into()
                         };
                         active_remote_addr = peer_addr.to_string();
-                        active_transport = Some(HostTransport::Direct { writer, reader });
+                        let direct_handle = spawn_host_direct_threads(
+                            writer,
+                            reader,
+                            Arc::clone(&guard),
+                            Arc::clone(&injector),
+                            Arc::clone(&keyframe_requested),
+                        );
+                        active_transport = Some(HostTransport::Direct(direct_handle));
                         shared.host.lock().unwrap().status_text =
                             format!("Incoming direct stream from {peer_addr}…");
+                        request_ui_repaint(&shared);
                     }
                 },
                 Ok(None) => {}
                 Err(e) => {
-                    log_warn("host", format!("Incoming host connection rejected/failed: {e}"));
+                    log_warn(
+                        "host",
+                        format!("Incoming host connection rejected/failed: {e}"),
+                    );
                 }
             }
         }
 
-        // 3. Poll active transport for incoming control messages
-        let mut incoming_controls: Vec<ControlMessage> = Vec::new();
+        // 3. Poll transport events (DirectStream reader events OR WebRTC poll)
         let mut peer_disconnected: Option<String> = None;
+        let mut pending_auth_requests: Vec<(String, Platform, String, u32)> = Vec::new();
+        let mut webrtc_controls: Vec<ControlMessage> = Vec::new();
 
         if let Some(transport) = active_transport.as_mut() {
             match transport {
+                HostTransport::Direct(direct) => {
+                    while let Ok(ev) = direct.reader_rx.try_recv() {
+                        match ev {
+                            HostReaderEvent::AuthRequest {
+                                controller_name,
+                                controller_platform,
+                                sas_code,
+                                caps,
+                            } => {
+                                pending_auth_requests.push((
+                                    controller_name,
+                                    controller_platform,
+                                    sas_code,
+                                    caps,
+                                ));
+                            }
+                            HostReaderEvent::Disconnected(reason) => {
+                                peer_disconnected = Some(reason);
+                            }
+                        }
+                    }
+                }
                 HostTransport::WebRtc(rtc) => match rtc.poll() {
                     Ok(events) => {
                         for ev in events {
                             match ev {
                                 RtcSessionEvent::ControlMessage(msg) => {
-                                    incoming_controls.push(msg);
+                                    webrtc_controls.push(msg);
                                 }
                                 RtcSessionEvent::Disconnected => {
                                     peer_disconnected = Some("WebRTC peer disconnected".into());
@@ -1204,72 +1703,24 @@ fn run_host_worker(
                         peer_disconnected = Some(format!("WebRTC error: {e}"));
                     }
                 },
-                HostTransport::Direct { reader, .. } => match reader.read_packet() {
-                    Ok(Some(DirectPacket::Control(msg))) => incoming_controls.push(msg),
-                    Ok(Some(DirectPacket::Media(_))) => {}
-                    Ok(None) => {}
-                    Err(e) => {
-                        peer_disconnected = Some(format!("Direct stream closed: {e}"));
-                    }
-                },
             }
         }
 
-        for msg in incoming_controls {
+        // Handle WebRTC control messages immediately
+        for msg in webrtc_controls {
             match msg {
                 ControlMessage::AuthRequest {
                     controller_name,
                     controller_platform,
                     sas_code,
+                    caps,
                 } => {
-                    let effective_sas = active_sas_expected.clone().unwrap_or(sas_code);
-                    if active_session_id.is_empty() {
-                        active_session_id = format!("sess-{}", random_hex(4));
-                    }
-                    match guard.submit_remote_request(
-                        &active_session_id,
-                        &controller_name,
+                    pending_auth_requests.push((
+                        controller_name,
                         controller_platform,
-                        &effective_sas,
-                    ) {
-                        Ok(req) => {
-                            log_info(
-                                "host",
-                                format!(
-                                    "Incoming AuthRequest from '{}' ({}) via {} [{}] — SAS {}",
-                                    req.controller_name,
-                                    req.controller_platform,
-                                    active_transport_label,
-                                    active_remote_addr,
-                                    req.sas_code
-                                ),
-                            );
-                            let mut h = shared.host.lock().unwrap();
-                            h.phase = HostPhase::AwaitingConfirm;
-                            h.pending_approval = Some(PendingHostApproval {
-                                session_id: req.session_id,
-                                controller_name: req.controller_name.clone(),
-                                controller_platform: req.controller_platform,
-                                sas_code: req.sas_code.clone(),
-                                remote_addr: active_remote_addr.clone(),
-                                transport_label: active_transport_label.clone(),
-                            });
-                            h.status_text = format!(
-                                "Confirm request from {} (SAS {})",
-                                req.controller_name, req.sas_code
-                            );
-                        }
-                        Err(e) => {
-                            log_warn("host", format!("Rejected AuthRequest by consent guard: {e}"));
-                            let _ = send_host_control(
-                                &mut active_transport,
-                                &ControlMessage::AuthDecision {
-                                    accepted: false,
-                                    reason: Some(e.to_string()),
-                                },
-                            );
-                        }
-                    }
+                        sas_code,
+                        caps,
+                    ));
                 }
                 ControlMessage::Ping { seq, sent_ms } => {
                     let _ = send_host_control(
@@ -1279,6 +1730,9 @@ fn run_host_worker(
                             echoed_ms: sent_ms,
                         },
                     );
+                }
+                ControlMessage::RequestKeyframe => {
+                    keyframe_requested.store(true, Ordering::Release);
                 }
                 ControlMessage::Disconnect { reason } => {
                     peer_disconnected = Some(format!("Peer disconnected: {reason}"));
@@ -1290,15 +1744,19 @@ fn run_host_worker(
                     button,
                     delta_y,
                 } => {
-                    let check_msg = ControlMessage::PointerEvent {
-                        action,
-                        x_norm,
-                        y_norm,
-                        button,
-                        delta_y,
-                    };
-                    if guard.authorize_input_event(&check_msg).is_ok() {
-                        if let Some(inj) = injector.as_mut() {
+                    let ok = guard
+                        .lock()
+                        .unwrap()
+                        .authorize_input_event(&ControlMessage::PointerEvent {
+                            action,
+                            x_norm,
+                            y_norm,
+                            button,
+                            delta_y,
+                        })
+                        .is_ok();
+                    if ok {
+                        if let Some(inj) = injector.lock().unwrap().as_mut() {
                             let _ = inj.inject_pointer(action, x_norm, y_norm, button, delta_y);
                         }
                     }
@@ -1308,21 +1766,29 @@ fn run_host_worker(
                     pressed,
                     modifiers,
                 } => {
-                    let check_msg = ControlMessage::KeyEvent {
-                        key_code,
-                        pressed,
-                        modifiers,
-                    };
-                    if guard.authorize_input_event(&check_msg).is_ok() {
-                        if let Some(inj) = injector.as_mut() {
+                    let ok = guard
+                        .lock()
+                        .unwrap()
+                        .authorize_input_event(&ControlMessage::KeyEvent {
+                            key_code,
+                            pressed,
+                            modifiers,
+                        })
+                        .is_ok();
+                    if ok {
+                        if let Some(inj) = injector.lock().unwrap().as_mut() {
                             let _ = inj.inject_key(key_code, pressed, modifiers);
                         }
                     }
                 }
                 ControlMessage::AndroidNavAction { action } => {
-                    let check_msg = ControlMessage::AndroidNavAction { action };
-                    if guard.authorize_input_event(&check_msg).is_ok() {
-                        if let Some(inj) = injector.as_mut() {
+                    let ok = guard
+                        .lock()
+                        .unwrap()
+                        .authorize_input_event(&ControlMessage::AndroidNavAction { action })
+                        .is_ok();
+                    if ok {
+                        if let Some(inj) = injector.lock().unwrap().as_mut() {
                             let _ = inj.inject_android_nav(action);
                         }
                     }
@@ -1331,81 +1797,230 @@ fn run_host_worker(
             }
         }
 
+        // Process any incoming AuthRequest through HostConsentGuard (mandatory physical confirmation!)
+        for (controller_name, controller_platform, sas_code, peer_caps) in pending_auth_requests {
+            let effective_sas = active_sas_expected.clone().unwrap_or(sas_code);
+            if active_session_id.is_empty() {
+                active_session_id = format!("sess-{}", random_hex(4));
+            }
+            active_peer_platform = Some(controller_platform);
+            effective_caps = LOCAL_CAPABILITIES & peer_caps;
+
+            let req_res = guard.lock().unwrap().submit_remote_request(
+                &active_session_id,
+                &controller_name,
+                controller_platform,
+                &effective_sas,
+            );
+            match req_res {
+                Ok(req) => {
+                    log_info(
+                        "host",
+                        format!(
+                            "Incoming AuthRequest from '{}' ({}) via {} [{}] — SAS {} (peer_caps=0x{:X}, eff=0x{:X})",
+                            req.controller_name,
+                            req.controller_platform,
+                            active_transport_label,
+                            active_remote_addr,
+                            req.sas_code,
+                            peer_caps,
+                            effective_caps
+                        ),
+                    );
+                    let mut h = shared.host.lock().unwrap();
+                    h.phase = HostPhase::AwaitingConfirm;
+                    h.pending_approval = Some(PendingHostApproval {
+                        session_id: req.session_id,
+                        controller_name: req.controller_name.clone(),
+                        controller_platform: req.controller_platform,
+                        sas_code: req.sas_code.clone(),
+                        remote_addr: active_remote_addr.clone(),
+                        transport_label: active_transport_label.clone(),
+                    });
+                    h.status_text = format!(
+                        "Confirm request from {} (SAS {})",
+                        req.controller_name, req.sas_code
+                    );
+                    drop(h);
+                    request_ui_repaint(&shared);
+                }
+                Err(e) => {
+                    log_warn("host", format!("Rejected AuthRequest by consent guard: {e}"));
+                    let _ = send_host_control(
+                        &mut active_transport,
+                        &ControlMessage::AuthDecision {
+                            accepted: false,
+                            reason: Some(e.to_string()),
+                            caps: LOCAL_CAPABILITIES,
+                        },
+                    );
+                }
+            }
+        }
+
         if let Some(reason) = peer_disconnected {
-            log_info("host", format!("Peer disconnected; returning to listening: {reason}"));
+            log_info(
+                "host",
+                format!("Peer disconnected; returning to listening: {reason}"),
+            );
             reset_host_to_listening(
                 &shared,
-                &mut guard,
+                &guard,
+                &injector,
                 &mut active_transport,
                 &mut capturer,
-                &mut injector,
                 &mut encoder,
+                &mut active_peer_platform,
+                &mut effective_caps,
                 listen_port,
                 &reason,
             );
             continue;
         }
 
-        // 4. Capture, encode, and stream ONLY when HostConsentGuard explicitly permits it!
-        if guard.can_send_media() && last_capture.elapsed() >= frame_interval {
-            last_capture = Instant::now();
+        // 4. Capture, encode, and stream at 120 FPS ceiling (8ms cadence) ONLY when HostConsentGuard permits!
+        let can_send_media = guard.lock().unwrap().can_send_media();
+        if can_send_media && Instant::now() >= next_capture_at {
+            next_capture_at = Instant::now() + HOST_CAPTURE_INTERVAL;
+
+            // Check sustained media queue drops for graceful bitrate step-down.
+            if let Some(HostTransport::Direct(direct)) = active_transport.as_ref() {
+                drop_window_count = drop_window_count.saturating_add(direct.outbound.take_dropped_count());
+                if drop_window_start.elapsed() >= Duration::from_secs(2) {
+                    if drop_window_count >= 8 {
+                        if let Some(enc) = encoder.as_mut() {
+                            let cur = enc.current_bitrate_bps();
+                            if cur > MIN_H264_BITRATE_BPS {
+                                let next_bps = ((cur as u64 * 3) / 4).max(MIN_H264_BITRATE_BPS as u64) as u32;
+                                log_warn(
+                                    "codec",
+                                    format!(
+                                        "Sustained media backpressure ({drop_window_count} drops/2s); stepping bitrate {cur} -> {next_bps} bps"
+                                    ),
+                                );
+                                enc.set_bitrate(next_bps);
+                                keyframe_requested.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    drop_window_count = 0;
+                    drop_window_start = Instant::now();
+                }
+            }
+
             if let (Some(cap), Some(enc), Some(transport)) =
                 (capturer.as_mut(), encoder.as_mut(), active_transport.as_mut())
             {
-                if let Ok(screen) = cap.capture_frame() {
-                    let force_kf = frame_seq == 1;
-                    if let Ok(pkt) = enc.encode(&screen, force_kf) {
-                        if let Ok(media_frame) = MediaFrame::new(
-                            pkt.codec,
-                            pkt.keyframe,
-                            pkt.width,
-                            pkt.height,
-                            frame_seq,
-                            now_unix_ms(),
-                            pkt.data,
-                        ) {
-                            let frame_bytes = media_frame.payload.len();
-                            let send_res = match transport {
-                                HostTransport::WebRtc(rtc) => rtc
-                                    .send_media_frame_guarded(&media_frame, &guard)
-                                    .map_err(|e| e.to_string()),
-                                HostTransport::Direct { writer, .. } => guard
-                                    .authorize_media_send()
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|_| {
-                                        writer
-                                            .send_media_frame(&media_frame)
-                                            .map_err(|e| e.to_string())
-                                    }),
-                            };
+                let force_kf = frame_seq == 1 || keyframe_requested.swap(false, Ordering::AcqRel);
+                let periodic_refresh = last_frame_sent.elapsed() >= HOST_STATIC_REFRESH_INTERVAL;
 
-                            if send_res.is_ok() {
-                                frame_seq = frame_seq.wrapping_add(1);
-                                stat_frames += 1;
-                                stat_bytes += frame_bytes;
-                                let elapsed = stat_window_start.elapsed().as_secs_f32();
-                                if elapsed >= 1.0 {
-                                    let fps = stat_frames as f32 / elapsed;
-                                    let kbps = (stat_bytes as f32 * 8.0 / 1000.0) / elapsed;
-                                    let mut h = shared.host.lock().unwrap();
-                                    h.fps = fps;
-                                    h.bitrate_kbps = kbps;
-                                    h.resolution = (pkt.width as u32, pkt.height as u32);
-                                    stat_frames = 0;
-                                    stat_bytes = 0;
-                                    stat_window_start = Instant::now();
+                let maybe_screen = match cap.capture_frame_if_changed() {
+                    Ok(CaptureOutcome::Frame(f)) => Some(f),
+                    Ok(CaptureOutcome::Unchanged) => {
+                        if force_kf || periodic_refresh {
+                            cap.capture_frame().ok()
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                };
+
+                if let Some(screen) = maybe_screen {
+                    // Refresh capture backend label if DXGI fell back to FastGDI dynamically.
+                    let cur_backend = cap.backend_name();
+                    {
+                        let mut h = shared.host.lock().unwrap();
+                        if h.capture_backend != cur_backend {
+                            h.capture_backend = cur_backend.to_string();
+                        }
+                    }
+
+                    let hash = fast_frame_hash(screen.width, screen.height, &screen.rgba);
+                    let changed = last_frame_hash != Some(hash);
+
+                    if changed || force_kf || periodic_refresh {
+                        if let Ok(pkt) = enc.encode(&screen, force_kf) {
+                            // Notify peer of resolution changes when CAP_DISPLAY_INFO is negotiated.
+                            let dims = (pkt.width, pkt.height);
+                            if last_sent_dims != Some(dims) {
+                                last_sent_dims = Some(dims);
+                                if (effective_caps & CAP_DISPLAY_INFO) != 0 {
+                                    let info = ControlMessage::DisplayInfo {
+                                        width: pkt.width,
+                                        height: pkt.height,
+                                        rotation_deg: 0,
+                                        content_left: 0.0,
+                                        content_top: 0.0,
+                                        content_right: 1.0,
+                                        content_bottom: 1.0,
+                                    };
+                                    let _ = send_host_control_ref(transport, &info);
                                 }
-                            } else if let Err(err) = send_res {
-                                reset_host_to_listening(
-                                    &shared,
-                                    &mut guard,
-                                    &mut active_transport,
-                                    &mut capturer,
-                                    &mut injector,
-                                    &mut encoder,
-                                    listen_port,
-                                    &format!("Stream stopped: {err}"),
-                                );
+                            }
+
+                            if let Ok(media_frame) = MediaFrame::new(
+                                pkt.codec,
+                                pkt.keyframe,
+                                pkt.width,
+                                pkt.height,
+                                frame_seq,
+                                now_unix_ms(),
+                                pkt.data,
+                            ) {
+                                let frame_bytes = media_frame.payload.len();
+                                let send_res = match transport {
+                                    HostTransport::WebRtc(rtc) => {
+                                        let g = guard.lock().unwrap();
+                                        rtc.send_media_frame_guarded(&media_frame, &g)
+                                            .map_err(|e| e.to_string())
+                                    }
+                                    HostTransport::Direct(direct) => {
+                                        let auth = guard.lock().unwrap().authorize_media_send();
+                                        match auth {
+                                            Ok(()) => {
+                                                direct
+                                                    .outbound
+                                                    .push_media(media_frame, &keyframe_requested);
+                                                Ok(())
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    }
+                                };
+
+                                if send_res.is_ok() {
+                                    last_frame_hash = Some(hash);
+                                    last_frame_sent = Instant::now();
+                                    frame_seq = frame_seq.wrapping_add(1);
+                                    stat_frames += 1;
+                                    stat_bytes += frame_bytes;
+                                    let elapsed = stat_window_start.elapsed().as_secs_f32();
+                                    if elapsed >= 1.0 {
+                                        let fps = stat_frames as f32 / elapsed;
+                                        let kbps = (stat_bytes as f32 * 8.0 / 1000.0) / elapsed;
+                                        let mut h = shared.host.lock().unwrap();
+                                        h.fps = fps;
+                                        h.bitrate_kbps = kbps;
+                                        h.resolution = (pkt.width as u32, pkt.height as u32);
+                                        stat_frames = 0;
+                                        stat_bytes = 0;
+                                        stat_window_start = Instant::now();
+                                    }
+                                } else if let Err(err) = send_res {
+                                    reset_host_to_listening(
+                                        &shared,
+                                        &guard,
+                                        &injector,
+                                        &mut active_transport,
+                                        &mut capturer,
+                                        &mut encoder,
+                                        &mut active_peer_platform,
+                                        &mut effective_caps,
+                                        listen_port,
+                                        &format!("Stream stopped: {err}"),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1413,35 +2028,55 @@ fn run_host_worker(
             }
         }
 
-        thread::sleep(Duration::from_millis(4));
+        // Tight sleep when actively sharing (1ms), relaxed sleep when idle listening (10ms).
+        if can_send_media {
+            let now = Instant::now();
+            if next_capture_at > now {
+                let wait = (next_capture_at - now).min(Duration::from_millis(2));
+                thread::sleep(wait);
+            }
+        } else if active_transport.is_some() {
+            thread::sleep(Duration::from_millis(4));
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     send_host_disconnect(&mut active_transport, "shutdown");
+    *injector.lock().unwrap() = None;
     *shared.host_beacon_port.lock().unwrap() = None;
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reset_host_to_listening(
     shared: &Arc<SharedState>,
-    guard: &mut HostConsentGuard,
+    guard: &Arc<Mutex<HostConsentGuard>>,
+    injector: &Arc<Mutex<Option<Box<dyn InputInjector>>>>,
     active_transport: &mut Option<HostTransport>,
     capturer: &mut Option<Box<dyn ScreenCapturer>>,
-    injector: &mut Option<Box<dyn InputInjector>>,
-    encoder: &mut Option<Box<dyn crate::codec::VideoEncoder>>,
+    encoder: &mut Option<Box<dyn VideoEncoder>>,
+    active_peer_platform: &mut Option<Platform>,
+    effective_caps: &mut u32,
     listen_port: u16,
     status: &str,
 ) {
+    *injector.lock().unwrap() = None;
     if let Some(t) = active_transport.take() {
         match t {
             HostTransport::WebRtc(mut rtc) => rtc.disconnect(),
-            HostTransport::Direct { writer, .. } => writer.close(),
+            HostTransport::Direct(direct) => direct.shutdown(None),
         }
     }
     *capturer = None;
-    *injector = None;
     *encoder = None;
-    guard.disconnect(status);
-    let _ = guard.arm_listening();
+    *active_peer_platform = None;
+    *effective_caps = 0;
+
+    {
+        let mut g = guard.lock().unwrap();
+        g.disconnect(status);
+        let _ = g.arm_listening();
+    }
 
     let mut h = shared.host.lock().unwrap();
     h.phase = HostPhase::Listening { port: listen_port };
@@ -1453,31 +2088,168 @@ fn reset_host_to_listening(
     h.bitrate_kbps = 0.0;
     h.resolution = (0, 0);
     h.status_text = status.to_string();
+    drop(h);
+    request_ui_repaint(shared);
 }
 
-fn send_host_control(transport: &mut Option<HostTransport>, msg: &ControlMessage) -> Result<(), String> {
+fn send_host_control_ref(transport: &mut HostTransport, msg: &ControlMessage) -> Result<(), String> {
     match transport {
-        Some(HostTransport::WebRtc(rtc)) => rtc.send_control(msg).map_err(|e| e.to_string()),
-        Some(HostTransport::Direct { writer, .. }) => {
-            writer.send_control(msg).map_err(|e| e.to_string())
+        HostTransport::WebRtc(rtc) => rtc.send_control(msg).map_err(|e| e.to_string()),
+        HostTransport::Direct(direct) => {
+            direct.outbound.push_control(msg.clone());
+            Ok(())
         }
+    }
+}
+
+fn send_host_control(
+    transport: &mut Option<HostTransport>,
+    msg: &ControlMessage,
+) -> Result<(), String> {
+    match transport {
+        Some(t) => send_host_control_ref(t, msg),
         None => Err("no active host transport".into()),
     }
 }
 
 fn send_host_disconnect(transport: &mut Option<HostTransport>, reason: &str) {
-    let _ = send_host_control(
-        transport,
-        &ControlMessage::Disconnect {
-            reason: reason.to_string(),
-        },
-    );
     if let Some(t) = transport.take() {
         match t {
-            HostTransport::WebRtc(mut rtc) => rtc.disconnect(),
-            HostTransport::Direct { writer, .. } => writer.close(),
+            HostTransport::WebRtc(mut rtc) => {
+                let _ = rtc.send_control(&ControlMessage::Disconnect {
+                    reason: reason.to_string(),
+                });
+                rtc.disconnect();
+            }
+            HostTransport::Direct(direct) => direct.shutdown(Some(reason)),
         }
     }
+}
+
+// =============================================================================
+// Background Workers: Desktop Controller (2-Thread + TUN-Proof Liveness Probe)
+// =============================================================================
+
+/// Dial a single DirectStream candidate, send `AuthRequest { caps: LOCAL_CAPABILITIES }`, and wait
+/// up to `probe_timeout` (2.8s) for the first valid `"WK"` / `"W2"` packet before switching to
+/// pure blocking `read_timeout = None`.
+pub(crate) fn probe_single_direct_candidate(
+    target: SocketAddr,
+    local_name: &str,
+    local_platform: Platform,
+    connect_timeout: Duration,
+    probe_timeout: Duration,
+) -> Result<ProbedDirectConnection, (String, bool)> {
+    let (writer, mut reader) =
+        connect_direct_stream(target, connect_timeout, Some(probe_timeout)).map_err(|e| {
+            (format!("{target}: {e}"), false)
+        })?;
+
+    let sas = compute_sas_code(local_name, &random_hex(6));
+    let auth_req = ControlMessage::AuthRequest {
+        controller_name: local_name.to_string(),
+        controller_platform: local_platform,
+        sas_code: sas.clone(),
+        caps: LOCAL_CAPABILITIES,
+    };
+    if let Err(e) = writer.send_control(&auth_req) {
+        writer.close();
+        return Err((format!("{target}: failed sending AuthRequest: {e}"), true));
+    }
+
+    let deadline = Instant::now() + probe_timeout;
+    loop {
+        match reader.read_packet() {
+            Ok(Some(first_packet)) => {
+                // Switch to pure blocking mode for the active session reader thread.
+                if let Err(e) = reader.set_read_timeout(None) {
+                    log_warn(
+                        "connect",
+                        format!("Failed clearing read timeout on {target}: {e}"),
+                    );
+                }
+                log_info(
+                    "connect",
+                    format!("DirectStream candidate {target} passed liveness probe"),
+                );
+                return Ok(ProbedDirectConnection {
+                    writer,
+                    reader,
+                    first_packet,
+                    sas_code: sas,
+                    target,
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    writer.close();
+                    return Err((
+                        format!(
+                            "{target}: timed out waiting for first WK/W2 packet ({}ms)",
+                            probe_timeout.as_millis()
+                        ),
+                        true,
+                    ));
+                }
+            }
+            Err(StreamError::Io(io_err)) => {
+                let post_eof = matches!(
+                    io_err.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::TimedOut
+                );
+                writer.close();
+                return Err((format!("{target}: {io_err}"), post_eof));
+            }
+            Err(other) => {
+                writer.close();
+                return Err((format!("{target}: {other}"), true));
+            }
+        }
+    }
+}
+
+/// Probe a prioritized list of DirectStream candidates sequentially, skipping any candidate that
+/// suffers a TUN blackhole EOF or 2.8s liveness timeout and continuing to the next healthy peer.
+pub(crate) fn probe_direct_candidates(
+    targets: &[SocketAddr],
+    local_name: &str,
+    local_platform: Platform,
+    connect_timeout: Duration,
+    probe_timeout: Duration,
+) -> Result<ProbedDirectConnection, DirectProbeFailure> {
+    let mut last_error = String::from("no candidate target addresses");
+    let mut saw_post_connect_eof = false;
+
+    for &target in targets {
+        match probe_single_direct_candidate(
+            target,
+            local_name,
+            local_platform,
+            connect_timeout,
+            probe_timeout,
+        ) {
+            Ok(probed) => return Ok(probed),
+            Err((err, post_eof)) => {
+                saw_post_connect_eof |= post_eof;
+                last_error = err;
+                log_warn(
+                    "connect",
+                    format!(
+                        "DirectStream liveness probe skipped candidate {target} (post_connect_eof={post_eof}): {last_error}"
+                    ),
+                );
+            }
+        }
+    }
+
+    Err(DirectProbeFailure {
+        last_error,
+        saw_post_connect_eof,
+    })
 }
 
 fn run_controller_direct_worker(
@@ -1501,46 +2273,51 @@ fn run_controller_direct_worker(
         c.status_text = format!("Connecting to {remote_name}…");
         c.last_diagnostic = None;
     }
+    request_ui_repaint(&shared);
 
     let mut last_err = String::from("no candidate target addresses");
-    let mut established: Option<(ControllerTransport, String, String, String, Option<Platform>)> =
-        None;
+    let mut saw_post_connect_eof = false;
+    let mut established: Option<EstablishedController> = None;
 
-    for target in &targets {
-        let try_direct_only = mode == TransportMode::DirectStream
-            || (mode == TransportMode::Auto && remote_platform == Some(Platform::Android));
+    let try_direct_only = mode == TransportMode::DirectStream
+        || (mode == TransportMode::Auto && remote_platform == Some(Platform::Android));
 
-        if try_direct_only {
-            match connect_direct_stream(
-                *target,
-                Duration::from_secs(4),
-                Some(Duration::from_millis(80)),
-            ) {
-                Ok((writer, reader)) => {
-                    let sas = compute_sas_code(&local_name, &random_hex(6));
-                    let label = if target.is_ipv6() {
-                        "IPv6 Direct Stream"
-                    } else {
-                        "LAN/Overlay Direct Stream"
-                    };
-                    established = Some((
-                        ControllerTransport::Direct { writer, reader },
-                        sas,
-                        target.to_string(),
-                        label.into(),
-                        remote_platform,
-                    ));
-                    break;
-                }
-                Err(e) => {
-                    last_err = format!("{target}: {e}");
-                    log_warn("connect", format!("DirectStream attempt failed: {last_err}"));
-                }
+    if try_direct_only {
+        match probe_direct_candidates(
+            &targets,
+            &local_name,
+            local_platform,
+            DIRECT_CONNECT_TIMEOUT,
+            DIRECT_LIVENESS_PROBE_TIMEOUT,
+        ) {
+            Ok(probed) => {
+                let label = if probed.target.is_ipv6() {
+                    "IPv6 Direct Stream"
+                } else {
+                    "LAN/Overlay Direct Stream"
+                };
+                established = Some(EstablishedController::Direct {
+                    probed,
+                    transport_label: label.into(),
+                    resolved_platform: remote_platform,
+                });
             }
-            continue;
+            Err(fail) => {
+                last_err = fail.last_error;
+                saw_post_connect_eof = fail.saw_post_connect_eof;
+            }
+        }
+    } else {
+    for target in &targets {
+        if shared.shutdown_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        // Check if user cancelled while dialing.
+        if let Ok(ControllerCommand::Disconnect { .. }) = rx.try_recv() {
+            return;
         }
 
-        // WebRTC (or Auto with automatic DirectStream fallback if remote speaks Android DirectStream)
+        // WebRTC (or Auto with automatic DirectStream fallback if remote speaks DirectStream)
         let session_id = format!("w2w-{}", random_hex(6));
         let ctrl_nonce = random_hex(8);
         let rtc_bind: SocketAddr = if target.is_ipv6() {
@@ -1582,13 +2359,13 @@ fn run_controller_direct_worker(
                                 answer_sig.device_name, answer_sig.platform, target, sas
                             ),
                         );
-                        established = Some((
-                            ControllerTransport::WebRtc(Box::new(rtc)),
-                            sas,
-                            target.to_string(),
-                            label.into(),
-                            Some(answer_sig.platform),
-                        ));
+                        established = Some(EstablishedController::WebRtc {
+                            session: Box::new(rtc),
+                            sas_code: sas,
+                            remote_addr: target.to_string(),
+                            transport_label: label.into(),
+                            resolved_platform: Some(answer_sig.platform),
+                        });
                         break;
                     }
                     Err(e) => {
@@ -1608,74 +2385,121 @@ fn run_controller_direct_worker(
         if allow_direct_fallback {
             log_info(
                 "connect",
-                format!("Auto mode falling back to DirectStream for {target}"),
+                format!("Auto mode falling back to DirectStream liveness probe for {target}"),
             );
-            match connect_direct_stream(
+            match probe_single_direct_candidate(
                 *target,
-                Duration::from_secs(4),
-                Some(Duration::from_millis(80)),
+                &local_name,
+                local_platform,
+                DIRECT_CONNECT_TIMEOUT,
+                DIRECT_LIVENESS_PROBE_TIMEOUT,
             ) {
-                Ok((writer, reader)) => {
-                    let sas = compute_sas_code(&local_name, &random_hex(6));
+                Ok(probed) => {
                     let label = if target.is_ipv6() {
                         "IPv6 Direct Stream"
                     } else {
                         "LAN/Overlay Direct Stream"
                     };
-                    established = Some((
-                        ControllerTransport::Direct { writer, reader },
-                        sas,
-                        target.to_string(),
-                        label.into(),
-                        remote_platform,
-                    ));
+                    established = Some(EstablishedController::Direct {
+                        probed,
+                        transport_label: label.into(),
+                        resolved_platform: remote_platform,
+                    });
                     break;
                 }
-                Err(e) => {
-                    last_err = format!("{target}: {e}");
-                    log_warn("connect", format!("DirectStream fallback failed: {last_err}"));
+                Err((err, post_eof)) => {
+                    saw_post_connect_eof |= post_eof;
+                    last_err = err;
+                    log_warn(
+                        "connect",
+                        format!("DirectStream fallback failed for {target}: {last_err}"),
+                    );
                 }
             }
         }
     }
+    }
 
-    let Some((transport, sas_code, remote_addr, transport_label, resolved_platform)) = established
-    else {
+    let Some(conn) = established else {
         log_error(
             "connect",
             format!("All connection candidates to '{remote_name}' failed: {last_err}"),
         );
-        let has_ipv6_target = targets.iter().any(|t| t.is_ipv6());
-        let has_ipv4_target = targets.iter().any(|t| t.is_ipv4());
-        let remote_prof = NetworkProfile {
-            platform: remote_platform.unwrap_or(Platform::Linux),
-            has_lan_ipv4: has_ipv4_target,
-            has_global_ipv6: has_ipv6_target,
-            overlay_ips: Vec::new(),
-            nat_type: NatType::Unknown,
-            is_cellular: false,
-            public_endpoints: targets.iter().map(|t| t.to_string()).collect(),
+        let diag = if saw_post_connect_eof {
+            DiagnosticTriplet {
+                local_net: local_profile.summary(),
+                remote_net: targets
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                failure_reason: format!(
+                    "TCP connected but peer closed/timed out without w2w handshake ({last_err})"
+                ),
+                suggested_action: "Check VPN/TUN proxy LAN bypass (e.g. Clash or v2rayN TUN mode intercepting private/LAN IPs), verify both devices are on the same Wi-Fi without AP isolation, and confirm the remote Host is actively listening."
+                    .into(),
+                severity: DiagnosticSeverity::Error,
+            }
+        } else {
+            let has_ipv6_target = targets.iter().any(|t| t.is_ipv6());
+            let has_ipv4_target = targets.iter().any(|t| t.is_ipv4());
+            let remote_prof = NetworkProfile {
+                platform: remote_platform.unwrap_or(Platform::Linux),
+                has_lan_ipv4: has_ipv4_target,
+                has_global_ipv6: has_ipv6_target,
+                overlay_ips: Vec::new(),
+                nat_type: NatType::Unknown,
+                is_cellular: false,
+                public_endpoints: targets.iter().map(|t| t.to_string()).collect(),
+            };
+            diagnose_connection(&local_profile, &remote_prof, Some(&last_err))
         };
-        let diag = diagnose_connection(&local_profile, &remote_prof, Some(&last_err));
+
         let mut c = shared.controller.lock().unwrap();
         c.phase = ControllerPhase::Disconnected;
         c.status_text = format!("Connection failed: {last_err}");
         c.last_diagnostic = Some(diag);
+        drop(c);
+        request_ui_repaint(&shared);
         return;
     };
 
-    drive_controller_session(
-        shared,
-        rx,
-        transport,
-        local_name,
-        local_platform,
-        remote_name,
-        resolved_platform,
-        remote_addr,
-        transport_label,
-        sas_code,
-    );
+    match conn {
+        EstablishedController::Direct {
+            probed,
+            transport_label,
+            resolved_platform,
+        } => {
+            drive_controller_direct_session(
+                shared,
+                rx,
+                probed,
+                remote_name,
+                resolved_platform,
+                transport_label,
+            );
+        }
+        EstablishedController::WebRtc {
+            session,
+            sas_code,
+            remote_addr,
+            transport_label,
+            resolved_platform,
+        } => {
+            drive_controller_webrtc_session(
+                shared,
+                rx,
+                session,
+                local_name,
+                local_platform,
+                remote_name,
+                resolved_platform,
+                remote_addr,
+                transport_label,
+                sas_code,
+            );
+        }
+    }
 }
 
 fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<ControllerCommand>) {
@@ -1687,15 +2511,16 @@ fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<Controll
     let session_id = format!("w2w-{}", random_hex(6));
     let ctrl_nonce = random_hex(8);
 
-    let (mut rtc, offer_sdp) = match W2wRtcSession::new_offerer("0.0.0.0:0".parse().unwrap(), Vec::new()) {
-        Ok(pair) => pair,
-        Err(e) => {
-            let mut c = shared.controller.lock().unwrap();
-            c.phase = ControllerPhase::Disconnected;
-            c.status_text = format!("Failed to create WebRTC offer: {e}");
-            return;
-        }
-    };
+    let (mut rtc, offer_sdp) =
+        match W2wRtcSession::new_offerer("0.0.0.0:0".parse().unwrap(), Vec::new()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let mut c = shared.controller.lock().unwrap();
+                c.phase = ControllerPhase::Disconnected;
+                c.status_text = format!("Failed to create WebRTC offer: {e}");
+                return;
+            }
+        };
 
     let offer_code = match OfflineSignalExchange::encode_offer(
         &session_id,
@@ -1720,8 +2545,8 @@ fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<Controll
         c.status_text = "Offer generated — send to Host and paste the returned Answer code".into();
         c.last_diagnostic = None;
     }
+    request_ui_repaint(&shared);
 
-    // Wait for ApplyOfflineAnswer or Disconnect
     let answer_sig = loop {
         if shared.shutdown_flag.load(Ordering::Relaxed) {
             return;
@@ -1763,14 +2588,16 @@ fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<Controll
         c.phase = ControllerPhase::Disconnected;
         c.status_text = format!("Failed to apply Answer SDP: {e}");
         c.last_diagnostic = Some(diag);
+        drop(c);
+        request_ui_repaint(&shared);
         return;
     }
 
     let sas = compute_sas_code(&ctrl_nonce, &answer_sig.sas_nonce);
-    drive_controller_session(
+    drive_controller_webrtc_session(
         shared,
         rx,
-        ControllerTransport::WebRtc(Box::new(rtc)),
+        Box::new(rtc),
         local_name,
         local_platform,
         answer_sig.device_name,
@@ -1781,11 +2608,310 @@ fn run_controller_offline_worker(shared: Arc<SharedState>, rx: Receiver<Controll
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn drive_controller_session(
+/// Active DirectStream Controller: 2-thread architecture with pure blocking reader (`read_timeout=None`),
+/// instant UI repaint on decoded frame, immediate <1-2ms control dispatch, and 15s dead-peer watchdog.
+fn drive_controller_direct_session(
     shared: Arc<SharedState>,
     rx: Receiver<ControllerCommand>,
-    mut transport: ControllerTransport,
+    probed: ProbedDirectConnection,
+    remote_name: String,
+    remote_platform: Option<Platform>,
+    transport_label: String,
+) {
+    let remote_addr = probed.target.to_string();
+    let sas_code = probed.sas_code;
+    let writer = probed.writer;
+    let mut reader = probed.reader;
+    let first_packet = probed.first_packet;
+
+    {
+        let mut c = shared.controller.lock().unwrap();
+        c.phase = ControllerPhase::AwaitingHostApproval;
+        c.remote_name = remote_name.clone();
+        c.remote_platform = remote_platform;
+        c.remote_addr = remote_addr.clone();
+        c.transport_label = transport_label.clone();
+        c.sas_code = sas_code.clone();
+        c.remote_display_info = None;
+        c.status_text = format!(
+            "Connected to {remote_name} — verify SAS {sas_code} on host and wait for Accept"
+        );
+    }
+    request_ui_repaint(&shared);
+
+    let approved = Arc::new(AtomicBool::new(false));
+    let session_closed = Arc::new(AtomicBool::new(false));
+    let last_rx_ms = Arc::new(AtomicU64::new(now_unix_ms()));
+
+    // Thread 1: dedicated blocking `w2w-ctrl-reader` (read_timeout = None, zero polling sleep!)
+    let reader_shared = Arc::clone(&shared);
+    let reader_writer = writer.clone();
+    let reader_approved = Arc::clone(&approved);
+    let reader_closed = Arc::clone(&session_closed);
+    let reader_last_rx = Arc::clone(&last_rx_ms);
+    let reader_remote_name = remote_name.clone();
+    let reader_remote_addr = remote_addr.clone();
+    let reader_transport_label = transport_label.clone();
+    let reader_sas = sas_code.clone();
+
+    let reader_handle = thread::Builder::new()
+        .name("w2w-ctrl-reader".into())
+        .spawn(move || {
+            let _ = reader.set_read_timeout(None);
+            let mut decoder = AutoVideoDecoder::new();
+            let mut frame_seq: u64 = 0;
+            let mut fps_window_start = Instant::now();
+            let mut fps_frames: u32 = 0;
+            let mut pending_first = Some(first_packet);
+
+            loop {
+                let pkt = if let Some(first) = pending_first.take() {
+                    first
+                } else {
+                    match reader.read_packet() {
+                        Ok(Some(p)) => p,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            if !reader_closed.load(Ordering::Acquire) {
+                                let reason = format!("Connection closed: {e}");
+                                log_info(
+                                    "connect",
+                                    format!(
+                                        "Controller session ended ({reader_remote_name}): {reason}"
+                                    ),
+                                );
+                                let mut c = reader_shared.controller.lock().unwrap();
+                                c.phase = ControllerPhase::Disconnected;
+                                c.status_text = reason;
+                                drop(c);
+                                request_ui_repaint(&reader_shared);
+                            }
+                            reader_closed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                };
+
+                reader_last_rx.store(now_unix_ms(), Ordering::Relaxed);
+
+                match pkt {
+                    DirectPacket::Control(msg) => match msg {
+                        ControlMessage::AuthDecision {
+                            accepted,
+                            reason,
+                            caps,
+                        } => {
+                            if accepted {
+                                let effective_caps = LOCAL_CAPABILITIES & caps;
+                                reader_approved.store(true, Ordering::Release);
+                                log_info(
+                                    "connect",
+                                    format!(
+                                        "Host approved session with '{}' via {} (SAS {}, peer_caps=0x{:X}, eff=0x{:X})",
+                                        reader_remote_name,
+                                        reader_transport_label,
+                                        reader_sas,
+                                        caps,
+                                        effective_caps
+                                    ),
+                                );
+                                {
+                                    let mut c = reader_shared.controller.lock().unwrap();
+                                    c.phase = ControllerPhase::Connected;
+                                    c.status_text = format!(
+                                        "Connected to {reader_remote_name} (SAS {reader_sas})"
+                                    );
+                                }
+                                request_ui_repaint(&reader_shared);
+
+                                // Request immediate IDR keyframe if supported by peer.
+                                if (effective_caps & CAP_KEYFRAME_REQUEST) != 0 {
+                                    let _ = reader_writer
+                                        .send_control(&ControlMessage::RequestKeyframe);
+                                }
+                            } else {
+                                let msg_text = reason
+                                    .unwrap_or_else(|| "Host declined the request".into());
+                                log_warn(
+                                    "connect",
+                                    format!(
+                                        "Host rejected session with '{reader_remote_name}': {msg_text}"
+                                    ),
+                                );
+                                set_controller_failure(
+                                    &reader_shared,
+                                    remote_platform,
+                                    &reader_remote_addr,
+                                    &msg_text,
+                                );
+                                reader_closed.store(true, Ordering::Release);
+                                reader_writer.close();
+                                break;
+                            }
+                        }
+                        ControlMessage::Ping { seq, sent_ms } => {
+                            let _ = reader_writer.send_control(&ControlMessage::Pong {
+                                seq,
+                                echoed_ms: sent_ms,
+                            });
+                        }
+                        ControlMessage::Pong { echoed_ms, .. } => {
+                            let rtt = now_unix_ms().saturating_sub(echoed_ms).min(u32::MAX as u64)
+                                as u32;
+                            reader_shared.controller.lock().unwrap().rtt_ms = Some(rtt);
+                            request_ui_repaint(&reader_shared);
+                        }
+                        ControlMessage::DisplayInfo {
+                            width,
+                            height,
+                            rotation_deg,
+                            content_left,
+                            content_top,
+                            content_right,
+                            content_bottom,
+                        } => {
+                            reader_shared.controller.lock().unwrap().remote_display_info =
+                                Some(RemoteDisplayInfo {
+                                    width,
+                                    height,
+                                    rotation_deg,
+                                    content_left,
+                                    content_top,
+                                    content_right,
+                                    content_bottom,
+                                });
+                            request_ui_repaint(&reader_shared);
+                        }
+                        ControlMessage::Disconnect { reason } => {
+                            let text = format!("Host ended session: {reason}");
+                            log_info(
+                                "connect",
+                                format!("Controller session ended ({reader_remote_name}): {text}"),
+                            );
+                            let mut c = reader_shared.controller.lock().unwrap();
+                            c.phase = ControllerPhase::Disconnected;
+                            c.status_text = text;
+                            drop(c);
+                            request_ui_repaint(&reader_shared);
+                            reader_closed.store(true, Ordering::Release);
+                            reader_writer.close();
+                            break;
+                        }
+                        _ => {}
+                    },
+                    DirectPacket::Media(media) => {
+                        let codec = media.header.codec;
+                        let rot_deg = media.header.rotation_deg();
+                        if let Ok(Some(decoded)) = decoder.decode(&media) {
+                            frame_seq += 1;
+                            fps_frames += 1;
+                            let w = decoded.width;
+                            let h = decoded.height;
+                            *reader_shared.latest_frame.lock().unwrap() =
+                                Some(Arc::new(DecodedRemoteFrame {
+                                    seq: frame_seq,
+                                    width: w,
+                                    height: h,
+                                    rotation_deg: rot_deg,
+                                    codec,
+                                    rgba: decoded.rgba,
+                                }));
+
+                            let elapsed = fps_window_start.elapsed().as_secs_f32();
+                            if elapsed >= 0.8 {
+                                let fps = fps_frames as f32 / elapsed;
+                                let mut c = reader_shared.controller.lock().unwrap();
+                                c.fps = fps;
+                                c.resolution = (w, h);
+                                c.codec_label = codec_display_name(codec).into();
+                                fps_frames = 0;
+                                fps_window_start = Instant::now();
+                            } else {
+                                let mut c = reader_shared.controller.lock().unwrap();
+                                if c.resolution != (w, h) {
+                                    c.resolution = (w, h);
+                                }
+                                if c.codec_label.is_empty() {
+                                    c.codec_label = codec_display_name(codec).into();
+                                }
+                            }
+
+                            // Immediately wake egui repaint with zero 16ms polling lag!
+                            request_ui_repaint(&reader_shared);
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+
+    // Thread 2 (this thread): immediate <1-2ms control writer + 2s Ping + 15s watchdog.
+    let mut ping_seq: u64 = 1;
+    let mut last_ping = Instant::now();
+
+    while !shared.shutdown_flag.load(Ordering::Relaxed) && !session_closed.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ControllerCommand::Disconnect { reason }) => {
+                session_closed.store(true, Ordering::Release);
+                let _ = writer.send_control(&ControlMessage::Disconnect { reason });
+                break;
+            }
+            Ok(ControllerCommand::SendControl(msg)) => {
+                if approved.load(Ordering::Acquire) {
+                    if let Err(e) = writer.send_control(&msg) {
+                        log_warn("connect", format!("Control write failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            Ok(ControllerCommand::ApplyOfflineAnswer { .. }) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if approved.load(Ordering::Acquire) {
+            if last_ping.elapsed() >= CONTROLLER_PING_INTERVAL {
+                last_ping = Instant::now();
+                let seq = ping_seq;
+                ping_seq += 1;
+                if let Err(e) = writer.send_control(&ControlMessage::Ping {
+                    seq,
+                    sent_ms: now_unix_ms(),
+                }) {
+                    log_warn("connect", format!("Heartbeat ping failed: {e}"));
+                    break;
+                }
+            }
+
+            let silent_ms = now_unix_ms().saturating_sub(last_rx_ms.load(Ordering::Relaxed));
+            if silent_ms >= CONTROLLER_WATCHDOG_TIMEOUT.as_millis() as u64 {
+                log_warn(
+                    "connect",
+                    format!("Remote host '{remote_name}' silent for {silent_ms}ms — watchdog disconnect"),
+                );
+                let mut c = shared.controller.lock().unwrap();
+                c.phase = ControllerPhase::Disconnected;
+                c.status_text = "Connection lost (remote host timed out)".into();
+                drop(c);
+                request_ui_repaint(&shared);
+                break;
+            }
+        }
+    }
+
+    session_closed.store(true, Ordering::Release);
+    writer.close();
+    if let Some(h) = reader_handle {
+        let _ = h.join();
+    }
+}
+
+/// Active WebRTC Controller session loop (str0m DTLS-SRTP).
+#[allow(clippy::too_many_arguments)]
+fn drive_controller_webrtc_session(
+    shared: Arc<SharedState>,
+    rx: Receiver<ControllerCommand>,
+    mut rtc: Box<W2wRtcSession>,
     local_name: String,
     local_platform: Platform,
     remote_name: String,
@@ -1802,10 +2928,12 @@ fn drive_controller_session(
         c.remote_addr = remote_addr.clone();
         c.transport_label = transport_label.clone();
         c.sas_code = sas_code.clone();
+        c.remote_display_info = None;
         c.status_text = format!(
             "Connected to {remote_name} — verify SAS {sas_code} on host and wait for Accept"
         );
     }
+    request_ui_repaint(&shared);
 
     let mut auth_sent = false;
     let mut approved = false;
@@ -1813,25 +2941,22 @@ fn drive_controller_session(
     let mut frame_seq: u64 = 0;
     let mut ping_seq: u64 = 1;
     let mut last_ping = Instant::now();
+    let mut last_rx = Instant::now();
     let mut fps_window_start = Instant::now();
     let mut fps_frames: u32 = 0;
     let handshake_deadline = Instant::now() + Duration::from_secs(15);
 
     while !shared.shutdown_flag.load(Ordering::Relaxed) {
-        // Send AuthRequest as soon as channel is ready
         if !auth_sent {
-            let ready = match &transport {
-                ControllerTransport::WebRtc(rtc) => rtc.channels_ready(),
-                ControllerTransport::Direct { .. } => true,
-            };
-            if ready {
+            if rtc.channels_ready() {
                 let req = ControlMessage::AuthRequest {
                     controller_name: local_name.clone(),
                     controller_platform: local_platform,
                     sas_code: sas_code.clone(),
+                    caps: LOCAL_CAPABILITIES,
                 };
-                if let Err(e) = send_ctrl_msg(&mut transport, &req) {
-                    set_controller_failure(&shared, remote_platform, &remote_addr, &e);
+                if let Err(e) = rtc.send_control(&req) {
+                    set_controller_failure(&shared, remote_platform, &remote_addr, &e.to_string());
                     break;
                 }
                 auth_sent = true;
@@ -1846,146 +2971,174 @@ fn drive_controller_session(
             }
         }
 
-        // Handle UI outbound commands
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 ControllerCommand::Disconnect { reason } => {
-                    let _ = send_ctrl_msg(&mut transport, &ControlMessage::Disconnect { reason });
-                    close_ctrl_transport(transport);
+                    let _ = rtc.send_control(&ControlMessage::Disconnect { reason });
+                    rtc.disconnect();
                     return;
                 }
                 ControllerCommand::SendControl(msg) => {
                     if approved {
-                        let _ = send_ctrl_msg(&mut transport, &msg);
+                        let _ = rtc.send_control(&msg);
                     }
                 }
                 ControllerCommand::ApplyOfflineAnswer { .. } => {}
             }
         }
 
-        // Periodic heartbeat ping once approved
-        if approved && last_ping.elapsed() >= Duration::from_secs(2) {
+        if approved && last_ping.elapsed() >= CONTROLLER_PING_INTERVAL {
             last_ping = Instant::now();
             let seq = ping_seq;
             ping_seq += 1;
-            let _ = send_ctrl_msg(
-                &mut transport,
-                &ControlMessage::Ping {
-                    seq,
-                    sent_ms: now_unix_ms(),
-                },
-            );
+            let _ = rtc.send_control(&ControlMessage::Ping {
+                seq,
+                sent_ms: now_unix_ms(),
+            });
         }
 
-        // Poll transport
-        let mut controls = Vec::new();
-        let mut frames = Vec::new();
-        let mut disconnect_reason: Option<String> = None;
+        if approved && last_rx.elapsed() >= CONTROLLER_WATCHDOG_TIMEOUT {
+            let mut c = shared.controller.lock().unwrap();
+            c.phase = ControllerPhase::Disconnected;
+            c.status_text = "WebRTC peer timed out".into();
+            drop(c);
+            request_ui_repaint(&shared);
+            break;
+        }
 
-        match &mut transport {
-            ControllerTransport::WebRtc(rtc) => match rtc.poll() {
-                Ok(events) => {
-                    for ev in events {
-                        match ev {
-                            RtcSessionEvent::ControlMessage(m) => controls.push(m),
-                            RtcSessionEvent::MediaFrame(f) => frames.push(f),
-                            RtcSessionEvent::Disconnected => {
-                                disconnect_reason = Some("WebRTC session disconnected".into());
+        let mut disconnect_reason: Option<String> = None;
+        match rtc.poll() {
+            Ok(events) => {
+                for ev in events {
+                    last_rx = Instant::now();
+                    match ev {
+                        RtcSessionEvent::ControlMessage(msg) => match msg {
+                            ControlMessage::AuthDecision {
+                                accepted,
+                                reason,
+                                caps,
+                            } => {
+                                if accepted {
+                                    approved = true;
+                                    let effective_caps = LOCAL_CAPABILITIES & caps;
+                                    log_info(
+                                        "connect",
+                                        format!(
+                                            "Host approved WebRTC session with '{}' via {} (SAS {}, eff_caps=0x{:X})",
+                                            remote_name, transport_label, sas_code, effective_caps
+                                        ),
+                                    );
+                                    {
+                                        let mut c = shared.controller.lock().unwrap();
+                                        c.phase = ControllerPhase::Connected;
+                                        c.status_text = format!(
+                                            "Connected to {remote_name} (SAS {sas_code})"
+                                        );
+                                    }
+                                    request_ui_repaint(&shared);
+                                    if (effective_caps & CAP_KEYFRAME_REQUEST) != 0 {
+                                        let _ = rtc.send_control(&ControlMessage::RequestKeyframe);
+                                    }
+                                } else {
+                                    let msg_text = reason
+                                        .unwrap_or_else(|| "Host declined the request".into());
+                                    set_controller_failure(
+                                        &shared,
+                                        remote_platform,
+                                        &remote_addr,
+                                        &msg_text,
+                                    );
+                                    rtc.disconnect();
+                                    return;
+                                }
+                            }
+                            ControlMessage::Ping { seq, sent_ms } => {
+                                let _ = rtc.send_control(&ControlMessage::Pong {
+                                    seq,
+                                    echoed_ms: sent_ms,
+                                });
+                            }
+                            ControlMessage::Pong { echoed_ms, .. } => {
+                                let rtt = now_unix_ms()
+                                    .saturating_sub(echoed_ms)
+                                    .min(u32::MAX as u64)
+                                    as u32;
+                                shared.controller.lock().unwrap().rtt_ms = Some(rtt);
+                                request_ui_repaint(&shared);
+                            }
+                            ControlMessage::DisplayInfo {
+                                width,
+                                height,
+                                rotation_deg,
+                                content_left,
+                                content_top,
+                                content_right,
+                                content_bottom,
+                            } => {
+                                shared.controller.lock().unwrap().remote_display_info =
+                                    Some(RemoteDisplayInfo {
+                                        width,
+                                        height,
+                                        rotation_deg,
+                                        content_left,
+                                        content_top,
+                                        content_right,
+                                        content_bottom,
+                                    });
+                                request_ui_repaint(&shared);
+                            }
+                            ControlMessage::Disconnect { reason } => {
+                                disconnect_reason = Some(format!("Host ended session: {reason}"));
                             }
                             _ => {}
-                        }
-                    }
-                }
-                Err(e) => disconnect_reason = Some(format!("WebRTC error: {e}")),
-            },
-            ControllerTransport::Direct { reader, .. } => match reader.read_packet() {
-                Ok(Some(DirectPacket::Control(m))) => controls.push(m),
-                Ok(Some(DirectPacket::Media(f))) => frames.push(f),
-                Ok(None) => {}
-                Err(e) => disconnect_reason = Some(format!("Connection closed: {e}")),
-            },
-        }
-
-        for msg in controls {
-            match msg {
-                ControlMessage::AuthDecision { accepted, reason } => {
-                    if accepted {
-                        approved = true;
-                        log_info(
-                            "connect",
-                            format!(
-                                "Host approved session with '{}' via {} (SAS {})",
-                                remote_name, transport_label, sas_code
-                            ),
-                        );
-                        let mut c = shared.controller.lock().unwrap();
-                        c.phase = ControllerPhase::Connected;
-                        c.status_text = format!("Connected to {remote_name} (SAS {sas_code})");
-                    } else {
-                        let msg_text = reason.unwrap_or_else(|| "Host declined the request".into());
-                        log_warn(
-                            "connect",
-                            format!("Host rejected session with '{remote_name}': {msg_text}"),
-                        );
-                        set_controller_failure(&shared, remote_platform, &remote_addr, &msg_text);
-                        close_ctrl_transport(transport);
-                        return;
-                    }
-                }
-                ControlMessage::Ping { seq, sent_ms } => {
-                    let _ = send_ctrl_msg(
-                        &mut transport,
-                        &ControlMessage::Pong {
-                            seq,
-                            echoed_ms: sent_ms,
                         },
-                    );
-                }
-                ControlMessage::Pong { echoed_ms, .. } => {
-                    let rtt = now_unix_ms().saturating_sub(echoed_ms);
-                    shared.controller.lock().unwrap().rtt_ms = Some(rtt);
-                }
-                ControlMessage::Disconnect { reason } => {
-                    disconnect_reason = Some(format!("Host ended session: {reason}"));
-                }
-                _ => {}
-            }
-        }
+                        RtcSessionEvent::MediaFrame(media) => {
+                            let codec = media.header.codec;
+                            let rot_deg = media.header.rotation_deg();
+                            if let Ok(Some(decoded)) = decoder.decode(&media) {
+                                frame_seq += 1;
+                                fps_frames += 1;
+                                let w = decoded.width;
+                                let h = decoded.height;
+                                *shared.latest_frame.lock().unwrap() =
+                                    Some(Arc::new(DecodedRemoteFrame {
+                                        seq: frame_seq,
+                                        width: w,
+                                        height: h,
+                                        rotation_deg: rot_deg,
+                                        codec,
+                                        rgba: decoded.rgba,
+                                    }));
 
-        for media in frames {
-            let codec = media.header.codec;
-            if let Ok(Some(decoded)) = decoder.decode(&media) {
-                frame_seq += 1;
-                fps_frames += 1;
-                let w = decoded.width;
-                let h = decoded.height;
-                *shared.latest_frame.lock().unwrap() = Some(Arc::new(DecodedRemoteFrame {
-                    seq: frame_seq,
-                    width: w,
-                    height: h,
-                    codec,
-                    rgba: decoded.rgba,
-                }));
-
-                let elapsed = fps_window_start.elapsed().as_secs_f32();
-                if elapsed >= 0.8 {
-                    let fps = fps_frames as f32 / elapsed;
-                    let mut c = shared.controller.lock().unwrap();
-                    c.fps = fps;
-                    c.resolution = (w, h);
-                    c.codec_label = codec_display_name(codec).into();
-                    fps_frames = 0;
-                    fps_window_start = Instant::now();
-                } else {
-                    let mut c = shared.controller.lock().unwrap();
-                    if c.resolution != (w, h) {
-                        c.resolution = (w, h);
-                    }
-                    if c.codec_label.is_empty() {
-                        c.codec_label = codec_display_name(codec).into();
+                                let elapsed = fps_window_start.elapsed().as_secs_f32();
+                                if elapsed >= 0.8 {
+                                    let fps = fps_frames as f32 / elapsed;
+                                    let mut c = shared.controller.lock().unwrap();
+                                    c.fps = fps;
+                                    c.resolution = (w, h);
+                                    c.codec_label = codec_display_name(codec).into();
+                                    fps_frames = 0;
+                                    fps_window_start = Instant::now();
+                                } else {
+                                    let mut c = shared.controller.lock().unwrap();
+                                    if c.resolution != (w, h) {
+                                        c.resolution = (w, h);
+                                    }
+                                    if c.codec_label.is_empty() {
+                                        c.codec_label = codec_display_name(codec).into();
+                                    }
+                                }
+                                request_ui_repaint(&shared);
+                            }
+                        }
+                        RtcSessionEvent::Disconnected => {
+                            disconnect_reason = Some("WebRTC session disconnected".into());
+                        }
+                        _ => {}
                     }
                 }
             }
+            Err(e) => disconnect_reason = Some(format!("WebRTC error: {e}")),
         }
 
         if let Some(reason) = disconnect_reason {
@@ -1996,29 +3149,15 @@ fn drive_controller_session(
             let mut c = shared.controller.lock().unwrap();
             c.phase = ControllerPhase::Disconnected;
             c.status_text = reason;
+            drop(c);
+            request_ui_repaint(&shared);
             break;
         }
 
-        thread::sleep(Duration::from_millis(3));
+        thread::sleep(Duration::from_millis(1));
     }
 
-    close_ctrl_transport(transport);
-}
-
-fn send_ctrl_msg(transport: &mut ControllerTransport, msg: &ControlMessage) -> Result<(), String> {
-    match transport {
-        ControllerTransport::WebRtc(rtc) => rtc.send_control(msg).map_err(|e| e.to_string()),
-        ControllerTransport::Direct { writer, .. } => {
-            writer.send_control(msg).map_err(|e| e.to_string())
-        }
-    }
-}
-
-fn close_ctrl_transport(transport: ControllerTransport) {
-    match transport {
-        ControllerTransport::WebRtc(mut rtc) => rtc.disconnect(),
-        ControllerTransport::Direct { writer, .. } => writer.close(),
-    }
+    rtc.disconnect();
 }
 
 fn set_controller_failure(
@@ -2046,16 +3185,26 @@ fn set_controller_failure(
     c.phase = ControllerPhase::Disconnected;
     c.status_text = format!("Failed: {err_msg}");
     c.last_diagnostic = Some(diag);
+    drop(c);
+    request_ui_repaint(shared);
 }
 
+/// Decide whether Auto mode should fall back from WebRTC signaling to DirectStream.
+/// Falls back on post-connect signaling errors (e.g. Android DirectStream host accepting TCP
+/// without speaking SDP) AND on `CoreError::Io(TimedOut)`.
 fn should_fallback_to_direct_stream(err: &CoreError) -> bool {
+    if err.is_post_connect_signal_error() {
+        return true;
+    }
     match err {
-        CoreError::Io(io_err) => !matches!(
+        CoreError::Io(io_err) => matches!(
             io_err.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::TimedOut
-                | ErrorKind::AddrNotAvailable
-                | ErrorKind::PermissionDenied
+            ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::InvalidData
         ),
         _ => true,
     }
@@ -2178,7 +3327,6 @@ pub struct SelfTestReport {
 /// Run a full end-to-end desktop self-test without opening a GUI window:
 /// Capture 1 frame -> Encode -> `str0m` DTLS-SRTP WebRTC loopback + `HostConsentGuard` -> Decode -> Verify pixels.
 pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
-    // 1. Capture 1 frame (real native capturer first, fallback to synthetic only if display unavailable)
     let mut capturer: Box<dyn ScreenCapturer> = match create_native_capturer() {
         Ok(c) => c,
         Err(_) => Box::new(SyntheticCapturer::new(640, 360)),
@@ -2194,7 +3342,6 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
     };
     let orig_res = (captured.width, captured.height);
 
-    // 2. Encode frame using default preferred codec (H.264 if compiled with `h264`, else JPEG)
     let mut encoder = create_preferred_encoder(is_h264_compiled(), 1280, 80)
         .map_err(|e| format!("encoder init failed: {e}"))?;
     let packet = encoder
@@ -2216,7 +3363,6 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
     )
     .map_err(|e| format!("MediaFrame::new failed: {e}"))?;
 
-    // 3. Establish real encrypted `str0m` WebRTC loopback via DualProtocolHostListener + DirectSignalClient
     let host_listener = DualProtocolHostListener::bind(0)
         .map_err(|e| format!("bind host listener failed: {e}"))?;
     let host_signal_addr =
@@ -2290,7 +3436,6 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
         return Err("4-digit SAS verification mismatch".into());
     }
 
-    // 4. Drive ICE + DTLS-SRTP + DataChannels open
     let rtc_deadline = Instant::now() + Duration::from_secs(10);
     while !(ctrl_rtc.channels_ready() && host_rtc.channels_ready()) {
         if Instant::now() > rtc_deadline {
@@ -2301,7 +3446,6 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
         thread::sleep(Duration::from_millis(5));
     }
 
-    // 5. Enforce HostConsentGuard approval before media transmission
     let mut guard = HostConsentGuard::new();
     guard.arm_listening().map_err(|e| e.to_string())?;
     if host_rtc
@@ -2316,6 +3460,7 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
             controller_name: "SelfTest-Controller".into(),
             controller_platform: Platform::current(),
             sas_code: sas_code.clone(),
+            caps: LOCAL_CAPABILITIES,
         })
         .map_err(|e| e.to_string())?;
 
@@ -2333,6 +3478,7 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
                 controller_name,
                 controller_platform,
                 sas_code: req_sas,
+                ..
             }) = ev
             {
                 guard
@@ -2376,7 +3522,6 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
     ctrl_rtc.disconnect();
     host_rtc.disconnect();
 
-    // 6. Decode received frame and verify dimensions + pixels
     let media = received_media.expect("media frame received");
     let mut decoder = AutoVideoDecoder::new();
     let decoded = decoder
@@ -2478,6 +3623,8 @@ pub fn codec_display_name(codec: VideoCodec) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
 
     #[test]
     fn headless_self_test_end_to_end_passes() {
@@ -2557,5 +3704,106 @@ mod tests {
                 "[240e:390::10]:47821".parse::<SocketAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn direct_stream_liveness_probe_skips_eof_blackhole_and_connects_to_next_healthy_peer() {
+        // Candidate 1: accepts TCP and immediately closes (mimics Clash/v2rayN TUN blackhole EOF).
+        let blackhole = TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let h_blackhole = thread::spawn(move || {
+            let (sock, _) = blackhole.accept().unwrap();
+            drop(sock);
+        });
+
+        // Candidate 2: healthy w2w host immediately sending Ping(seq=0) and then AuthDecision.
+        let healthy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let h_healthy = thread::spawn(move || {
+            let (mut sock, _) = healthy.accept().unwrap();
+            let _ = sock.set_nodelay(true);
+            let ping_json = ControlMessage::Ping {
+                seq: 0,
+                sent_ms: 999,
+            }
+            .to_json_bytes()
+            .unwrap();
+            sock.write_all(b"WK").unwrap();
+            sock.write_all(&(ping_json.len() as u32).to_be_bytes())
+                .unwrap();
+            sock.write_all(&ping_json).unwrap();
+
+            let dec_json = ControlMessage::AuthDecision {
+                accepted: true,
+                reason: None,
+                caps: LOCAL_CAPABILITIES,
+            }
+            .to_json_bytes()
+            .unwrap();
+            sock.write_all(b"WK").unwrap();
+            sock.write_all(&(dec_json.len() as u32).to_be_bytes())
+                .unwrap();
+            sock.write_all(&dec_json).unwrap();
+            sock.flush().unwrap();
+            // Keep socket open until the client finishes reading both packets (avoids Windows RST).
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let mut probed = probe_direct_candidates(
+            &[blackhole_addr, healthy_addr],
+            "DesktopCtrl",
+            Platform::Windows,
+            Duration::from_secs(2),
+            Duration::from_millis(1200),
+        )
+        .expect("probe should skip blackhole and succeed on healthy candidate");
+
+        assert_eq!(probed.target, healthy_addr);
+        // First packet from liveness probe must be preserved!
+        assert!(matches!(
+            probed.first_packet,
+            DirectPacket::Control(ControlMessage::Ping {
+                seq: 0,
+                sent_ms: 999
+            })
+        ));
+        // Reader is now in blocking mode and delivers the subsequent AuthDecision!
+        let next = probed
+            .reader
+            .read_packet()
+            .unwrap()
+            .expect("AuthDecision expected");
+        assert!(matches!(
+            next,
+            DirectPacket::Control(ControlMessage::AuthDecision {
+                accepted: true,
+                caps,
+                ..
+            }) if caps == LOCAL_CAPABILITIES
+        ));
+
+        let _ = done_tx.send(());
+        probed.writer.close();
+        h_blackhole.join().unwrap();
+        h_healthy.join().unwrap();
+    }
+
+    #[test]
+    fn should_fallback_to_direct_stream_handles_post_connect_errors_and_timeouts() {
+        let post_err = CoreError::SignalRead(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "timed out reading signal",
+        ));
+        assert!(should_fallback_to_direct_stream(&post_err));
+
+        let io_timeout = CoreError::Io(std::io::Error::new(ErrorKind::TimedOut, "timeout"));
+        assert!(should_fallback_to_direct_stream(&io_timeout));
+
+        let refused = CoreError::Io(std::io::Error::new(
+            ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert!(!should_fallback_to_direct_stream(&refused));
     }
 }

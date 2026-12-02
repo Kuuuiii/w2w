@@ -1,7 +1,11 @@
 package com.w2w.app.i18n
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.AssetManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.LocaleList
 import androidx.annotation.StringRes
 import java.util.Locale
@@ -28,6 +32,15 @@ enum class AppLanguage(val code: String) {
     }
 }
 
+/**
+ * Unwrap [ContextWrapper] chains to locate the hosting [Activity], if any.
+ */
+tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.findActivity()
+    else -> null
+}
+
 object LocaleHelper {
     private const val PREFS_NAME = "w2w_prefs"
     private const val KEY_APP_LANGUAGE = "app_language"
@@ -43,14 +56,18 @@ object LocaleHelper {
     }
 
     /**
-     * Build a Configuration-wrapped Context matching the selected in-app language
-     * (or system default when [AppLanguage.SYSTEM]).
+     * Build a localized [ContextWrapper] preserving [base] (such as MainActivity) as baseContext
+     * while delegating [getResources] and [getAssets] to a locale-overridden configuration context.
      */
     fun localizedContext(base: Context, language: AppLanguage = loadSavedLanguage(base)): Context {
         val locale = language.toLocale() ?: return base
         val config = Configuration(base.resources.configuration)
         config.setLocales(LocaleList(locale))
-        return base.createConfigurationContext(config)
+        val configContext = base.createConfigurationContext(config)
+        return object : ContextWrapper(base) {
+            override fun getResources(): Resources = configContext.resources
+            override fun getAssets(): AssetManager = configContext.assets
+        }
     }
 
     fun getString(context: Context?, @StringRes resId: Int, vararg args: Any): String {

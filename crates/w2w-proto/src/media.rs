@@ -10,6 +10,10 @@ use crate::types::{
 /// Bit 0 in `MediaFrameHeader::flags` marks a keyframe (IDR / full refresh).
 pub const FRAME_FLAG_KEYFRAME: u8 = 0x01;
 
+/// Bits 1..=2 in `MediaFrameHeader::flags` encode clockwise display rotation:
+/// `0 = 0°`, `1 = 90°`, `2 = 180°`, `3 = 270°`.
+pub const FRAME_FLAG_ROTATION_MASK: u8 = 0x06;
+
 /// Maximum safe single-frame payload size (32 MiB) to guard against malformed headers.
 pub const MAX_MEDIA_FRAME_PAYLOAD: usize = 32 * 1024 * 1024;
 
@@ -49,7 +53,7 @@ impl TryFrom<u8> for VideoCodec {
 /// Layout (big-endian):
 /// - `[0..2]`   `magic`: `"W2"` (`[0x57, 0x32]`)
 /// - `[2]`      `codec`: `1=H264`, `2=JPEG`, `3=RGBA`
-/// - `[3]`      `flags`: bit 0 = keyframe
+/// - `[3]`      `flags`: bit 0 = keyframe, bits 1..=2 = rotation (`0=0°`, `1=90°`, `2=180°`, `3=270°`)
 /// - `[4..6]`   `width`: `u16`
 /// - `[6..8]`   `height`: `u16`
 /// - `[8..12]`  `seq`: `u32`
@@ -70,6 +74,25 @@ impl MediaFrameHeader {
     /// Returns true if bit 0 (`FRAME_FLAG_KEYFRAME`) is set.
     pub fn is_keyframe(&self) -> bool {
         (self.flags & FRAME_FLAG_KEYFRAME) != 0
+    }
+
+    /// Decode clockwise rotation in degrees (`0`, `90`, `180`, or `270`) from `flags` bits 1..=2.
+    pub fn rotation_deg(&self) -> u16 {
+        match (self.flags & FRAME_FLAG_ROTATION_MASK) >> 1 {
+            1 => 90,
+            2 => 180,
+            3 => 270,
+            _ => 0,
+        }
+    }
+
+    /// Return a copy of this header with clockwise rotation bits (`FRAME_FLAG_ROTATION_MASK`)
+    /// updated, preserving bit 0 (`FRAME_FLAG_KEYFRAME`) and all other flag bits.
+    pub fn with_rotation_deg(mut self, deg: u16) -> Self {
+        let quadrant = (((deg % 360) + 45) / 90) % 4;
+        let rot_bits = ((quadrant as u8) & 0x03) << 1;
+        self.flags = (self.flags & !FRAME_FLAG_ROTATION_MASK) | rot_bits;
+        self
     }
 
     /// Encode header into its canonical 24-byte big-endian wire representation.

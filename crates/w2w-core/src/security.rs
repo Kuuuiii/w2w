@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use w2w_proto::{ControlMessage, Platform};
+use w2w_proto::{ControlMessage, Platform, LOCAL_CAPABILITIES};
 
 use crate::error::CoreError;
 
@@ -182,6 +182,7 @@ impl HostConsentGuard {
         Ok(ControlMessage::AuthDecision {
             accepted: true,
             reason: None,
+            caps: LOCAL_CAPABILITIES,
         })
     }
 
@@ -194,6 +195,7 @@ impl HostConsentGuard {
         ControlMessage::AuthDecision {
             accepted: false,
             reason: Some(reason_str),
+            caps: LOCAL_CAPABILITIES,
         }
     }
 

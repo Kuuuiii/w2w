@@ -2,7 +2,10 @@ pub mod lan;
 pub mod overlay;
 pub mod stun;
 
-pub use lan::{DiscoveredPeer, LanDiscoverer, DEFAULT_PEER_TTL};
+pub use lan::{
+    compute_directed_broadcast_v4, is_lan_broadcast_candidate, DiscoveredPeer, LanDiscoverer,
+    DEFAULT_PEER_TTL,
+};
 pub use overlay::{
     classify_interface_ip, is_cgnat_overlay_v4, is_overlay_interface_name, is_tailscale_ipv6,
     AddressKind, LocalInterfaceInfo, OverlayScanner,

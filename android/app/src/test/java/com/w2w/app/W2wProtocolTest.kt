@@ -144,14 +144,45 @@ class W2wProtocolTest {
         val decoded = W2wProtocol.MediaFrame.decode(encoded)
         assertEquals(frame, decoded)
         assertTrue(decoded.header.isKeyframe)
+        assertEquals(0, decoded.header.rotationDeg)
     }
 
     @Test
-    fun controlMessages_allVariantsRoundTrip() {
+    fun mediaFrameHeader_rotationBitsPreserveKeyframeFlag() {
+        for (deg in listOf(0, 90, 180, 270)) {
+            val keyFlags = W2wProtocol.flagsWithRotation(keyframe = true, rotationDeg = deg)
+            val keyHeader = W2wProtocol.MediaFrameHeader(
+                codec = W2wProtocol.CODEC_H264,
+                flags = keyFlags,
+                width = 1280,
+                height = 720,
+                seq = 1L,
+                timestampMs = 100L,
+                payloadLen = 4
+            )
+            val decodedKey = W2wProtocol.MediaFrameHeader.decode(keyHeader.encode(), 0)
+            assertTrue(decodedKey.isKeyframe)
+            assertEquals(deg, decodedKey.rotationDeg)
+
+            val deltaFlags = W2wProtocol.flagsWithRotation(keyframe = false, rotationDeg = deg)
+            val deltaHeader = keyHeader.copy(flags = deltaFlags)
+            val decodedDelta = W2wProtocol.MediaFrameHeader.decode(deltaHeader.encode(), 0)
+            assertFalse(decodedDelta.isKeyframe)
+            assertEquals(deg, decodedDelta.rotationDeg)
+        }
+    }
+
+    @Test
+    fun controlMessages_allVariantsRoundTripAndUnknownTypeTolerated() {
+        assertEquals(1, W2wProtocol.CAP_KEYFRAME_REQUEST)
+        assertEquals(2, W2wProtocol.CAP_DISPLAY_INFO)
+        assertEquals(4, W2wProtocol.CAP_LOW_LATENCY)
+        assertEquals(7, W2wProtocol.LOCAL_CAPABILITIES)
+
         val messages = listOf(
-            W2wProtocol.ControlMessage.AuthRequest("MacBook Pro", "macos", "7392"),
-            W2wProtocol.ControlMessage.AuthDecision(true, null),
-            W2wProtocol.ControlMessage.AuthDecision(false, "user_rejected"),
+            W2wProtocol.ControlMessage.AuthRequest("MacBook Pro", "macos", "7392", caps = W2wProtocol.LOCAL_CAPABILITIES),
+            W2wProtocol.ControlMessage.AuthDecision(true, null, caps = W2wProtocol.LOCAL_CAPABILITIES),
+            W2wProtocol.ControlMessage.AuthDecision(false, "user_rejected", caps = 0),
             W2wProtocol.ControlMessage.PointerEvent(W2wProtocol.PointerAction.DOWN, 0.25f, 0.75f, W2wProtocol.BUTTON_LEFT, 0f),
             W2wProtocol.ControlMessage.PointerEvent(W2wProtocol.PointerAction.SCROLL, 0.5f, 0.5f, W2wProtocol.BUTTON_LEFT, -2.5f),
             W2wProtocol.ControlMessage.KeyEvent(65, true, W2wProtocol.MOD_CTRL),
@@ -159,7 +190,9 @@ class W2wProtocolTest {
             W2wProtocol.ControlMessage.Ping(42L, 1700000001234L),
             W2wProtocol.ControlMessage.Pong(42L, 1700000001234L),
             W2wProtocol.ControlMessage.Disconnect("normal"),
-            W2wProtocol.ControlMessage.FrameAck(99L, 1700000009999L)
+            W2wProtocol.ControlMessage.FrameAck(99L, 1700000009999L),
+            W2wProtocol.ControlMessage.RequestKeyframe,
+            W2wProtocol.ControlMessage.DisplayInfo(1080, 2400, 90, 0.05f, 0.1f, 0.95f, 0.9f)
         )
 
         for (msg in messages) {
@@ -167,6 +200,23 @@ class W2wProtocolTest {
             val decoded = W2wProtocol.ControlMessage.fromJsonString(encoded)
             assertEquals(msg, decoded)
         }
+
+        // Legacy AuthRequest / AuthDecision without "caps" default to 0
+        val legacyAuthReq = W2wProtocol.ControlMessage.fromJsonString(
+            """{"type":"auth_request","controller_name":"WinPC","controller_platform":"windows","sas_code":"1234"}"""
+        ) as W2wProtocol.ControlMessage.AuthRequest
+        assertEquals(0, legacyAuthReq.caps)
+
+        val legacyAuthDec = W2wProtocol.ControlMessage.fromJsonString(
+            """{"type":"auth_decision","accepted":true}"""
+        ) as W2wProtocol.ControlMessage.AuthDecision
+        assertEquals(0, legacyAuthDec.caps)
+
+        // Unknown message type returns null gracefully instead of throwing
+        val unknown = W2wProtocol.ControlMessage.fromJsonString(
+            """{"type":"future_v2_feature","foo":123}"""
+        )
+        assertNull(unknown)
 
         // 校验 Pong 序列化字段名与 Rust w2w-proto::ControlMessage::Pong (echoed_ms) 字节一致
         val pongJson = W2wProtocol.ControlMessage.Pong(7L, 123456L).toJsonString()
@@ -199,7 +249,8 @@ class W2wProtocolTest {
         assertEquals(ChannelKind.LAN, OverlayScanner.classifyAddress("wlan0", lanIp, "192.168.1.88"))
 
         val globalV6 = InetAddress.getByName("2409:8a00:1234::1")
-        assertEquals(ChannelKind.IPV6, OverlayScanner.classifyAddress("rmnet_data0", globalV6, "2409:8a00:1234::1"))
+        assertEquals(ChannelKind.IPV6, OverlayScanner.classifyAddress("wlan0", globalV6, "2409:8a00:1234::1"))
+        assertEquals(ChannelKind.CELLULAR, OverlayScanner.classifyAddress("rmnet_data0", globalV6, "2409:8a00:1234::1"))
 
         val tailscaleV6 = InetAddress.getByName("fd7a:115c:a1e0::7")
         assertEquals(ChannelKind.OVERLAY, OverlayScanner.classifyAddress("tun0", tailscaleV6, "fd7a:115c:a1e0::7"))

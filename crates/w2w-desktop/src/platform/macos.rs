@@ -6,8 +6,8 @@ use std::ptr::null;
 use w2w_proto::{AndroidNavButton, PointerAction};
 
 use super::{
-    InputInjector, PlatformError, ScreenCapturer, ScreenFrame, MOD_ALT, MOD_CTRL, MOD_META,
-    MOD_SHIFT,
+    InputInjector, PixelFormat, PlatformError, ScreenCapturer, ScreenFrame, MOD_ALT, MOD_CTRL,
+    MOD_META, MOD_SHIFT,
 };
 
 type CGDirectDisplayID = u32;
@@ -39,8 +39,11 @@ const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
 const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: CGEventType = 7;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: CGEventType = 27;
 
 const K_CG_MOUSE_BUTTON_LEFT: CGMouseButton = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: CGMouseButton = 1;
@@ -146,19 +149,13 @@ impl ScreenCapturer for MacScreenCapturer {
                 ))
             } else {
                 let raw = std::slice::from_raw_parts(ptr, len);
-                let mut rgba = Vec::with_capacity(width * height * 4);
+                let row_bytes = width * 4;
+                let mut bgra = Vec::with_capacity(row_bytes * height);
                 for y in 0..height {
                     let row_start = y * bytes_per_row;
-                    let row = &raw[row_start..row_start + width * 4];
-                    for px in row.chunks_exact(4) {
-                        // CoreGraphics 32-bit display buffers are typically BGRA little-endian.
-                        rgba.push(px[2]); // R
-                        rgba.push(px[1]); // G
-                        rgba.push(px[0]); // B
-                        rgba.push(255); // A
-                    }
+                    bgra.extend_from_slice(&raw[row_start..row_start + row_bytes]);
                 }
-                ScreenFrame::new(width as u32, height as u32, rgba)
+                ScreenFrame::new_with_format(width as u32, height as u32, PixelFormat::Bgra, bgra)
             };
 
             CFRelease(cf_data);
@@ -172,12 +169,35 @@ impl ScreenCapturer for MacScreenCapturer {
     }
 }
 
-/// macOS CoreGraphics `CGEventPost` input injector.
-pub struct MacInputInjector;
+/// macOS CoreGraphics `CGEventPost` input injector with held mouse button drag tracking.
+pub struct MacInputInjector {
+    /// Bitmask of currently pressed mouse buttons: bit 0 = left, bit 1 = right, bit 2 = middle/other.
+    held_buttons: u8,
+}
 
 impl MacInputInjector {
     pub fn new() -> Self {
-        Self
+        Self { held_buttons: 0 }
+    }
+
+    fn button_bit(button: u8) -> u8 {
+        match button {
+            1 => 1 << 1,
+            2 => 1 << 2,
+            _ => 1 << 0,
+        }
+    }
+
+    fn move_event_for_held(&self) -> (CGEventType, CGMouseButton) {
+        if (self.held_buttons & (1 << 0)) != 0 {
+            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+        } else if (self.held_buttons & (1 << 1)) != 0 {
+            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+        } else if (self.held_buttons & (1 << 2)) != 0 {
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+        } else {
+            (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+        }
     }
 
     fn post_key(vk: CGKeyCode, pressed: bool, flags: CGEventFlags) -> Result<(), PlatformError> {
@@ -224,18 +244,15 @@ impl InputInjector for MacInputInjector {
 
             match action {
                 PointerAction::Move => {
-                    let ev = CGEventCreateMouseEvent(
-                        null(),
-                        K_CG_EVENT_MOUSE_MOVED,
-                        point,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                    );
+                    let (ev_type, cg_btn) = self.move_event_for_held();
+                    let ev = CGEventCreateMouseEvent(null(), ev_type, point, cg_btn);
                     if !ev.is_null() {
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev.cast());
                     }
                 }
                 PointerAction::Down => {
+                    self.held_buttons |= Self::button_bit(button);
                     let (ev_type, cg_btn) = match button {
                         1 => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
                         2 => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
@@ -248,6 +265,7 @@ impl InputInjector for MacInputInjector {
                     }
                 }
                 PointerAction::Up => {
+                    self.held_buttons &= !Self::button_bit(button);
                     let (ev_type, cg_btn) = match button {
                         1 => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
                         2 => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),

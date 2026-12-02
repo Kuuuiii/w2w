@@ -7,6 +7,7 @@ use eframe::egui::{
     self, Color32, ColorImage, FontId, Key, Margin, PointerButton, Pos2, Rect, RichText, Rounding,
     Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
+use eframe::epaint::{Mesh, Vertex};
 use w2w_core::AddressKind;
 use w2w_proto::{
     AndroidNavButton, ControlMessage, DiagnosticSeverity, DiagnosticTriplet, Platform,
@@ -35,6 +36,168 @@ enum ActiveTab {
     Logs,
 }
 
+/// Remote viewer scaling behavior inside the viewer canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportScaleMode {
+    /// Preserve exact aspect ratio centered on black letterbox/pillarbox bars.
+    Fit,
+    /// Fill the entire canvas while preserving aspect ratio (center-cropped).
+    Fill,
+}
+
+/// Shared geometry and coordinate transform for the remote viewer surface:
+/// handles Fit/Fill, clockwise 0°/90°/180°/270° display rotation via GPU UV quad,
+/// 1.0x–4.0x zoom, pan clamping, and pixel-exact inverse pointer mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportTransform {
+    pub canvas_rect: Rect,
+    pub video_size: Vec2,
+    pub rotation_deg: u16,
+    pub scale_mode: ViewportScaleMode,
+    pub zoom: f32,
+    pub pan: Vec2,
+}
+
+impl ViewportTransform {
+    pub fn normalized_rotation(&self) -> u16 {
+        (((self.rotation_deg % 360) + 45) / 90 % 4) * 90
+    }
+
+    pub fn oriented_size(&self) -> Vec2 {
+        let rot = self.normalized_rotation();
+        if rot == 90 || rot == 270 {
+            Vec2::new(self.video_size.y, self.video_size.x)
+        } else {
+            self.video_size
+        }
+    }
+
+    pub fn rendered_size(&self) -> Vec2 {
+        let oriented = self.oriented_size();
+        if oriented.x <= 0.0
+            || oriented.y <= 0.0
+            || self.canvas_rect.width() <= 0.0
+            || self.canvas_rect.height() <= 0.0
+        {
+            return self.canvas_rect.size();
+        }
+        let sx = self.canvas_rect.width() / oriented.x;
+        let sy = self.canvas_rect.height() / oriented.y;
+        let base_scale = match self.scale_mode {
+            ViewportScaleMode::Fit => sx.min(sy),
+            ViewportScaleMode::Fill => sx.max(sy),
+        };
+        oriented * base_scale * self.zoom.clamp(1.0, 4.0)
+    }
+
+    pub fn clamped_pan(&self) -> Vec2 {
+        let rsize = self.rendered_size();
+        let max_x = ((rsize.x - self.canvas_rect.width()) * 0.5).max(0.0);
+        let max_y = ((rsize.y - self.canvas_rect.height()) * 0.5).max(0.0);
+        Vec2::new(
+            self.pan.x.clamp(-max_x, max_x),
+            self.pan.y.clamp(-max_y, max_y),
+        )
+    }
+
+    pub fn rendered_rect(&self) -> Rect {
+        let rsize = self.rendered_size();
+        let center = self.canvas_rect.center() + self.clamped_pan();
+        Rect::from_center_size(center, rsize)
+    }
+
+    /// Portion of the rendered video quad currently visible inside `canvas_rect`.
+    pub fn visible_video_rect(&self) -> Rect {
+        self.rendered_rect().intersect(self.canvas_rect)
+    }
+
+    /// Build a zero-copy GPU textured quad (`egui::Mesh`) rotated by `rotation_deg` clockwise.
+    pub fn build_mesh(&self, texture_id: egui::TextureId) -> Mesh {
+        let rect = self.rendered_rect();
+        let (uv_tl, uv_tr, uv_br, uv_bl) = match self.normalized_rotation() {
+            90 => (
+                Pos2::new(0.0, 1.0),
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+            ),
+            180 => (
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+            ),
+            270 => (
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+                Pos2::new(0.0, 0.0),
+            ),
+            _ => (
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+            ),
+        };
+
+        let mut mesh = Mesh::with_texture(texture_id);
+        mesh.vertices = vec![
+            Vertex {
+                pos: rect.left_top(),
+                uv: uv_tl,
+                color: Color32::WHITE,
+            },
+            Vertex {
+                pos: rect.right_top(),
+                uv: uv_tr,
+                color: Color32::WHITE,
+            },
+            Vertex {
+                pos: rect.right_bottom(),
+                uv: uv_br,
+                color: Color32::WHITE,
+            },
+            Vertex {
+                pos: rect.left_bottom(),
+                uv: uv_bl,
+                color: Color32::WHITE,
+            },
+        ];
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        mesh
+    }
+
+    /// Pixel-exact inverse mapping from screen coordinates `pos` to normalized remote video
+    /// coordinates `(u, v)` in `[0.0, 1.0]`.
+    ///
+    /// - When `clamp_outside` is `false` (hover / button press), points outside the visible video
+    ///   rectangle (e.g. black letterbox/pillarbox bars) return `None`.
+    /// - When `clamp_outside` is `true` (active drag move / button release), points over black
+    ///   bars or outside the canvas clamp cleanly into `[0.0, 1.0]` so drags & `Up` events never drop.
+    pub fn screen_to_video_norm(&self, pos: Pos2, clamp_outside: bool) -> Option<(f32, f32)> {
+        let rendered = self.rendered_rect();
+        if rendered.width() <= 1.0 || rendered.height() <= 1.0 {
+            return None;
+        }
+        let visible = self.visible_video_rect();
+        if !clamp_outside && !visible.contains(pos) {
+            return None;
+        }
+
+        let rx = ((pos.x - rendered.min.x) / rendered.width()).clamp(0.0, 1.0);
+        let ry = ((pos.y - rendered.min.y) / rendered.height()).clamp(0.0, 1.0);
+
+        let (u, v) = match self.normalized_rotation() {
+            90 => (ry, 1.0 - rx),
+            180 => (1.0 - rx, 1.0 - ry),
+            270 => (1.0 - ry, rx),
+            _ => (rx, ry),
+        };
+        Some((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+    }
+}
+
 /// Top-level `eframe::App` state.
 pub struct W2wDesktopApp {
     engine: DesktopEngine,
@@ -54,6 +217,12 @@ pub struct W2wDesktopApp {
     show_android_nav_override: bool,
     remote_texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
+    last_frame_rotation_deg: u16,
+    viewport_scale_mode: ViewportScaleMode,
+    viewport_user_rotation_deg: u16,
+    viewport_zoom: f32,
+    viewport_pan: Vec2,
+    active_drag_buttons: u8,
     last_pointer_norm: Option<(f32, f32)>,
     was_connected: bool,
     log_level_filter: Option<LogLevel>,
@@ -74,6 +243,7 @@ impl W2wDesktopApp {
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Title(lang.window_title().to_string()));
         let engine = DesktopEngine::new(device_name, preferred_port);
+        engine.set_egui_context(cc.egui_ctx.clone());
         let prefer_h264 = engine.prefer_h264();
         Self {
             engine,
@@ -93,6 +263,12 @@ impl W2wDesktopApp {
             show_android_nav_override: false,
             remote_texture: None,
             last_uploaded_seq: 0,
+            last_frame_rotation_deg: 0,
+            viewport_scale_mode: ViewportScaleMode::Fit,
+            viewport_user_rotation_deg: 0,
+            viewport_zoom: 1.0,
+            viewport_pan: Vec2::ZERO,
+            active_drag_buttons: 0,
             last_pointer_norm: None,
             was_connected: false,
             log_level_filter: None,
@@ -156,6 +332,12 @@ impl eframe::App for W2wDesktopApp {
         let is_connected = ctrl.phase == ControllerPhase::Connected;
         if is_connected && !self.was_connected {
             self.active_tab = ActiveTab::Viewer;
+            self.active_drag_buttons = 0;
+            self.viewport_zoom = 1.0;
+            self.viewport_pan = Vec2::ZERO;
+        }
+        if !is_connected && self.was_connected {
+            self.active_drag_buttons = 0;
         }
         self.was_connected = is_connected;
 
@@ -174,13 +356,10 @@ impl eframe::App for W2wDesktopApp {
             self.decode_qr_file_and_connect(&path_str);
         }
 
-        // Keep UI responsive for live video frames, discovery beacons, and host requests.
-        let repaint_ms = if is_connected || host.phase == HostPhase::Sharing {
-            16
-        } else {
-            120
-        };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        // Decoded video frames and session transitions immediately invoke `ctx.request_repaint()`
+        // from background threads (zero 16ms polling lag); keep a lightweight 120ms safety timer
+        // for discovery peer updates and HUD telemetry refresh.
+        ctx.request_repaint_after(Duration::from_millis(120));
 
         // 1. NON-HIDEABLE PERSISTENT RED STATUS BAR WHILE HOSTING/SHARING SCREEN
         if host.phase == HostPhase::Sharing {
@@ -206,14 +385,15 @@ impl eframe::App for W2wDesktopApp {
                         let sas = host.active_sas_code.as_deref().unwrap_or("----");
                         ui.label(
                             RichText::new(format!(
-                                "{}: {peer_name}  |  {}: {sas}  |  {}x{}  |  {:.1} fps  |  {:.0} kbps ({})",
+                                "{}: {peer_name}  |  {}: {sas}  |  {}x{}  |  {:.1} fps  |  {:.0} kbps ({} / {})",
                                 lang.banner_peer_label(),
                                 lang.sas_label(),
                                 host.resolution.0,
                                 host.resolution.1,
                                 host.fps,
                                 host.bitrate_kbps,
-                                host.codec_label
+                                host.codec_label,
+                                host.capture_backend
                             ))
                             .color(Color32::from_rgb(254, 226, 226)),
                         );
@@ -1210,23 +1390,96 @@ impl W2wDesktopApp {
                     if let Some(p) = ctrl.remote_platform {
                         badge(ui, p.as_str(), Color32::from_rgb(51, 65, 85));
                     }
+
+                    // Live HUD telemetry pill (FPS | RTT ms | codec / transport)
                     let rtt_text = ctrl
                         .rtt_ms
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| "-- ms".into());
-                    ui.label(
-                        RichText::new(format!(
-                            "RTT: {rtt_text}  |  {:.1} fps  |  {}x{}  |  {}  |  {}",
-                            ctrl.fps,
-                            ctrl.resolution.0,
-                            ctrl.resolution.1,
-                            ctrl.codec_label,
-                            ctrl.transport_label
-                        ))
-                        .monospace()
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    let codec_txt = if ctrl.codec_label.is_empty() {
+                        "--"
+                    } else {
+                        ctrl.codec_label.as_str()
+                    };
+                    let telemetry = format!(
+                        "{:.1} FPS · RTT {rtt_text} · {}x{} · {codec_txt} · {}",
+                        ctrl.fps, ctrl.resolution.0, ctrl.resolution.1, ctrl.transport_label
                     );
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(15, 23, 42))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::symmetric(10.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(telemetry)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(186, 230, 253)),
+                            );
+                        });
+
+                    ui.separator();
+
+                    // Viewport controls: Fit / Fill, Rotate 90°, Zoom - / + / Reset
+                    if ui
+                        .selectable_label(
+                            self.viewport_scale_mode == ViewportScaleMode::Fit,
+                            lang.viewer_mode_fit(),
+                        )
+                        .clicked()
+                    {
+                        self.viewport_scale_mode = ViewportScaleMode::Fit;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.viewport_scale_mode == ViewportScaleMode::Fill,
+                            lang.viewer_mode_fill(),
+                        )
+                        .clicked()
+                    {
+                        self.viewport_scale_mode = ViewportScaleMode::Fill;
+                    }
+
+                    let rot_label = if self.viewport_user_rotation_deg == 0 {
+                        lang.viewer_rotate_90().to_string()
+                    } else {
+                        format!(
+                            "{} ({}°)",
+                            lang.viewer_rotate_90(),
+                            self.viewport_user_rotation_deg
+                        )
+                    };
+                    if ui.small_button(rot_label).clicked() {
+                        self.viewport_user_rotation_deg =
+                            (self.viewport_user_rotation_deg + 90) % 360;
+                    }
+
+                    if ui.small_button("−").clicked() {
+                        self.viewport_zoom = (self.viewport_zoom - 0.25).clamp(1.0, 4.0);
+                        if self.viewport_zoom <= 1.0 {
+                            self.viewport_pan = Vec2::ZERO;
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.1}×", self.viewport_zoom))
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(203, 213, 225)),
+                    );
+                    if ui.small_button("+").clicked() {
+                        self.viewport_zoom = (self.viewport_zoom + 0.25).clamp(1.0, 4.0);
+                    }
+                    if (self.viewport_zoom > 1.001
+                        || self.viewport_pan.length_sq() > 0.1
+                        || self.viewport_user_rotation_deg != 0)
+                        && ui.small_button(lang.viewer_zoom_reset()).clicked()
+                    {
+                        self.viewport_zoom = 1.0;
+                        self.viewport_pan = Vec2::ZERO;
+                        self.viewport_user_rotation_deg = 0;
+                        self.viewport_scale_mode = ViewportScaleMode::Fit;
+                    }
 
                     ui.separator();
                     if ui.small_button("Esc").clicked() {
@@ -1272,6 +1525,7 @@ impl W2wDesktopApp {
                         )
                         .fill(Color32::from_rgb(185, 28, 28));
                         if ui.add(disc_btn).clicked() {
+                            self.active_drag_buttons = 0;
                             self.engine.disconnect_controller("user_disconnected");
                             self.active_tab = ActiveTab::Connect;
                         }
@@ -1299,10 +1553,11 @@ impl W2wDesktopApp {
                     }
                 }
                 self.last_uploaded_seq = frame.seq;
+                self.last_frame_rotation_deg = frame.rotation_deg;
             }
         }
 
-        // Aspect-ratio preserving video surface + normalized input capture
+        // Aspect-ratio preserving / rotatable / zoomable GPU mesh surface + pixel-exact inverse pointer capture
         let avail = ui.available_size();
         let (canvas_rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         ui.painter()
@@ -1310,15 +1565,28 @@ impl W2wDesktopApp {
 
         if let Some(tex) = &self.remote_texture {
             let tex_size = tex.size_vec2();
-            let img_rect = fit_rect_aspect(canvas_rect, tex_size);
-            ui.painter().image(
-                tex.id(),
-                img_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            let remote_rot = ctrl
+                .remote_display_info
+                .map(|d| d.rotation_deg)
+                .unwrap_or(self.last_frame_rotation_deg);
+            let total_rot = (remote_rot + self.viewport_user_rotation_deg) % 360;
 
-            self.capture_viewer_inputs(ctx, &response, img_rect);
+            let transform = ViewportTransform {
+                canvas_rect,
+                video_size: tex_size,
+                rotation_deg: total_rot,
+                scale_mode: self.viewport_scale_mode,
+                zoom: self.viewport_zoom,
+                pan: self.viewport_pan,
+            };
+            self.viewport_pan = transform.clamped_pan();
+
+            let mesh = transform.build_mesh(tex.id());
+            ui.painter()
+                .with_clip_rect(canvas_rect)
+                .add(egui::Shape::mesh(mesh));
+
+            self.capture_viewer_inputs(ctx, &response, &transform);
         } else {
             ui.painter().text(
                 canvas_rect.center(),
@@ -1334,32 +1602,33 @@ impl W2wDesktopApp {
         &mut self,
         ctx: &egui::Context,
         response: &egui::Response,
-        img_rect: Rect,
+        transform: &ViewportTransform,
     ) {
-        if !response.hovered() && !response.dragged() {
+        if self.active_drag_buttons == 0 && !response.hovered() && !response.dragged() {
             return;
         }
 
-        let norm_from_pos = |pos: Pos2| -> Option<(f32, f32)> {
-            if img_rect.width() <= 1.0 || img_rect.height() <= 1.0 {
-                return None;
+        // Allow Alt+Drag to pan locally when zoomed in (> 1.0x) without injecting remote clicks.
+        let alt_held = ctx.input(|i| i.modifiers.alt);
+        if alt_held && self.viewport_zoom > 1.001 && response.dragged() {
+            let delta = ctx.input(|i| i.pointer.delta());
+            if delta.length_sq() > 0.0 {
+                let mut next = *transform;
+                next.pan = self.viewport_pan + delta;
+                self.viewport_pan = next.clamped_pan();
             }
-            if !img_rect.contains(pos) {
-                return None;
-            }
-            let x = ((pos.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
-            let y = ((pos.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
-            Some((x, y))
-        };
+            return;
+        }
 
         let events = ctx.input(|i| i.events.clone());
         for ev in events {
             match ev {
                 egui::Event::PointerMoved(pos) => {
-                    if let Some((x, y)) = norm_from_pos(pos) {
+                    let is_dragging = self.active_drag_buttons != 0;
+                    if let Some((x, y)) = transform.screen_to_video_norm(pos, is_dragging) {
                         let moved_enough = self
                             .last_pointer_norm
-                            .map(|(lx, ly)| (x - lx).abs() > 0.0015 || (y - ly).abs() > 0.0015)
+                            .map(|(lx, ly)| (x - lx).abs() > 0.001 || (y - ly).abs() > 0.001)
                             .unwrap_or(true);
                         if moved_enough {
                             self.last_pointer_norm = Some((x, y));
@@ -1379,29 +1648,43 @@ impl W2wDesktopApp {
                     pressed,
                     ..
                 } => {
-                    if let Some((x, y)) = norm_from_pos(pos) {
-                        let btn_id = match button {
-                            PointerButton::Primary => 0,
-                            PointerButton::Secondary => 1,
-                            PointerButton::Middle => 2,
-                            _ => 0,
-                        };
-                        self.last_pointer_norm = Some((x, y));
-                        self.engine.send_control(ControlMessage::PointerEvent {
-                            action: if pressed {
-                                PointerAction::Down
-                            } else {
-                                PointerAction::Up
-                            },
-                            x_norm: x,
-                            y_norm: y,
-                            button: btn_id,
-                            delta_y: 0.0,
-                        });
+                    let (btn_id, btn_mask) = match button {
+                        PointerButton::Primary => (0u8, 1u8 << 0),
+                        PointerButton::Secondary => (1u8, 1u8 << 1),
+                        PointerButton::Middle => (2u8, 1u8 << 2),
+                        _ => (0u8, 1u8 << 0),
+                    };
+
+                    if pressed {
+                        // Ignore clicks outside rendered video rect (e.g. black letterbox/pillarbox bars).
+                        if let Some((x, y)) = transform.screen_to_video_norm(pos, false) {
+                            self.active_drag_buttons |= btn_mask;
+                            self.last_pointer_norm = Some((x, y));
+                            self.engine.send_control(ControlMessage::PointerEvent {
+                                action: PointerAction::Down,
+                                x_norm: x,
+                                y_norm: y,
+                                button: btn_id,
+                                delta_y: 0.0,
+                            });
+                        }
+                    } else if (self.active_drag_buttons & btn_mask) != 0 {
+                        // Always deliver Up clamped to [0.0, 1.0] even if released over black bars!
+                        self.active_drag_buttons &= !btn_mask;
+                        if let Some((x, y)) = transform.screen_to_video_norm(pos, true) {
+                            self.last_pointer_norm = Some((x, y));
+                            self.engine.send_control(ControlMessage::PointerEvent {
+                                action: PointerAction::Up,
+                                x_norm: x,
+                                y_norm: y,
+                                button: btn_id,
+                                delta_y: 0.0,
+                            });
+                        }
                     }
                 }
                 egui::Event::MouseWheel { delta, .. } => {
-                    if delta.y.abs() > 0.01 {
+                    if response.hovered() && delta.y.abs() > 0.01 {
                         let (x, y) = self.last_pointer_norm.unwrap_or((0.5, 0.5));
                         self.engine.send_control(ControlMessage::PointerEvent {
                             action: PointerAction::Scroll,
@@ -1766,15 +2049,6 @@ fn render_diagnostic_card(ui: &mut egui::Ui, diag: &DiagnosticTriplet, lang: Lan
         });
 }
 
-fn fit_rect_aspect(container: Rect, content_size: Vec2) -> Rect {
-    if content_size.x <= 0.0 || content_size.y <= 0.0 {
-        return container;
-    }
-    let scale = (container.width() / content_size.x).min(container.height() / content_size.y);
-    let fitted = content_size * scale;
-    Rect::from_center_size(container.center(), fitted)
-}
-
 fn egui_key_to_vk(key: Key) -> Option<u32> {
     Some(match key {
         Key::Backspace => 0x08,
@@ -1853,4 +2127,123 @@ fn egui_key_to_vk(key: Key) -> Option<u32> {
         Key::Quote => 0xDE,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn viewport_transform_fit_and_fill_black_bar_ignore_and_drag_clamp() {
+        // 16:9 canvas (1600x900) showing a portrait 9:16 video (900x1600) in Fit mode -> pillarboxed!
+        let canvas = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1600.0, 900.0));
+        let fit = ViewportTransform {
+            canvas_rect: canvas,
+            video_size: Vec2::new(900.0, 1600.0),
+            rotation_deg: 0,
+            scale_mode: ViewportScaleMode::Fit,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        };
+        let rendered = fit.rendered_rect();
+        // Height fills 900, width = 900 * (900/1600) = 506.25, centered at x=800 -> [546.875..1053.125]
+        assert!(approx(rendered.height(), 900.0));
+        assert!(approx(rendered.width(), 506.25));
+        assert!(approx(rendered.center().x, 800.0));
+
+        // Click on left black bar (x = 100) must be ignored when clamp_outside = false!
+        assert_eq!(fit.screen_to_video_norm(Pos2::new(100.0, 450.0), false), None);
+
+        // Dragging onto left black bar (x = 100) with clamp_outside = true must clamp cleanly to u=0.0!
+        let (u, v) = fit
+            .screen_to_video_norm(Pos2::new(100.0, 450.0), true)
+            .expect("clamped drag must return Some");
+        assert!(approx(u, 0.0));
+        assert!(approx(v, 0.5));
+
+        // Fill mode fills width=1600 -> height = 1600 * (1600/900) = 2844.444, visible_video_rect == canvas!
+        let fill = ViewportTransform {
+            scale_mode: ViewportScaleMode::Fill,
+            ..fit
+        };
+        assert!(approx(fill.rendered_rect().width(), 1600.0));
+        assert!(fill.rendered_rect().height() > 900.0);
+        assert_eq!(fill.visible_video_rect(), canvas);
+        assert!(fill.screen_to_video_norm(Pos2::new(100.0, 450.0), false).is_some());
+    }
+
+    #[test]
+    fn viewport_transform_all_rotations_match_mesh_uvs_and_inverse_pointer() {
+        let canvas = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(1000.0, 1000.0));
+
+        for rot in [0u16, 90, 180, 270] {
+            let tf = ViewportTransform {
+                canvas_rect: canvas,
+                video_size: Vec2::new(1600.0, 800.0),
+                rotation_deg: rot,
+                scale_mode: ViewportScaleMode::Fit,
+                zoom: 1.0,
+                pan: Vec2::ZERO,
+            };
+            let mesh = tf.build_mesh(egui::TextureId::Managed(0));
+            assert_eq!(mesh.vertices.len(), 4);
+            assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+
+            // Every mesh corner vertex must inverse-map back to its exact texture UV!
+            for vtx in &mesh.vertices {
+                let (u, v) = tf
+                    .screen_to_video_norm(vtx.pos, true)
+                    .expect("corner maps to valid UV");
+                assert!(
+                    approx(u, vtx.uv.x) && approx(v, vtx.uv.y),
+                    "rot={rot}: pos={:?} mapped to ({u}, {v}) != expected uv ({}, {})",
+                    vtx.pos,
+                    vtx.uv.x,
+                    vtx.uv.y
+                );
+            }
+
+            // Asymmetric interior point (rx=0.25, ry=0.75) inverse-maps consistently with bilinear UV!
+            let r = tf.rendered_rect();
+            let p = Pos2::new(r.min.x + 0.25 * r.width(), r.min.y + 0.75 * r.height());
+            let (u, v) = tf.screen_to_video_norm(p, false).unwrap();
+            let expected = match rot {
+                0 => (0.25, 0.75),
+                90 => (0.75, 0.75),
+                180 => (0.75, 0.25),
+                270 => (0.25, 0.25),
+                _ => unreachable!(),
+            };
+            assert!(
+                approx(u, expected.0) && approx(v, expected.1),
+                "rot={rot}: interior ({u}, {v}) != expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_transform_zoom_and_pan_clamping() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let tf = ViewportTransform {
+            canvas_rect: canvas,
+            video_size: Vec2::new(1600.0, 800.0),
+            rotation_deg: 0,
+            scale_mode: ViewportScaleMode::Fit,
+            zoom: 2.0,
+            pan: Vec2::new(9999.0, -9999.0),
+        };
+        // At 2x zoom on exact 2:1 match: rendered is 1600x800, max pan = (400, 200)
+        let clamped = tf.clamped_pan();
+        assert!(approx(clamped.x, 400.0));
+        assert!(approx(clamped.y, -200.0));
+
+        // Top-left of canvas (0, 0) now sits at rendered left edge (u=0.0) and half-way down (v=0.5)
+        let (u, v) = tf.screen_to_video_norm(Pos2::new(0.0, 0.0), false).unwrap();
+        assert!(approx(u, 0.0));
+        assert!(approx(v, 0.5));
+    }
 }

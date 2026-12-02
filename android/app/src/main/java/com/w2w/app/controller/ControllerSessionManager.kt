@@ -1,6 +1,7 @@
 package com.w2w.app.controller
 
 import android.content.Context
+import android.os.SystemClock
 import android.view.Surface
 import androidx.annotation.StringRes
 import com.w2w.app.R
@@ -16,14 +17,18 @@ import com.w2w.app.protocol.W2wProtocol
 import com.w2w.app.protocol.W2wProtocol.ControlMessage
 import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
 import com.w2w.app.protocol.W2wProtocol.DiagnosticTriplet
+import com.w2w.app.ui.DisplayMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ControllerConnState {
     DISCONNECTED,
@@ -43,6 +48,8 @@ data class ControllerSessionSnapshot(
     val fps: Int = 0,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val effectiveCaps: Int = 0,
+    val displayInfo: ControlMessage.DisplayInfo? = null,
     val statusText: String = "",
     val lastDiagnostic: DiagnosticTriplet? = null
 )
@@ -67,8 +74,86 @@ class ControllerSessionManager(
     @Volatile
     private var sessionJobs: Pair<Job, Job>? = null
 
+    @Volatile
+    private var currentSurface: Surface? = null
+
+    @Volatile
+    private var effectiveCaps: Int = 0
+
+    // Single-consumer ordered control event queue: coalesces consecutive PointerEvent(MOVE)
+    // while strictly preserving order of DOWN / UP / SCROLL / KeyEvent / AndroidNavAction.
+    private val controlQueueLock = Any()
+    private val controlQueue = ArrayDeque<ControlMessage>(64)
+    private val controlQueueSignal = Channel<Unit>(Channel.CONFLATED)
+    private var controlSenderJob: Job? = null
+
+    private val lastKeyframeReqMs = AtomicLong(0L)
     private var frameCountWindow = 0
     private var windowStartMs = System.currentTimeMillis()
+
+    init {
+        renderer.onVideoSizeChanged = { width, height ->
+            val current = _snapshot.value
+            if (width > 0 && height > 0 && (current.videoWidth != width || current.videoHeight != height)) {
+                _snapshot.value = current.copy(videoWidth = width, videoHeight = height)
+            }
+        }
+        renderer.onKeyframeNeeded = {
+            requestKeyframeIfNegotiated()
+        }
+        startControlSenderLoop()
+    }
+
+    private fun startControlSenderLoop() {
+        controlSenderJob?.cancel()
+        controlSenderJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                controlQueueSignal.receive()
+                while (isActive) {
+                    val nextMsg = synchronized(controlQueueLock) {
+                        if (controlQueue.isNotEmpty()) controlQueue.removeFirst() else null
+                    } ?: break
+                    val session = activeSession
+                    if (session != null && !session.isClosed) {
+                        session.sendControl(nextMsg)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueControl(message: ControlMessage) {
+        synchronized(controlQueueLock) {
+            if (message is ControlMessage.PointerEvent && message.action == W2wProtocol.PointerAction.MOVE) {
+                val tail = controlQueue.lastOrNull()
+                if (tail is ControlMessage.PointerEvent &&
+                    tail.action == W2wProtocol.PointerAction.MOVE &&
+                    tail.button == message.button
+                ) {
+                    controlQueue.removeLast()
+                }
+            }
+            if (controlQueue.size >= MAX_CONTROL_QUEUE_SIZE) {
+                // Only ever evict an older MOVE if queue is severely backed up
+                val iter = controlQueue.iterator()
+                while (iter.hasNext()) {
+                    val item = iter.next()
+                    if (item is ControlMessage.PointerEvent && item.action == W2wProtocol.PointerAction.MOVE) {
+                        iter.remove()
+                        break
+                    }
+                }
+            }
+            controlQueue.addLast(message)
+        }
+        controlQueueSignal.trySend(Unit)
+    }
+
+    private fun clearControlQueue() {
+        synchronized(controlQueueLock) {
+            controlQueue.clear()
+        }
+    }
 
     private fun s(@StringRes resId: Int, vararg args: Any): String =
         LocaleHelper.getString(appContext, resId, *args)
@@ -88,8 +173,28 @@ class ControllerSessionManager(
         _snapshot.value = current.copy(statusText = msg)
     }
 
+    fun setDisplayMode(mode: DisplayMode) {
+        renderer.setDisplayMode(mode)
+    }
+
     fun attachSurface(surface: Surface?) {
+        currentSurface = surface
         renderer.attachSurface(surface)
+        if (surface != null && _snapshot.value.state == ControllerConnState.CONNECTED) {
+            requestKeyframeIfNegotiated(force = true)
+        }
+    }
+
+    fun requestKeyframeIfNegotiated(force: Boolean = false) {
+        if (_snapshot.value.state != ControllerConnState.CONNECTED) return
+        if ((effectiveCaps and W2wProtocol.CAP_KEYFRAME_REQUEST) == 0) return
+        val now = SystemClock.uptimeMillis()
+        val prev = lastKeyframeReqMs.get()
+        if (!force && now - prev < KEYFRAME_REQ_COOLDOWN_MS) return
+        if (force || lastKeyframeReqMs.compareAndSet(prev, now)) {
+            if (force) lastKeyframeReqMs.set(now)
+            enqueueControl(ControlMessage.RequestKeyframe)
+        }
     }
 
     fun connectToPeer(peer: DiscoveredPeer, localProfile: LocalNetworkProfile) {
@@ -178,6 +283,9 @@ class ControllerSessionManager(
         localProfile: LocalNetworkProfile
     ) {
         disconnect("reconnect")
+        effectiveCaps = 0
+        frameCountWindow = 0
+        windowStartMs = System.currentTimeMillis()
         _snapshot.value = ControllerSessionSnapshot(
             state = ControllerConnState.CONNECTING,
             remoteName = remoteName,
@@ -230,9 +338,14 @@ class ControllerSessionManager(
                     onDisconnected = { reason ->
                         if (activeSession === session) {
                             AppLogger.w("Controller", "Session with '$remoteName' disconnected: $reason")
+                            clearControlQueue()
+                            effectiveCaps = 0
                             _snapshot.value = _snapshot.value.copy(
                                 state = ControllerConnState.DISCONNECTED,
-                                statusText = s(R.string.ctrl_status_session_ended, reason)
+                                statusText = s(R.string.ctrl_status_session_ended, reason),
+                                fps = 0,
+                                rttMs = -1L,
+                                effectiveCaps = 0
                             )
                             activeSession = null
                         }
@@ -243,7 +356,8 @@ class ControllerSessionManager(
                     ControlMessage.AuthRequest(
                         controllerName = localDeviceName,
                         controllerPlatform = W2wProtocol.PLATFORM_ANDROID,
-                        sasCode = sasCode
+                        sasCode = sasCode,
+                        caps = W2wProtocol.LOCAL_CAPABILITIES
                     )
                 )
             }
@@ -254,12 +368,20 @@ class ControllerSessionManager(
         when (message) {
             is ControlMessage.AuthDecision -> {
                 if (message.accepted) {
-                    AppLogger.i("Controller", "Host approved session (SAS=${_snapshot.value.sasCode})")
+                    val negotiated = message.caps and W2wProtocol.LOCAL_CAPABILITIES
+                    effectiveCaps = negotiated
+                    AppLogger.i("Controller", "Host approved session (SAS=${_snapshot.value.sasCode}, caps=$negotiated)")
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.CONNECTED,
+                        effectiveCaps = negotiated,
                         statusText = s(R.string.ctrl_status_connected, _snapshot.value.sasCode),
                         lastDiagnostic = null
                     )
+                    // Send immediate Ping so RTT pill populates right away
+                    enqueueControl(ControlMessage.Ping(seq = 0L, sentMs = System.currentTimeMillis()))
+                    if (currentSurface != null) {
+                        requestKeyframeIfNegotiated(force = true)
+                    }
                 } else {
                     val reason = message.reason ?: s(R.string.ctrl_status_rejected_default)
                     AppLogger.w("Controller", "Host rejected session: $reason")
@@ -276,6 +398,15 @@ class ControllerSessionManager(
                         )
                     )
                 }
+            }
+
+            is ControlMessage.DisplayInfo -> {
+                val current = _snapshot.value
+                _snapshot.value = current.copy(
+                    displayInfo = message,
+                    videoWidth = if (message.width > 0) message.width else current.videoWidth,
+                    videoHeight = if (message.height > 0) message.height else current.videoHeight
+                )
             }
 
             is ControlMessage.Disconnect -> {
@@ -298,12 +429,17 @@ class ControllerSessionManager(
             val fps = frameCountWindow
             frameCountWindow = 0
             windowStartMs = now
-            _snapshot.value = _snapshot.value.copy(
+            val current = _snapshot.value
+            val effectiveW = if (current.videoWidth > 0) current.videoWidth else width
+            val effectiveH = if (current.videoHeight > 0) current.videoHeight else height
+            _snapshot.value = current.copy(
                 fps = fps,
-                videoWidth = width,
-                videoHeight = height
+                videoWidth = if (width > 0) width else effectiveW,
+                videoHeight = if (height > 0) height else effectiveH
             )
-        } else if (_snapshot.value.videoWidth != width || _snapshot.value.videoHeight != height) {
+        } else if (width > 0 && height > 0 &&
+            (_snapshot.value.videoWidth == 0 || _snapshot.value.videoHeight == 0)
+        ) {
             _snapshot.value = _snapshot.value.copy(videoWidth = width, videoHeight = height)
         }
     }
@@ -315,44 +451,32 @@ class ControllerSessionManager(
         button: Int = W2wProtocol.BUTTON_LEFT,
         deltaY: Float = 0f
     ) {
-        val session = activeSession ?: return
-        if (_snapshot.value.state != ControllerConnState.CONNECTED) return
-        scope.launch {
-            session.sendControl(
-                ControlMessage.PointerEvent(
-                    action = action,
-                    xNorm = xNorm.coerceIn(0f, 1f),
-                    yNorm = yNorm.coerceIn(0f, 1f),
-                    button = button,
-                    deltaY = deltaY
-                )
+        if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
+        enqueueControl(
+            ControlMessage.PointerEvent(
+                action = action,
+                xNorm = xNorm.coerceIn(0f, 1f),
+                yNorm = yNorm.coerceIn(0f, 1f),
+                button = button,
+                deltaY = deltaY
             )
-        }
+        )
     }
 
     fun sendKey(keyCode: Int, pressed: Boolean, modifiers: Int = 0) {
-        val session = activeSession ?: return
-        if (_snapshot.value.state != ControllerConnState.CONNECTED) return
-        scope.launch {
-            session.sendControl(ControlMessage.KeyEvent(keyCode, pressed, modifiers))
-        }
+        if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
+        enqueueControl(ControlMessage.KeyEvent(keyCode, pressed, modifiers))
     }
 
     fun sendKeyTap(keyCode: Int, modifiers: Int = 0) {
-        val session = activeSession ?: return
-        if (_snapshot.value.state != ControllerConnState.CONNECTED) return
-        scope.launch {
-            session.sendControl(ControlMessage.KeyEvent(keyCode, true, modifiers))
-            session.sendControl(ControlMessage.KeyEvent(keyCode, false, modifiers))
-        }
+        if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
+        enqueueControl(ControlMessage.KeyEvent(keyCode, true, modifiers))
+        enqueueControl(ControlMessage.KeyEvent(keyCode, false, modifiers))
     }
 
     fun sendAndroidNav(action: W2wProtocol.NavActionType) {
-        val session = activeSession ?: return
-        if (_snapshot.value.state != ControllerConnState.CONNECTED) return
-        scope.launch {
-            session.sendControl(ControlMessage.AndroidNavAction(action))
-        }
+        if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
+        enqueueControl(ControlMessage.AndroidNavAction(action))
     }
 
     fun disconnect(reason: String = "controller_disconnected") {
@@ -361,6 +485,8 @@ class ControllerSessionManager(
             AppLogger.i("Controller", "Disconnecting session (${session.remoteAddress}): $reason")
         }
         activeSession = null
+        effectiveCaps = 0
+        clearControlQueue()
         sessionJobs?.first?.cancel()
         sessionJobs?.second?.cancel()
         sessionJobs = null
@@ -376,8 +502,15 @@ class ControllerSessionManager(
                 state = ControllerConnState.DISCONNECTED,
                 statusText = s(R.string.ctrl_status_disconnected),
                 rttMs = -1L,
-                fps = 0
+                fps = 0,
+                effectiveCaps = 0,
+                displayInfo = null
             )
         }
+    }
+
+    companion object {
+        private const val MAX_CONTROL_QUEUE_SIZE = 128
+        private const val KEYFRAME_REQ_COOLDOWN_MS = 500L
     }
 }

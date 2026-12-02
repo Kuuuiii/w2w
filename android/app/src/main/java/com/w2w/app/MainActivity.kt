@@ -3,12 +3,15 @@ package com.w2w.app
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -66,6 +69,7 @@ import com.w2w.app.host.HostSessionController
 import com.w2w.app.host.PendingAuthRequest
 import com.w2w.app.i18n.AppLanguage
 import com.w2w.app.i18n.LocaleHelper
+import com.w2w.app.i18n.findActivity
 import com.w2w.app.log.AppLogger
 import com.w2w.app.state.AppTab
 import com.w2w.app.state.W2wViewModel
@@ -113,12 +117,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appLanguage by viewModel.appLanguage.collectAsState()
             val baseContext = LocalContext.current
-            val localizedContext = remember(baseContext, appLanguage) {
+            val baseConfig = LocalConfiguration.current
+            val localizedContext = remember(baseContext, baseConfig, appLanguage) {
                 LocaleHelper.localizedContext(baseContext, appLanguage)
             }
             CompositionLocalProvider(
                 LocalContext provides localizedContext,
-                LocalConfiguration provides localizedContext.resources.configuration
+                LocalConfiguration provides localizedContext.resources.configuration,
+                LocalActivityResultRegistryOwner provides this@MainActivity,
+                LocalOnBackPressedDispatcherOwner provides this@MainActivity
             ) {
                 W2wTheme {
                     W2wRootContent(
@@ -202,6 +209,16 @@ private fun W2wRootContent(
         toastMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearToast()
+        }
+    }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab != AppTab.VIEWER) {
+            ctx.findActivity()?.let { activity ->
+                if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
         }
     }
 

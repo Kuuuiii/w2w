@@ -881,6 +881,38 @@ impl Language {
         }
     }
 
+    pub fn viewer_mode_fit(self) -> &'static str {
+        match self {
+            Language::En => "Fit",
+            Language::Zh => "适应",
+            Language::Ja => "全体表示",
+        }
+    }
+
+    pub fn viewer_mode_fill(self) -> &'static str {
+        match self {
+            Language::En => "Fill",
+            Language::Zh => "填充",
+            Language::Ja => "画面いっぱい",
+        }
+    }
+
+    pub fn viewer_rotate_90(self) -> &'static str {
+        match self {
+            Language::En => "Rotate 90°",
+            Language::Zh => "旋转 90°",
+            Language::Ja => "90° 回転",
+        }
+    }
+
+    pub fn viewer_zoom_reset(self) -> &'static str {
+        match self {
+            Language::En => "Reset",
+            Language::Zh => "重置",
+            Language::Ja => "リセット",
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Logs Tab
     // -------------------------------------------------------------------------
@@ -1346,6 +1378,10 @@ mod tests {
             assert!(!lang.modal_incoming_title().is_empty());
             assert!(!lang.btn_accept_share().is_empty());
             assert!(!lang.btn_start_hosting().is_empty());
+            assert!(!lang.viewer_mode_fit().is_empty());
+            assert!(!lang.viewer_mode_fill().is_empty());
+            assert!(!lang.viewer_rotate_90().is_empty());
+            assert!(!lang.viewer_zoom_reset().is_empty());
         }
     }
 

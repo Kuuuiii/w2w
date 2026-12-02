@@ -42,14 +42,20 @@ data class LocalNetworkProfile(
 
 /**
  * Local network interface scanner (L1 LAN / L1.5 Overlay / IPv6 / cellular advisory).
- * Never declares or uses Android VpnService; reuses existing Tailscale/EasyTier/ZeroTier/WireGuard tun interfaces.
+ * Never declares or uses Android VpnService; reuses existing Tailscale/EasyTier/ZeroTier/WireGuard interfaces.
  */
 object OverlayScanner {
-    private val overlayIfacePrefixes = listOf(
-        "tun", "utun", "tailscale", "ts", "zt", "wg", "et", "easytier", "nebula", "ppp"
+    private val virtualIgnoredIfacePrefixes = listOf(
+        "epdg", "ims", "dummy", "p2p", "ap_br", "swlan"
     )
     private val cellularIfacePrefixes = listOf(
-        "rmnet", "ccmni", "pdp", "wwan", "clat", "v4-rmnet"
+        "rmnet", "r_rmnet", "v4-rmnet", "v4-r_rmnet", "ccmni", "pdp", "wwan", "clat"
+    )
+    private val explicitMeshIfacePrefixes = listOf(
+        "tailscale", "zt", "wg", "et", "easytier", "nebula"
+    )
+    private val genericTunIfacePrefixes = listOf(
+        "tun", "utun"
     )
 
     @Volatile
@@ -106,19 +112,46 @@ object OverlayScanner {
 
     /**
      * Pure classification logic for JVM unit tests.
+     *
+     * Evaluation order:
+     * 1. Virtual/system-only prefixes (`epdg`, `ims`, `dummy`, `p2p`, `ap_br`, `swlan`) -> UNKNOWN (IPv4 & IPv6)
+     * 2. Cellular prefixes (`rmnet`, `r_rmnet`, `v4-rmnet`, `v4-r_rmnet`, `ccmni`, `pdp`, `wwan`, `clat`) -> CELLULAR (IPv4 & IPv6)
+     *    so carrier CGNAT `100.78.x.x` and cellular IPv6 are NEVER mislabeled as OVERLAY or mixed ahead of Wi-Fi IPv6.
+     * 3. Explicit mesh prefixes (`tailscale`, `zt`, `wg`, `et`, `easytier`, `nebula`) -> OVERLAY.
+     * 4. Generic `tun`/`utun` -> OVERLAY ONLY for mesh CGNAT `100.64.0.0/10` or Tailscale ULA `fd7a:115c:a1e0::/48`
+     *    (excludes local proxy VPN TUNs such as `172.16-31.*`, `198.18.*`, `10.*`).
+     * 5. Remaining interfaces (`wlan*`, `eth*`, etc.) -> OVERLAY / LAN / Global IPv6.
      */
     fun classifyAddress(ifaceName: String, addr: InetAddress, cleanIp: String): ChannelKind {
         val lowerIface = ifaceName.lowercase()
+
+        // 1 & 2: Check virtual and cellular interface prefixes FIRST for BOTH IPv4 and IPv6
+        if (virtualIgnoredIfacePrefixes.any { lowerIface.startsWith(it) }) {
+            return ChannelKind.UNKNOWN
+        }
+        if (cellularIfacePrefixes.any { lowerIface.startsWith(it) }) {
+            return ChannelKind.CELLULAR
+        }
+
+        val isExplicitMesh = explicitMeshIfacePrefixes.any { lowerIface.startsWith(it) }
+        val isGenericTun = genericTunIfacePrefixes.any { lowerIface.startsWith(it) }
+
         if (addr is Inet4Address) {
             val octets = addr.address
             val b0 = octets[0].toInt() and 0xFF
             val b1 = octets[1].toInt() and 0xFF
-            val isCgnatOverlay = b0 == 100 && b1 in 64..127
-            if (isCgnatOverlay || overlayIfacePrefixes.any { lowerIface.startsWith(it) }) {
+            val isMeshCgnat = b0 == 100 && b1 in 64..127
+
+            if (isExplicitMesh) {
                 return ChannelKind.OVERLAY
             }
-            if (cellularIfacePrefixes.any { lowerIface.startsWith(it) }) {
-                return ChannelKind.CELLULAR
+            if (isGenericTun) {
+                // Only classify generic tun/utun as OVERLAY when using mesh CGNAT 100.64.0.0/10.
+                // Excludes local proxy VPN TUNs (172.16-31.*, 198.18.*, 10.*).
+                return if (isMeshCgnat) ChannelKind.OVERLAY else ChannelKind.UNKNOWN
+            }
+            if (isMeshCgnat) {
+                return ChannelKind.OVERLAY
             }
             if (isPrivateIpv4(b0, b1)) {
                 return ChannelKind.LAN
@@ -128,13 +161,24 @@ object OverlayScanner {
 
         if (addr is Inet6Address) {
             val lowerIp = cleanIp.lowercase()
-            if (lowerIp.startsWith("fd7a:115c:a1e0:") ||
-                overlayIfacePrefixes.any { lowerIface.startsWith(it) }
-            ) {
+            val isTailscaleUla = lowerIp.startsWith("fd7a:115c:a1e0:")
+            val firstByte = addr.address[0].toInt() and 0xFF
+            val isGlobalUnicast = firstByte in 0x20..0x3F
+
+            if (isExplicitMesh) {
+                return if (isTailscaleUla || isGlobalUnicast || (firstByte and 0xFE) == 0xFC) {
+                    ChannelKind.OVERLAY
+                } else {
+                    ChannelKind.UNKNOWN
+                }
+            }
+            if (isGenericTun) {
+                return if (isTailscaleUla) ChannelKind.OVERLAY else ChannelKind.UNKNOWN
+            }
+            if (isTailscaleUla) {
                 return ChannelKind.OVERLAY
             }
-            val firstByte = addr.address[0].toInt() and 0xFF
-            if (firstByte in 0x20..0x3F) {
+            if (isGlobalUnicast) {
                 return ChannelKind.IPV6
             }
         }
@@ -148,12 +192,40 @@ object OverlayScanner {
         scanned: List<ScannedInterface>,
         context: Context? = null
     ): LocalNetworkProfile {
-        val overlayIps = scanned.filter { it.kind == ChannelKind.OVERLAY }.map { it.ipAddress }.distinct()
-        val lanIps = scanned.filter { it.kind == ChannelKind.LAN }.map { it.ipAddress }.distinct()
-        val globalIpv6s = scanned.filter { it.kind == ChannelKind.IPV6 }.map { it.ipAddress }.distinct()
-        val hasOverlay = overlayIps.isNotEmpty() || (hasSystemVpnTransport && scanned.any { it.interfaceName.startsWith("tun") })
+        val overlayIps = scanned
+            .filter { it.kind == ChannelKind.OVERLAY }
+            .sortedBy { overlayIfaceRank(it.interfaceName) }
+            .map { it.ipAddress }
+            .distinct()
+
+        val lanIps = scanned
+            .filter { it.kind == ChannelKind.LAN }
+            .sortedBy { primaryIfaceRank(it.interfaceName) }
+            .map { it.ipAddress }
+            .distinct()
+
+        val wifiAndPrimaryIpv6s = scanned
+            .filter { it.kind == ChannelKind.IPV6 }
+            .sortedBy { primaryIfaceRank(it.interfaceName) }
+            .map { it.ipAddress }
+            .distinct()
+
+        // Never let generic proxy VPN (TRANSPORT_VPN + non-mesh tun0) trigger hasOverlay
+        @Suppress("UNUSED_VARIABLE")
+        val vpnHintIgnored = hasSystemVpnTransport
+        val hasOverlay = overlayIps.isNotEmpty()
         val effectiveWifi = isWifi || lanIps.isNotEmpty()
         val effectiveCellular = isCellular || (!effectiveWifi && scanned.any { it.kind == ChannelKind.CELLULAR })
+
+        // Prioritize Wi-Fi/Ethernet Global IPv6; only include cellular global IPv6 as fallback when not on Wi-Fi
+        val globalIpv6s = if (wifiAndPrimaryIpv6s.isNotEmpty() || effectiveWifi) {
+            wifiAndPrimaryIpv6s
+        } else {
+            scanned
+                .filter { it.kind == ChannelKind.CELLULAR && isGlobalIpv6Literal(it.ipAddress) }
+                .map { it.ipAddress }
+                .distinct()
+        }
 
         val preferred = when {
             hasOverlay -> ChannelKind.OVERLAY
@@ -215,6 +287,36 @@ object OverlayScanner {
             summaryLabel = summary,
             yellowCardWarning = yellowCard
         )
+    }
+
+    internal fun isIgnoredOrCellularInterface(ifaceName: String): Boolean {
+        val lower = ifaceName.lowercase()
+        return virtualIgnoredIfacePrefixes.any { lower.startsWith(it) } ||
+            cellularIfacePrefixes.any { lower.startsWith(it) }
+    }
+
+    private fun primaryIfaceRank(ifaceName: String): Int {
+        val lower = ifaceName.lowercase()
+        return when {
+            lower.startsWith("wlan") -> 0
+            lower.startsWith("eth") -> 1
+            else -> 2
+        }
+    }
+
+    private fun overlayIfaceRank(ifaceName: String): Int {
+        val lower = ifaceName.lowercase()
+        return when {
+            explicitMeshIfacePrefixes.any { lower.startsWith(it) } -> 0
+            genericTunIfacePrefixes.any { lower.startsWith(it) } -> 1
+            else -> 2
+        }
+    }
+
+    private fun isGlobalIpv6Literal(ip: String): Boolean {
+        if (!ip.contains(':')) return false
+        val firstHex = ip.substringBefore(':').lowercase()
+        return firstHex.startsWith("2") || firstHex.startsWith("3")
     }
 
     private fun isPrivateIpv4(b0: Int, b1: Int): Boolean =

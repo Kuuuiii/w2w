@@ -25,6 +25,9 @@ pub enum CoreError {
     #[error("signaling error: {0}")]
     Signaling(String),
 
+    #[error("signaling i/o error after tcp connect: {0}")]
+    SignalRead(std::io::Error),
+
     #[error("consent guard violation: {0}")]
     ConsentViolation(String),
 
@@ -33,4 +36,15 @@ pub enum CoreError {
 
     #[error("operation timed out: {0}")]
     Timeout(String),
+}
+
+impl CoreError {
+    /// Returns `true` when direct signaling failed *after* the TCP connection succeeded
+    /// (for example, the peer accepted TCP but timed out, closed, or spoke a different protocol).
+    pub fn is_post_connect_signal_error(&self) -> bool {
+        matches!(
+            self,
+            CoreError::SignalRead(_) | CoreError::Signaling(_) | CoreError::Json(_)
+        )
+    }
 }

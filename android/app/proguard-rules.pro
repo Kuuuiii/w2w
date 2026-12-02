@@ -10,6 +10,8 @@
 -keep class com.w2w.app.host.ScreenCaptureService { *; }
 
 # CameraX reflection & provider classes
+-keepattributes Signature, InnerClasses, EnclosingMethod
+-keep class * implements androidx.camera.core.CameraXConfig$Provider { <init>(); *; }
 -keep class androidx.camera.** { *; }
 -keep interface androidx.camera.** { *; }
 

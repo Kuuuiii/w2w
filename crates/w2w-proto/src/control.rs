@@ -3,6 +3,22 @@ use serde::{Deserialize, Serialize};
 use crate::error::ProtoError;
 use crate::types::Platform;
 
+/// Capability flag: peer supports on-demand keyframe requests (`ControlMessage::RequestKeyframe`).
+pub const CAP_KEYFRAME_REQUEST: u32 = 1 << 0;
+
+/// Capability flag: peer supports display geometry & rotation updates (`ControlMessage::DisplayInfo`).
+pub const CAP_DISPLAY_INFO: u32 = 1 << 1;
+
+/// Capability flag: peer supports low-latency control prioritization and bounded media queuing.
+pub const CAP_LOW_LATENCY: u32 = 1 << 2;
+
+/// Combined capability bitmask advertised by this build.
+pub const LOCAL_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST | CAP_DISPLAY_INFO | CAP_LOW_LATENCY;
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 /// Pointer / touch action kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,12 +49,16 @@ pub enum ControlMessage {
         controller_name: String,
         controller_platform: Platform,
         sas_code: String,
+        #[serde(default)]
+        caps: u32,
     },
     /// Sent by host after local user explicitly accepts or rejects the session.
     AuthDecision {
         accepted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default)]
+        caps: u32,
     },
     /// Normalized pointer/touch event (`x_norm`, `y_norm` in `0.0..=1.0`).
     PointerEvent {
@@ -67,6 +87,22 @@ pub enum ControlMessage {
     Disconnect { reason: String },
     /// Media frame receipt acknowledgment for adaptive bitrate / health tracking.
     FrameAck { seq: u32, received_ms: u64 },
+    /// Request the host video encoder to emit an immediate keyframe (IDR / full refresh).
+    RequestKeyframe,
+    /// Host display dimensions, clockwise rotation, and normalized active content rectangle.
+    DisplayInfo {
+        width: u16,
+        height: u16,
+        rotation_deg: u16,
+        #[serde(default)]
+        content_left: f32,
+        #[serde(default)]
+        content_top: f32,
+        #[serde(default = "default_one_f32")]
+        content_right: f32,
+        #[serde(default = "default_one_f32")]
+        content_bottom: f32,
+    },
 }
 
 impl ControlMessage {
@@ -111,6 +147,36 @@ impl ControlMessage {
                     )));
                 }
             }
+            ControlMessage::DisplayInfo {
+                content_left,
+                content_top,
+                content_right,
+                content_bottom,
+                ..
+            } => {
+                for (name, val) in [
+                    ("content_left", *content_left),
+                    ("content_top", *content_top),
+                    ("content_right", *content_right),
+                    ("content_bottom", *content_bottom),
+                ] {
+                    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+                        return Err(ProtoError::InvalidField(format!(
+                            "{name} out of 0.0..=1.0 range: {val}"
+                        )));
+                    }
+                }
+                if content_left > content_right {
+                    return Err(ProtoError::InvalidField(format!(
+                        "content_left ({content_left}) > content_right ({content_right})"
+                    )));
+                }
+                if content_top > content_bottom {
+                    return Err(ProtoError::InvalidField(format!(
+                        "content_top ({content_top}) > content_bottom ({content_bottom})"
+                    )));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -137,5 +203,38 @@ impl ControlMessage {
         let msg: Self = serde_json::from_slice(bytes)?;
         msg.validate()?;
         Ok(msg)
+    }
+
+    /// Decode message from UTF-8 JSON bytes while gracefully skipping unknown future `"type"` tags.
+    ///
+    /// Returns:
+    /// - `Ok(Some(msg))` for any known, valid [`ControlMessage`] variant.
+    /// - `Ok(None)` if the JSON object has an unrecognized string `"type"` from a newer peer.
+    /// - `Err(_)` if the payload is malformed JSON, missing `"type"`, or fails field validation.
+    pub fn from_json_tolerant(bytes: &[u8]) -> Result<Option<Self>, ProtoError> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let Some(msg_type) = value.get("type").and_then(|v| v.as_str()) else {
+            return Err(ProtoError::InvalidField(
+                "control message missing string 'type' field".into(),
+            ));
+        };
+        match msg_type {
+            "auth_request"
+            | "auth_decision"
+            | "pointer_event"
+            | "key_event"
+            | "android_nav_action"
+            | "ping"
+            | "pong"
+            | "disconnect"
+            | "frame_ack"
+            | "request_keyframe"
+            | "display_info" => {
+                let msg: Self = serde_json::from_value(value)?;
+                msg.validate()?;
+                Ok(Some(msg))
+            }
+            _ => Ok(None),
+        }
     }
 }

@@ -142,6 +142,14 @@
     <string name="viewer_nav_recents">多任务</string>
     <string name="viewer_nav_notifications">通知栏</string>
     <string name="viewer_nav_power">电源</string>
+    <string name="viewer_mode_fit">适应</string>
+    <string name="viewer_mode_fill">铺满</string>
+    <string name="viewer_rotate_auto">自动</string>
+    <string name="viewer_rotate_landscape">横屏</string>
+    <string name="viewer_rotate_portrait">竖屏</string>
+    <string name="viewer_cd_display_mode">切换适应或铺满画面</string>
+    <string name="viewer_cd_rotate_screen">切换屏幕方向</string>
+    <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
 
     <!-- Controller Status & Transport Diagnostics -->
     <string name="ctrl_status_disconnected">未连接</string>

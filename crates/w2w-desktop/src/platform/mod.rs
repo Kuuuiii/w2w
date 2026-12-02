@@ -32,26 +32,104 @@ pub enum PlatformError {
     DisplayUnavailable(String),
 }
 
-/// Captured RGBA8888 desktop frame.
+/// Pixel channel order of a tightly packed 32-bit desktop frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// `[R, G, B, A]`
+    Rgba,
+    /// `[B, G, R, A]` (native Win32 DXGI/GDI, X11 little-endian ZPixmap, macOS CoreGraphics)
+    Bgra,
+}
+
+/// Result of a change-aware screen capture call.
+#[derive(Debug)]
+pub enum CaptureOutcome {
+    /// A newly captured desktop frame is available.
+    Frame(ScreenFrame),
+    /// The display output did not change since the last captured frame.
+    Unchanged,
+}
+
+/// Compute target even dimensions capping `max(width, height)` to `max_side` while preserving
+/// aspect ratio for both landscape and portrait monitors.
+pub fn fit_even_dims_max_side(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let max_s = max_side.max(16) & !1;
+    let long_edge = width.max(height);
+    let (tw, th) = if long_edge > max_s {
+        let scale = max_s as f64 / long_edge as f64;
+        if width >= height {
+            let w = max_s;
+            let h = (((height as f64 * scale).round() as u32).max(16)) & !1;
+            (w, h)
+        } else {
+            let h = max_s;
+            let w = (((width as f64 * scale).round() as u32).max(16)) & !1;
+            (w, h)
+        }
+    } else {
+        let w = (width & !1).max(16);
+        let h = (height & !1).max(16);
+        (w, h)
+    };
+    (tw.max(16) & !1, th.max(16) & !1)
+}
+
+/// Fast strided FNV-1a pixel hash (~2048 sampled pixels) for zero-cost static-frame skipping.
+pub fn fast_frame_hash(width: u32, height: u32, pixels: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash ^= width as u64;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    hash ^= height as u64;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+
+    let total_px = pixels.len() / 4;
+    if total_px == 0 {
+        return hash;
+    }
+    let step = (total_px / 2048).max(1);
+    let mut idx = 0usize;
+    while idx < total_px {
+        let off = idx * 4;
+        // Mask out alpha byte so BGRX/BGRA alpha variations don't cause false changes.
+        let word = u32::from_le_bytes([pixels[off], pixels[off + 1], pixels[off + 2], 0]);
+        hash ^= word as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        idx += step;
+    }
+    hash
+}
+
+/// Captured 32-bit desktop frame (`PixelFormat::Rgba` or `PixelFormat::Bgra`).
 #[derive(Debug, Clone)]
 pub struct ScreenFrame {
     pub width: u32,
     pub height: u32,
-    /// Tightly packed RGBA8888 pixels (`width * height * 4` bytes).
+    pub format: PixelFormat,
+    /// Tightly packed 32-bit pixels (`width * height * 4` bytes) in [`Self::format`] channel order.
     pub rgba: Vec<u8>,
 }
 
 impl ScreenFrame {
-    /// Construct a validated RGBA frame.
+    /// Construct a validated RGBA8888 frame.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, PlatformError> {
+        Self::new_with_format(width, height, PixelFormat::Rgba, rgba)
+    }
+
+    /// Construct a validated 32-bit frame with explicit [`PixelFormat`].
+    pub fn new_with_format(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        pixels: Vec<u8>,
+    ) -> Result<Self, PlatformError> {
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| PlatformError::CaptureFailed("frame dimensions overflow".into()))?;
-        if width == 0 || height == 0 || rgba.len() != expected {
+        if width == 0 || height == 0 || pixels.len() != expected {
             return Err(PlatformError::CaptureFailed(format!(
-                "invalid RGBA buffer: got {} bytes for {}x{} (expected {})",
-                rgba.len(),
+                "invalid pixel buffer: got {} bytes for {}x{} (expected {})",
+                pixels.len(),
                 width,
                 height,
                 expected
@@ -60,23 +138,15 @@ impl ScreenFrame {
         Ok(Self {
             width,
             height,
-            rgba,
+            format,
+            rgba: pixels,
         })
     }
 
-    /// Downscale (bilinear-box / nearest fast) and ensure even dimensions for H.264 compatibility.
-    pub fn fit_even_max_width(&self, max_width: u32) -> ScreenFrame {
-        let max_w = max_width.max(16) & !1;
-        let (target_w, target_h) = if self.width > max_w {
-            let scale = max_w as f64 / self.width as f64;
-            let tw = max_w;
-            let th = (((self.height as f64 * scale).round() as u32).max(16)) & !1;
-            (tw, th)
-        } else {
-            let tw = (self.width & !1).max(16);
-            let th = (self.height & !1).max(16);
-            (tw, th)
-        };
+    /// Downscale (nearest fast) capping `max(width, height)` to `max_side` and aligning to even
+    /// dimensions for H.264 / JPEG compatibility, preserving aspect ratio for portrait & landscape.
+    pub fn fit_even_max_side(&self, max_side: u32) -> ScreenFrame {
+        let (target_w, target_h) = fit_even_dims_max_side(self.width, self.height, max_side);
 
         if target_w == self.width && target_h == self.height {
             return self.clone();
@@ -103,6 +173,7 @@ impl ScreenFrame {
         ScreenFrame {
             width: target_w,
             height: target_h,
+            format: self.format,
             rgba: out,
         }
     }
@@ -110,10 +181,16 @@ impl ScreenFrame {
 
 /// Unified desktop screen capture trait.
 pub trait ScreenCapturer: Send {
-    /// Capture the current primary display as tightly packed RGBA8888 pixels.
+    /// Capture the current primary display as tightly packed 32-bit pixels (RGBA or BGRA).
     fn capture_frame(&mut self) -> Result<ScreenFrame, PlatformError>;
 
-    /// Human-readable backend identifier (e.g. `"win32-gdi"`, `"x11rb"`, `"macos-coregraphics"`).
+    /// Change-aware capture returning [`CaptureOutcome::Unchanged`] when the OS compositor
+    /// reports no new desktop frame (e.g. DXGI Desktop Duplication `DXGI_ERROR_WAIT_TIMEOUT`).
+    fn capture_frame_if_changed(&mut self) -> Result<CaptureOutcome, PlatformError> {
+        self.capture_frame().map(CaptureOutcome::Frame)
+    }
+
+    /// Human-readable backend identifier (e.g. `"win32-dxgi"`, `"win32-gdi-dib"`, `"x11rb"`, `"macos-coregraphics"`).
     fn backend_name(&self) -> &'static str;
 }
 
@@ -291,19 +368,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screen_frame_fit_even_max_width_scales_and_aligns_to_even() {
+    fn screen_frame_fit_even_max_side_handles_landscape_portrait_and_odd_dims() {
+        // Landscape 1920x1080 capped to 1280 -> 1280x720
         let mut cap = SyntheticCapturer::new(1920, 1080);
         let frame = cap.capture_frame().unwrap();
-        let scaled = frame.fit_even_max_width(1280);
+        let scaled = frame.fit_even_max_side(1280);
         assert_eq!(scaled.width, 1280);
+        assert_eq!(scaled.height, 720);
+        assert_eq!(scaled.width % 2, 0);
         assert_eq!(scaled.height % 2, 0);
         assert_eq!(scaled.rgba.len(), (scaled.width * scaled.height * 4) as usize);
+
+        // Portrait 1080x1920 capped to 1280 -> 720x1280 (preserves portrait aspect ratio!)
+        let portrait_rgba = vec![128u8; 1080 * 1920 * 4];
+        let portrait = ScreenFrame::new(1080, 1920, portrait_rgba).unwrap();
+        let scaled_portrait = portrait.fit_even_max_side(1280);
+        assert_eq!(scaled_portrait.width, 720);
+        assert_eq!(scaled_portrait.height, 1280);
+        assert_eq!(scaled_portrait.width % 2, 0);
+        assert_eq!(scaled_portrait.height % 2, 0);
 
         // Odd dimensions must align down to even for H.264 YUV420
         let odd_rgba = vec![255u8; 321 * 181 * 4];
         let odd = ScreenFrame::new(321, 181, odd_rgba).unwrap();
-        let aligned = odd.fit_even_max_width(1280);
+        let aligned = odd.fit_even_max_side(1280);
         assert_eq!(aligned.width, 320);
         assert_eq!(aligned.height, 180);
+    }
+
+    #[test]
+    fn fast_frame_hash_detects_pixel_change_and_ignores_alpha() {
+        let mut a = vec![10u8, 20, 30, 255].repeat(64 * 64);
+        let mut b = a.clone();
+        // Changing alpha only must not change the hash (handles BGRX -> BGRA).
+        b[3] = 0;
+        assert_eq!(fast_frame_hash(64, 64, &a), fast_frame_hash(64, 64, &b));
+
+        // Changing RGB must change the hash.
+        a[0] = 200;
+        assert_ne!(fast_frame_hash(64, 64, &a), fast_frame_hash(64, 64, &b));
     }
 }

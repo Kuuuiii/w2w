@@ -1,5 +1,6 @@
 package com.w2w.app.protocol
 
+import com.w2w.app.log.AppLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -39,6 +40,21 @@ object W2wProtocol {
     const val CODEC_RGBA: Int = 3
 
     const val FLAG_KEYFRAME: Int = 0x01
+    const val FLAG_ROTATION_SHIFT: Int = 1
+    const val FLAG_ROTATION_MASK: Int = 0x06
+
+    // 能力位掩码（协商启用 RequestKeyframe / DisplayInfo / 低延迟特性）
+    const val CAP_KEYFRAME_REQUEST: Int = 1
+    const val CAP_DISPLAY_INFO: Int = 2
+    const val CAP_LOW_LATENCY: Int = 4
+    const val LOCAL_CAPABILITIES: Int = CAP_KEYFRAME_REQUEST or CAP_DISPLAY_INFO or CAP_LOW_LATENCY
+
+    fun rotationDegFromFlags(flags: Int): Int = ((flags shr FLAG_ROTATION_SHIFT) and 0x03) * 90
+
+    fun flagsWithRotation(keyframe: Boolean, rotationDeg: Int): Int {
+        val rotCode = (((rotationDeg % 360) + 360) % 360) / 90
+        return (if (keyframe) FLAG_KEYFRAME else 0) or ((rotCode and 0x03) shl FLAG_ROTATION_SHIFT)
+    }
 
     const val PLATFORM_ANDROID: String = "android"
     const val PLATFORM_WINDOWS: String = "windows"
@@ -405,6 +421,7 @@ object W2wProtocol {
         val payloadLen: Int
     ) {
         val isKeyframe: Boolean get() = (flags and FLAG_KEYFRAME) != 0
+        val rotationDeg: Int get() = rotationDegFromFlags(flags)
 
         fun encode(): ByteArray {
             require(width in 0..0xFFFF) { "width out of u16 range: $width" }
@@ -528,24 +545,28 @@ object W2wProtocol {
         data class AuthRequest(
             val controllerName: String,
             val controllerPlatform: String = PLATFORM_ANDROID,
-            val sasCode: String
+            val sasCode: String,
+            val caps: Int = 0
         ) : ControlMessage() {
             override fun toJsonString(): String = JSONObject().apply {
                 put("type", "auth_request")
                 put("controller_name", controllerName)
                 put("controller_platform", controllerPlatform)
                 put("sas_code", sasCode)
+                put("caps", caps)
             }.toString()
         }
 
         data class AuthDecision(
             val accepted: Boolean,
-            val reason: String? = null
+            val reason: String? = null,
+            val caps: Int = 0
         ) : ControlMessage() {
             override fun toJsonString(): String = JSONObject().apply {
                 put("type", "auth_decision")
                 put("accepted", accepted)
                 if (reason != null) put("reason", reason)
+                put("caps", caps)
             }.toString()
         }
 
@@ -630,14 +651,42 @@ object W2wProtocol {
             }.toString()
         }
 
+        data object RequestKeyframe : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "request_keyframe")
+            }.toString()
+        }
+
+        data class DisplayInfo(
+            val width: Int,
+            val height: Int,
+            val rotationDeg: Int = 0,
+            val contentLeft: Float = 0f,
+            val contentTop: Float = 0f,
+            val contentRight: Float = 1f,
+            val contentBottom: Float = 1f
+        ) : ControlMessage() {
+            override fun toJsonString(): String = JSONObject().apply {
+                put("type", "display_info")
+                put("width", width)
+                put("height", height)
+                put("rotation_deg", rotationDeg)
+                put("content_left", contentLeft.coerceIn(0f, 1f).toDouble())
+                put("content_top", contentTop.coerceIn(0f, 1f).toDouble())
+                put("content_right", contentRight.coerceIn(0f, 1f).toDouble())
+                put("content_bottom", contentBottom.coerceIn(0f, 1f).toDouble())
+            }.toString()
+        }
+
         companion object {
-            fun fromJsonString(raw: String): ControlMessage {
+            fun fromJsonString(raw: String): ControlMessage? {
                 val obj = JSONObject(raw)
-                return when (val type = obj.getString("type").lowercase()) {
+                return when (val type = obj.optString("type", "").lowercase()) {
                     "auth_request" -> AuthRequest(
                         controllerName = obj.optString("controller_name", "Unknown Controller"),
                         controllerPlatform = obj.optString("controller_platform", "unknown"),
-                        sasCode = obj.optString("sas_code", "0000")
+                        sasCode = obj.optString("sas_code", "0000"),
+                        caps = obj.optInt("caps", 0)
                     )
 
                     "auth_decision" -> {
@@ -648,7 +697,8 @@ object W2wProtocol {
                         }
                         AuthDecision(
                             accepted = obj.optBoolean("accepted", false),
-                            reason = reasonVal
+                            reason = reasonVal,
+                            caps = obj.optInt("caps", 0)
                         )
                     }
 
@@ -693,7 +743,22 @@ object W2wProtocol {
                         receivedMs = obj.optLong("received_ms", 0L)
                     )
 
-                    else -> throw IllegalArgumentException("Unknown ControlMessage type: $type")
+                    "request_keyframe" -> RequestKeyframe
+
+                    "display_info" -> DisplayInfo(
+                        width = obj.optInt("width", 0),
+                        height = obj.optInt("height", 0),
+                        rotationDeg = obj.optInt("rotation_deg", 0),
+                        contentLeft = obj.optDouble("content_left", 0.0).toFloat().coerceIn(0f, 1f),
+                        contentTop = obj.optDouble("content_top", 0.0).toFloat().coerceIn(0f, 1f),
+                        contentRight = obj.optDouble("content_right", 1.0).toFloat().coerceIn(0f, 1f),
+                        contentBottom = obj.optDouble("content_bottom", 1.0).toFloat().coerceIn(0f, 1f)
+                    )
+
+                    else -> {
+                        AppLogger.w("W2wProtocol", "Ignoring unknown ControlMessage type: '$type'")
+                        null
+                    }
                 }
             }
         }

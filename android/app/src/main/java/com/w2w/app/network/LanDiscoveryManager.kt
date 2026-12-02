@@ -2,6 +2,7 @@ package com.w2w.app.network
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.os.Build
 import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.W2wProtocol
 import kotlinx.coroutines.CoroutineScope
@@ -15,8 +16,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.MulticastSocket
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
@@ -35,7 +39,7 @@ data class DiscoveredPeer(
 )
 
 /**
- * L1 局域网 UDP 47820 自动发现服务（含 WifiManager.MulticastLock 生命周期管理）。
+ * L1 局域网 UDP 47820 自动发现服务（含 MulticastSocket 组播加入、子网定向广播与 WifiManager.MulticastLock 管理）。
  * 每 2 秒广播轻量 JSON 信标，自动发现同局域网及 Overlay 节点。
  */
 class LanDiscoveryManager(
@@ -74,17 +78,7 @@ class LanDiscoveryManager(
         acquireMulticastLock()
 
         receiveJob = scope.launch(Dispatchers.IO) {
-            val socket = runCatching {
-                DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    soTimeout = 1500
-                    bind(InetSocketAddress(W2wProtocol.UDP_DISCOVERY_PORT))
-                }
-            }.onFailure { err ->
-                AppLogger.w("LanDiscovery", "Failed to bind UDP discovery socket: ${err.message}")
-            }.getOrNull() ?: return@launch
-
+            val socket = openDiscoveryReceiveSocket() ?: return@launch
             receiveSocket = socket
             val buf = ByteArray(4096)
 
@@ -161,20 +155,21 @@ class LanDiscoveryManager(
                         pubkeyFp = pubkeyFp
                     )
                     val payload = beacon.toJsonString().toByteArray(StandardCharsets.UTF_8)
-                    val broadcastPacket = DatagramPacket(
-                        payload,
-                        payload.size,
-                        broadcastAddr,
-                        W2wProtocol.UDP_DISCOVERY_PORT
-                    )
-                    val multicastPacket = DatagramPacket(
-                        payload,
-                        payload.size,
-                        multicastAddr,
-                        W2wProtocol.UDP_DISCOVERY_PORT
-                    )
-                    runCatching { sendSocket.send(broadcastPacket) }
-                    runCatching { sendSocket.send(multicastPacket) }
+
+                    val targets = LinkedHashSet<InetAddress>().apply {
+                        addAll(collectDirectedSubnetBroadcasts())
+                        add(broadcastAddr)
+                        add(multicastAddr)
+                    }
+                    for (dest in targets) {
+                        val pkt = DatagramPacket(
+                            payload,
+                            payload.size,
+                            dest,
+                            W2wProtocol.UDP_DISCOVERY_PORT
+                        )
+                        runCatching { sendSocket.send(pkt) }
+                    }
                     pruneStalePeers()
                     delay(2000L)
                 }
@@ -182,6 +177,98 @@ class LanDiscoveryManager(
                 runCatching { sendSocket.close() }
             }
         }
+    }
+
+    private fun openDiscoveryReceiveSocket(): DatagramSocket? {
+        val multicastSocket = runCatching {
+            MulticastSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = 1500
+                bind(InetSocketAddress(W2wProtocol.UDP_DISCOVERY_PORT))
+                joinMulticastBestEffort(this)
+            }
+        }.onFailure { err ->
+            AppLogger.w("LanDiscovery", "MulticastSocket init failed (${err.message}); falling back to DatagramSocket")
+        }.getOrNull()
+        if (multicastSocket != null) return multicastSocket
+
+        return runCatching {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = 1500
+                bind(InetSocketAddress(W2wProtocol.UDP_DISCOVERY_PORT))
+            }
+        }.onFailure { err ->
+            AppLogger.w("LanDiscovery", "Failed to bind UDP discovery socket: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun joinMulticastBestEffort(socket: MulticastSocket) {
+        val group = InetAddress.getByName(W2wProtocol.LAN_MULTICAST_ADDR_V4)
+        val wifiIface = findPrimaryMulticastInterface()
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && wifiIface != null) {
+                socket.joinGroup(InetSocketAddress(group, W2wProtocol.UDP_DISCOVERY_PORT), wifiIface)
+            } else if (wifiIface != null) {
+                socket.joinGroup(InetSocketAddress(group, W2wProtocol.UDP_DISCOVERY_PORT), wifiIface)
+            } else {
+                @Suppress("DEPRECATION")
+                socket.joinGroup(group)
+            }
+            AppLogger.i(
+                "LanDiscovery",
+                "Joined multicast group ${W2wProtocol.LAN_MULTICAST_ADDR_V4} (iface=${wifiIface?.name ?: "default"})"
+            )
+        }.onFailure { err ->
+            // Retry default joinGroup once before giving up gracefully
+            runCatching {
+                @Suppress("DEPRECATION")
+                socket.joinGroup(group)
+            }.onFailure {
+                AppLogger.w("LanDiscovery", "Multicast group join skipped: ${err.message}")
+            }
+        }
+    }
+
+    private fun findPrimaryMulticastInterface(): NetworkInterface? {
+        return runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            var fallback: NetworkInterface? = null
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback || !iface.supportsMulticast()) continue
+                if (OverlayScanner.isIgnoredOrCellularInterface(iface.name)) continue
+                val hasIpv4 = iface.interfaceAddresses.any { it.address is Inet4Address }
+                if (!hasIpv4) continue
+                val lower = iface.name.lowercase()
+                if (lower.startsWith("wlan") || lower.startsWith("eth")) {
+                    return iface
+                }
+                if (fallback == null) fallback = iface
+            }
+            fallback
+        }.getOrNull()
+    }
+
+    private fun collectDirectedSubnetBroadcasts(): List<InetAddress> {
+        val results = mutableListOf<InetAddress>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return results
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                if (OverlayScanner.isIgnoredOrCellularInterface(iface.name)) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val bcast = ifAddr.broadcast
+                    if (bcast is Inet4Address && !bcast.isLoopbackAddress) {
+                        results.add(bcast)
+                    }
+                }
+            }
+        }
+        return results
     }
 
     fun stop() {

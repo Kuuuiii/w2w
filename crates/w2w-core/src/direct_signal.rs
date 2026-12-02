@@ -47,6 +47,7 @@ impl DirectSignalHost {
         match self.listener.accept() {
             Ok((mut stream, _peer_addr)) => {
                 stream.set_nonblocking(false)?;
+                let _ = stream.set_nodelay(true);
                 stream.set_read_timeout(Some(io_timeout))?;
                 stream.set_write_timeout(Some(io_timeout))?;
 
@@ -93,6 +94,7 @@ impl DirectSignalHost {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false)?;
+                    let _ = stream.set_nodelay(true);
                     let io_timeout = remaining.min(Duration::from_secs(10));
                     stream.set_read_timeout(Some(io_timeout))?;
                     stream.set_write_timeout(Some(io_timeout))?;
@@ -128,6 +130,13 @@ pub struct DirectSignalClient;
 
 impl DirectSignalClient {
     /// Connect to a ready host's `signal_port`, send Offer, receive Answer, and close TCP.
+    ///
+    /// Error classification:
+    /// - TCP connect errors return [`CoreError::Io`] (e.g. `ConnectionRefused`, `TimedOut`).
+    /// - Post-connect read/write failures or timeouts return [`CoreError::SignalRead`],
+    ///   while framing/JSON mismatches return [`CoreError::Signaling`] / [`CoreError::Json`].
+    ///   Callers can inspect [`CoreError::is_post_connect_signal_error`] to decide whether to
+    ///   fall back to another protocol on the same reachable TCP port.
     pub fn exchange(
         host_addr: SocketAddr,
         offer: &CompactSignal,
@@ -139,11 +148,12 @@ impl DirectSignalClient {
             ));
         }
         let mut stream = TcpStream::connect_timeout(&host_addr, timeout)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
-        write_framed_signal(&mut stream, offer)?;
-        let answer = read_framed_signal(&mut stream)?;
+        write_framed_signal(&mut stream, offer).map_err(map_post_connect_io)?;
+        let answer = read_framed_signal(&mut stream).map_err(map_post_connect_io)?;
         if answer.role != SignalRole::Answer {
             return Err(CoreError::Signaling(
                 "expected SignalRole::Answer from host".into(),
@@ -151,6 +161,13 @@ impl DirectSignalClient {
         }
         let _ = stream.shutdown(std::net::Shutdown::Both);
         Ok(answer)
+    }
+}
+
+fn map_post_connect_io(err: CoreError) -> CoreError {
+    match err {
+        CoreError::Io(io_err) => CoreError::SignalRead(io_err),
+        other => other,
     }
 }
 
