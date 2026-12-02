@@ -1,0 +1,34 @@
+[package]
+name = "w2w-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust P2P WebRTC engine, multi-path discovery (LAN/Overlay/IPv6/STUN), host session consent guard, and JNI bridge for w2w"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+android-jni = ["dep:jni"]
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+ctr.workspace = true
+dimpl.workspace = true
+hmac.workspace = true
+if-addrs.workspace = true
+jni = { workspace = true, optional = true }
+p256.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+str0m.workspace = true
+thiserror.workspace = true
+time.workspace = true
+w2w-proto.workspace = true

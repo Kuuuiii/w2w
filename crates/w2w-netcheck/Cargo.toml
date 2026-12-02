@@ -1,0 +1,14 @@
+[package]
+name = "w2w-netcheck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Phase 0 network probe and sustained UDP P2P steady-state benchmark CLI for w2w"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+w2w-core.workspace = true
+w2w-proto.workspace = true

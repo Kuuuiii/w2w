@@ -1,0 +1,141 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::ProtoError;
+use crate::types::Platform;
+
+/// Pointer / touch action kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerAction {
+    Move,
+    Down,
+    Up,
+    Scroll,
+}
+
+/// System navigation buttons exposed when controlling an Android device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AndroidNavButton {
+    Back,
+    Home,
+    Recents,
+    PowerDialog,
+    Notifications,
+}
+
+/// Reliable ordered control channel messages exchanged over the `w2w-ctrl` DataChannel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMessage {
+    /// Sent by controller immediately after DataChannel opens to request host user confirmation.
+    AuthRequest {
+        controller_name: String,
+        controller_platform: Platform,
+        sas_code: String,
+    },
+    /// Sent by host after local user explicitly accepts or rejects the session.
+    AuthDecision {
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Normalized pointer/touch event (`x_norm`, `y_norm` in `0.0..=1.0`).
+    PointerEvent {
+        action: PointerAction,
+        x_norm: f32,
+        y_norm: f32,
+        /// 0=primary/left, 1=secondary/right, 2=middle
+        button: u8,
+        /// Vertical scroll delta (positive = up, negative = down)
+        delta_y: f32,
+    },
+    /// Keyboard event using cross-platform key code + modifier bitmask
+    /// (bit0=Shift, bit1=Ctrl, bit2=Alt, bit3=Meta/Super).
+    KeyEvent {
+        key_code: u32,
+        pressed: bool,
+        modifiers: u8,
+    },
+    /// Android system navigation bar action.
+    AndroidNavAction { action: AndroidNavButton },
+    /// Latency & liveness probe.
+    Ping { seq: u64, sent_ms: u64 },
+    /// Reply to [`ControlMessage::Ping`].
+    Pong { seq: u64, echoed_ms: u64 },
+    /// Graceful session termination notification.
+    Disconnect { reason: String },
+    /// Media frame receipt acknowledgment for adaptive bitrate / health tracking.
+    FrameAck { seq: u32, received_ms: u64 },
+}
+
+impl ControlMessage {
+    /// Validate invariants such as normalized pointer bounds (`0.0..=1.0`).
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        match self {
+            ControlMessage::PointerEvent {
+                x_norm,
+                y_norm,
+                delta_y,
+                ..
+            } => {
+                if !x_norm.is_finite() || !(*x_norm >= 0.0 && *x_norm <= 1.0) {
+                    return Err(ProtoError::InvalidField(format!(
+                        "x_norm out of 0.0..=1.0 range: {x_norm}"
+                    )));
+                }
+                if !y_norm.is_finite() || !(*y_norm >= 0.0 && *y_norm <= 1.0) {
+                    return Err(ProtoError::InvalidField(format!(
+                        "y_norm out of 0.0..=1.0 range: {y_norm}"
+                    )));
+                }
+                if !delta_y.is_finite() {
+                    return Err(ProtoError::InvalidField(format!(
+                        "delta_y must be finite: {delta_y}"
+                    )));
+                }
+            }
+            ControlMessage::AuthRequest {
+                controller_name,
+                sas_code,
+                ..
+            } => {
+                if controller_name.trim().is_empty() {
+                    return Err(ProtoError::InvalidField(
+                        "controller_name must not be empty".into(),
+                    ));
+                }
+                if sas_code.len() != 4 || !sas_code.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(ProtoError::InvalidField(format!(
+                        "sas_code must be exactly 4 ASCII digits, got '{sas_code}'"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// True if this message triggers remote input injection on the host.
+    pub fn is_input_injection(&self) -> bool {
+        matches!(
+            self,
+            ControlMessage::PointerEvent { .. }
+                | ControlMessage::KeyEvent { .. }
+                | ControlMessage::AndroidNavAction { .. }
+        )
+    }
+
+    /// Encode message as UTF-8 JSON bytes after validation.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        self.validate()?;
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    /// Decode message from UTF-8 JSON bytes and validate invariants.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let msg: Self = serde_json::from_slice(bytes)?;
+        msg.validate()?;
+        Ok(msg)
+    }
+}
