@@ -210,7 +210,11 @@ fn main() -> ExitCode {
                         );
                         println!(
                             "Punch            : {}",
-                            if report.punch_succeeded { "OK" } else { "FAILED" }
+                            if report.punch_succeeded {
+                                "OK"
+                            } else {
+                                "FAILED"
+                            }
                         );
                         println!(
                             "Packets          : sent={}, acked={}, loss={:.2}%",

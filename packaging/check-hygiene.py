@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-w2w 仓库与发版产物卫生检查脚本（无外部依赖，Python 3.8+）
+w2w repository and release artifact hygiene checker (zero external dependencies, Python 3.8+).
 
-检查内容：
-1. 源码、脚本、CI 配置与核心文档中严禁出现硬编码绝对路径；
-2. Git 跟踪文件及指定发版目录中严禁包含私钥、keystore、.env、.cache、测速日志与大型模型权重；
-3. 校验 packaging/macos/Info.plist 的 XML/plist 结构完整性。
+Checks enforced:
+1. No hardcoded Windows drive or Unix user-home absolute paths in source, scripts, CI, or docs.
+2. No private keys, keystores, .env files, .cache dirs, netcheck logs, or model weights in git
+   tracking or in release staging directories.
+3. Valid XML/plist structure and required TCC usage keys in packaging/macos/Info.plist.
 """
 
 from __future__ import annotations
@@ -18,18 +19,24 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 要扫描的相对目录/文件（均基于仓库根目录）
+# Relative paths from the repository root scanned for hardcoded absolute paths.
 SCAN_TARGETS = [
     "Cargo.toml",
     "README.md",
+    "README.zh-CN.md",
+    "ARCHITECTURE.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
     "SPEC.md",
+    "docs",
     "crates",
     "android",
     "packaging",
     ".github",
 ]
 
-# 允许跳过的构建/缓存目录
+# Build, cache, and dependency directories skipped during text scanning.
 SKIP_DIR_NAMES = {
     ".git",
     "target",
@@ -43,7 +50,14 @@ SKIP_DIR_NAMES = {
     "jniLibs",
 }
 
-# 仅扫描常见文本文件后缀
+# Repository-relative directory prefixes that are gitignored local-only drafts.
+SKIP_REL_PREFIXES = (
+    "docs/grill",
+    "docs/internal",
+    "docs/drafts",
+)
+
+# Common text file extensions scanned for hardcoded absolute paths.
 TEXT_EXTENSIONS = {
     ".rs",
     ".toml",
@@ -67,7 +81,7 @@ TEXT_EXTENSIONS = {
     ".ini",
 }
 
-# 禁止入库或夹带在发版包中的敏感/隐私/大文件模式
+# Sensitive, private, or large artifact patterns forbidden in git or release bundles.
 FORBIDDEN_FILE_PATTERNS = [
     ".env",
     ".env.*",
@@ -109,7 +123,7 @@ ALLOWED_EXCEPTIONS = {
     ".env.example",
 }
 
-# 绝对路径匹配正则（使用字符类拼接，避免脚本自身被误判）
+# Absolute path patterns (concatenated so this script never triggers on itself).
 WIN_DRIVE_RE = re.compile(
     r"(?<![A-Za-z0-9_:/])" + r"[A-Za-z]" + r":" + r"(?:\\|/(?![/*]))" + r"[^\s\"'`<>|;]+"
 )
@@ -131,12 +145,20 @@ def is_forbidden_path(rel_path: Path) -> bool:
     return False
 
 
+def is_skipped_rel_path(rel_posix: str) -> bool:
+    for prefix in SKIP_REL_PREFIXES:
+        if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
+            return True
+    if rel_posix.endswith(".draft.md") or ".scratch." in Path(rel_posix).name:
+        return True
+    return False
+
+
 def scan_text_file(file_path: Path, repo_root: Path) -> list[str]:
     findings: list[str] = []
     rel = file_path.relative_to(repo_root).as_posix()
 
-    # 跳过本检查脚本自身
-    if rel == "packaging/check-hygiene.py":
+    if rel == "packaging/check-hygiene.py" or is_skipped_rel_path(rel):
         return findings
 
     try:
@@ -145,7 +167,7 @@ def scan_text_file(file_path: Path, repo_root: Path) -> list[str]:
         return findings
 
     for lineno, line in enumerate(content.splitlines(), start=1):
-        # 允许单行标注 hygiene: ignore（仅限确有需要的说明性文本）
+        # Single-line opt-out marker for explicit documentation examples.
         if "hygiene: ignore" in line:
             continue
         for match in WIN_DRIVE_RE.finditer(line):
@@ -169,6 +191,9 @@ def check_hardcoded_paths(repo_root: Path) -> list[str]:
         else:
             for item in p.rglob("*"):
                 if any(part in SKIP_DIR_NAMES for part in item.parts):
+                    continue
+                rel_posix = item.relative_to(repo_root).as_posix()
+                if is_skipped_rel_path(rel_posix):
                     continue
                 if item.is_file() and (
                     item.suffix.lower() in TEXT_EXTENSIONS or item.name in {"Dockerfile", "Makefile"}
@@ -235,7 +260,11 @@ def check_macos_plist(repo_root: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="w2w repository & release hygiene checker")
     parser.add_argument("--repo-root", default=".", help="Path to repository root (default: .)")
-    parser.add_argument("--scan-dir", default="", help="Optional staging/dist directory to check for private files")
+    parser.add_argument(
+        "--scan-dir",
+        default="",
+        help="Optional staging/dist directory to check for private files",
+    )
     args = parser.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
@@ -254,7 +283,9 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("[OK] Hygiene check passed: no hardcoded absolute paths, no private/secret files, Info.plist valid.")
+    print(
+        "[OK] Hygiene check passed: no hardcoded absolute paths, no private/secret files, Info.plist valid."
+    )
     return 0
 
 

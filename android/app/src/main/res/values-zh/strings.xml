@@ -245,4 +245,26 @@
     <string name="logs_count_caption">共 %1$d 条</string>
     <string name="logs_empty_title">暂无匹配的日志记录</string>
     <string name="logs_empty_desc">连接尝试、编解码配置与运行诊断将实时记录于此。</string>
+
+    <!-- 主播防窥打码模式 -->
+    <string name="cd_privacy_mask_on">防窥模式已开启（点击关闭）</string>
+    <string name="cd_privacy_mask_off">防窥模式已关闭（点击开启）</string>
+    <string name="msg_privacy_mask_enabled">已开启防窥打码模式——IP、连接码与二维码已在屏幕隐藏</string>
+    <string name="msg_privacy_mask_disabled">已关闭防窥打码模式</string>
+    <string name="msg_copied_address_masked">已复制真实地址到剪贴板（防窥模式下不显示明文）</string>
+    <string name="privacy_qr_hidden_title">防窥模式下二维码已隐藏</string>
+    <string name="privacy_qr_hidden_desc">点击可临时显示二维码供扫码</string>
+    <string name="privacy_qr_tap_to_hide">点击重新隐藏二维码</string>
+    <string name="privacy_badge_active">防窥中</string>
+
+    <!-- 实时音频串流 -->
+    <string name="viewer_audio_on">声音 开</string>
+    <string name="viewer_audio_muted">已静音</string>
+    <string name="viewer_cd_audio_toggle">切换远端声音播放</string>
+    <string name="host_audio_title">实时系统音频串流</string>
+    <string name="host_audio_desc_ready">共享画面时同步采集本机媒体与游戏音频（Android 10+）。</string>
+    <string name="host_audio_desc_need_perm">Android 要求授予录音权限以启用内部播放音频采集；不授予仍可正常共享画面。</string>
+    <string name="host_audio_desc_unsupported">内部音频采集需要 Android 10 (API 29) 及以上系统。</string>
+    <string name="host_audio_grant_btn">授予音频权限</string>
+    <string name="msg_audio_perm_denied">未授予音频权限，将继续仅共享画面</string>
 </resources>

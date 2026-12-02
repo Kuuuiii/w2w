@@ -27,8 +27,14 @@ pub enum ProtoError {
     #[error("invalid media chunk magic bytes: expected 'WC', got {0:?}")]
     InvalidChunkMagic([u8; 2]),
 
+    #[error("invalid audio frame magic bytes: expected 'WA', got {0:?}")]
+    InvalidAudioFrameMagic([u8; 2]),
+
     #[error("unknown video codec id: {0}")]
     UnknownCodec(u8),
+
+    #[error("unknown audio codec id: {0}")]
+    UnknownAudioCodec(u8),
 
     #[error("buffer too short: need at least {needed} bytes, got {actual}")]
     BufferTooShort { needed: usize, actual: usize },

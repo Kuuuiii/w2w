@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
 import com.w2w.app.log.AppLogger
+import com.w2w.app.protocol.LanBeacon
 import com.w2w.app.protocol.W2wProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -88,7 +89,7 @@ class LanDiscoveryManager(
                     try {
                         socket.receive(packet)
                         val json = String(packet.data, 0, packet.length, StandardCharsets.UTF_8)
-                        val beacon = runCatching { W2wProtocol.LanBeacon.fromJsonString(json) }.getOrNull()
+                        val beacon = runCatching { LanBeacon.fromJsonString(json) }.getOrNull()
                         if (beacon != null && beacon.deviceId != localDeviceId) {
                             val senderIp = packet.address?.hostAddress?.substringBefore('%') ?: continue
                             val preferredOverlay = beacon.overlayIps.firstOrNull()
@@ -145,7 +146,7 @@ class LanDiscoveryManager(
                 val broadcastAddr = InetAddress.getByName("255.255.255.255")
                 val multicastAddr = InetAddress.getByName(W2wProtocol.LAN_MULTICAST_ADDR_V4)
                 while (isActive) {
-                    val beacon = W2wProtocol.LanBeacon(
+                    val beacon = LanBeacon(
                         deviceId = localDeviceId,
                         deviceName = localDeviceName,
                         platform = W2wProtocol.PLATFORM_ANDROID,

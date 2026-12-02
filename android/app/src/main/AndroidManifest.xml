@@ -12,6 +12,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
+    <!-- Android 10+ AudioPlaybackCapture 系统音频采集所需（未授予时视频仍正常工作） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- 二维码扫码权限（非必需硬件特性，确保无摄像头设备也可安装并使用相册识图） -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature

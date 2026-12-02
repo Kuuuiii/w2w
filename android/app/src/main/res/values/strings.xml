@@ -245,4 +245,26 @@
     <string name="logs_count_caption">%1$d entries</string>
     <string name="logs_empty_title">No matching log entries</string>
     <string name="logs_empty_desc">Connection attempts, codec setup, and diagnostics will appear here in real time.</string>
+
+    <!-- Streamer Privacy Mask Mode -->
+    <string name="cd_privacy_mask_on">Privacy Mode ON (tap to disable)</string>
+    <string name="cd_privacy_mask_off">Privacy Mode OFF (tap to enable)</string>
+    <string name="msg_privacy_mask_enabled">Privacy Mode enabled — IPs, codes &amp; QR hidden on screen</string>
+    <string name="msg_privacy_mask_disabled">Privacy Mode disabled</string>
+    <string name="msg_copied_address_masked">Address copied to clipboard (hidden in Privacy Mode)</string>
+    <string name="privacy_qr_hidden_title">QR Hidden in Privacy Mode</string>
+    <string name="privacy_qr_hidden_desc">Tap to reveal temporarily for scanning</string>
+    <string name="privacy_qr_tap_to_hide">Tap to hide QR again</string>
+    <string name="privacy_badge_active">Privacy ON</string>
+
+    <!-- Real-Time Audio Streaming -->
+    <string name="viewer_audio_on">Audio ON</string>
+    <string name="viewer_audio_muted">Muted</string>
+    <string name="viewer_cd_audio_toggle">Toggle remote audio playback</string>
+    <string name="host_audio_title">System Audio Streaming</string>
+    <string name="host_audio_desc_ready">Capture internal media &amp; game audio alongside video (Android 10+).</string>
+    <string name="host_audio_desc_need_perm">Requires audio capture permission so Android allows internal playback capture. Video works without it.</string>
+    <string name="host_audio_desc_unsupported">Internal audio capture requires Android 10 (API 29) or higher.</string>
+    <string name="host_audio_grant_btn">Grant Audio Permission</string>
+    <string name="msg_audio_perm_denied">Audio permission not granted; video sharing will continue without audio</string>
 </resources>

@@ -27,6 +27,9 @@ import com.w2w.app.network.DiscoveredPeer
 import com.w2w.app.network.LanDiscoveryManager
 import com.w2w.app.network.LocalNetworkProfile
 import com.w2w.app.network.OverlayScanner
+import com.w2w.app.protocol.CompactSignal
+import com.w2w.app.protocol.IceCandidateInfo
+import com.w2w.app.protocol.SdpMin
 import com.w2w.app.protocol.W2wProtocol
 import com.w2w.app.qr.ParsedDirectTarget
 import com.w2w.app.qr.QrTools
@@ -53,7 +56,8 @@ enum class ControlInputMode {
 data class PermissionChecklistState(
     val notificationGranted: Boolean = false,
     val accessibilityEnabled: Boolean = false,
-    val batteryOptimizationIgnored: Boolean = false
+    val batteryOptimizationIgnored: Boolean = false,
+    val recordAudioGranted: Boolean = false
 )
 
 class W2wViewModel(application: Application) : AndroidViewModel(application) {
@@ -101,11 +105,22 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
     private val _inputMode = MutableStateFlow(ControlInputMode.DIRECT_TOUCH)
     val inputMode: StateFlow<ControlInputMode> = _inputMode.asStateFlow()
 
+    private val _privacyMaskEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_PRIVACY_MASK, false)
+    )
+    val privacyMaskEnabled: StateFlow<Boolean> = _privacyMaskEnabled.asStateFlow()
+
+    private val _audioEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_HOST_AUDIO_CAPTURE, true)
+    )
+    val audioEnabled: StateFlow<Boolean> = _audioEnabled.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     init {
         AppLogger.i("ViewModel", "W2wViewModel initialized (device='$localDeviceName', id=$localDeviceId)")
+        HostSessionController.setLocalAudioCaptureEnabled(_audioEnabled.value)
         discoveryManager.start(viewModelScope)
         refreshEnvironment()
 
@@ -146,6 +161,31 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         refreshEnvironment()
     }
 
+    fun togglePrivacyMask() {
+        setPrivacyMaskEnabled(!_privacyMaskEnabled.value)
+    }
+
+    fun setPrivacyMaskEnabled(enabled: Boolean) {
+        if (_privacyMaskEnabled.value == enabled) return
+        _privacyMaskEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_PRIVACY_MASK, enabled).apply()
+        AppLogger.i("ViewModel", "Privacy Mask Mode set to $enabled")
+        showToast(
+            s(if (enabled) R.string.msg_privacy_mask_enabled else R.string.msg_privacy_mask_disabled)
+        )
+    }
+
+    fun setHostAudioCaptureEnabled(enabled: Boolean) {
+        _audioEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_HOST_AUDIO_CAPTURE, enabled).apply()
+        HostSessionController.setLocalAudioCaptureEnabled(enabled)
+        AppLogger.i("ViewModel", "Host system audio capture set to $enabled")
+    }
+
+    fun toggleViewerAudio() {
+        controllerManager.toggleAudio()
+    }
+
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
     }
@@ -183,13 +223,18 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             true
         }
+        val audioGranted = ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
         val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
 
         _permissions.value = PermissionChecklistState(
             notificationGranted = notifGranted,
             accessibilityEnabled = RemoteInputAccessibilityService.isServiceEnabled(),
-            batteryOptimizationIgnored = batteryIgnored
+            batteryOptimizationIgnored = batteryIgnored,
+            recordAudioGranted = audioGranted
         )
 
         val hs = hostStatus.value
@@ -206,22 +251,22 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         val profile = _networkProfile.value
         val candidates = buildList {
             profile.overlayIps.forEach { ip ->
-                add(W2wProtocol.IceCandidateInfo(ip = ip, port = port, kind = "overlay"))
+                add(IceCandidateInfo(ip = ip, port = port, kind = "overlay"))
             }
             profile.lanIps.forEach { ip ->
-                add(W2wProtocol.IceCandidateInfo(ip = ip, port = port, kind = "lan"))
+                add(IceCandidateInfo(ip = ip, port = port, kind = "lan"))
             }
             profile.globalIpv6s.forEach { ip ->
-                add(W2wProtocol.IceCandidateInfo(ip = ip, port = port, kind = "ipv6"))
+                add(IceCandidateInfo(ip = ip, port = port, kind = "ipv6"))
             }
         }
-        val signal = W2wProtocol.CompactSignal(
+        val signal = CompactSignal(
             role = "offer",
             sessionId = W2wProtocol.randomHex(6),
             deviceName = localDeviceName,
             platform = W2wProtocol.PLATFORM_ANDROID,
             sasNonce = W2wProtocol.randomSas4(),
-            sdpMin = W2wProtocol.SdpMin(
+            sdpMin = SdpMin(
                 iceUfrag = W2wProtocol.randomHex(4),
                 icePwd = W2wProtocol.randomHex(12),
                 dtlsFingerprint = localPubkeyFp,
@@ -351,7 +396,12 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         discoveryManager.stop()
-        controllerManager.disconnect()
+        controllerManager.shutdown()
         super.onCleared()
+    }
+
+    companion object {
+        private const val KEY_PRIVACY_MASK = "privacy_mask_enabled"
+        private const val KEY_HOST_AUDIO_CAPTURE = "host_audio_capture_enabled"
     }
 }

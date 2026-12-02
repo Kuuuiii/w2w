@@ -1,89 +1,91 @@
-# w2w 技术规格说明书（SPEC.md）
+# w2w Technical Specification (`SPEC.md`)
 
-> **版本**：`v1.0.0`（四端 4×4 互通架构与工程交付基线）
-> **许可证**：AGPL-3.0-only（独立纯净代码库）
-> **核心铁律**：开源 · 免费 · 免登录 · 官方零中转 · 官方零托管公共信令 · **Windows / macOS / Linux / Android 四端 4×4 互通（均支持主控与被控）**
+> **Version**: `v1.2.0` (4×4 Cross-Platform Baseline + Gaming Mode 240 Hz + Real-Time Audio + Streamer Privacy Mask)
+> **License**: `AGPL-3.0-only`
+> **Core Principles**: Open-source · Free · Zero-login · Zero official relay · Zero official public signaling · **Full 4×4 Host & Controller interoperability across Windows, macOS, Linux, and Android**
 
----
-
-## 1. 架构总览
-
-采用 **单共享 Rust 内核（`w2w-core`）+ 桌面纯 Rust 应用（`w2w-desktop`）+ Android 原生 Kotlin/Compose 应用（`android/`）** 三层结构：
-
-```text
-w2w/
-├── Cargo.toml                   # Rust Workspace 根配置（纯相对路径）
-├── SPEC.md                      # 本文档：架构与协议唯一事实源
-├── README.md                    # 项目说明、分级承诺、构建与发版指南
-├── crates/
-│   ├── w2w-proto/               # 共享数据协议：控制/输入事件、媒体帧头、离线连接码、诊断三元组、安全握手消息
-│   ├── w2w-core/                # 共享 P2P 引擎：多通道枚举(LAN/Overlay/IPv6/STUN)、str0m WebRTC 引擎、离线码带外交换、会话确认状态机、C ABI / JNI 导出
-│   ├── w2w-netcheck/            # 阶段 0 网络实测探针（含 10 分钟 2Mbps 稳态流 + 2×20s 静默老化测试）
-│   └── w2w-desktop/             # 桌面三端（Win/macOS/Linux）主控+被控一体应用（wgpu/egui UI + 平台采集/注入/编解码 Trait + 局域网自动发现 + 强制确认弹窗）
-├── android/                     # Android 原生工程（Kotlin + Jetpack Compose + MediaProjection + MediaCodec + SurfaceView + AccessibilityService + JNI/Core 桥接）
-├── packaging/                   # 四端 Release 打包脚本（Windows .zip / Linux .tar.gz + AppDir / macOS .app + .dmg / Android .apk + SHA256SUMS）
-└── .github/workflows/           # GitHub Actions 四端（Win/Linux/macOS/Android）自动化测试与发版流水线
-```
+For module dependency graphs, dataflow diagrams, and `unsafe` boundary audits, see [ARCHITECTURE.md](ARCHITECTURE.md). For threat model and transport encryption guarantees, see [SECURITY.md](SECURITY.md).
 
 ---
 
-## 2. 协议与数据契约（跨四端严格一致）
+## 1. System Architecture Summary
 
-### 2.1 零官方服务器发现与连接（3 级通道枚举）
-1. **L1 局域网自动发现（UDP 组播/广播）**：默认端口 `47820/UDP`，每 2 秒广播轻量 JSON/CBOR 信标（含 `device_id`、`device_name`、`platform`、`listen_port`、`pubkey_fp`、`overlay_ips`）。发现后点击设备即可在局域网直接带内完成 WebRTC SDP Offer/Answer 交换，**无需复制粘贴**。
-2. **L1.5 本机 Overlay 自动借道**：自动扫描系统网卡（`tailscale*`、`utun*`、`zt*`、`wg*`、`et*`、`tun*` 及 `100.64.0.0/10`、`fd7a:115c:a1e0::/48` 等常见 Overlay 网段），在候选地址中自动优先标注 `Overlay` 通道，**绝不内嵌抢占 Android `VpnService`**。
-3. **L2 离线紧凑连接码（无服务器跨公网）**：
-   * 格式：`w2w1:<base64url(deflate(CompactSignal))>`（约 120–240 字节，支持复制粘贴与二维码）。
-   * 包含：`role`（`offer` / `answer`）、`session_id`、`device_name`、`platform`、`sas_nonce`、`sdp_min`（`ice_ufrag`、`ice_pwd`、`dtls_fingerprint`、`candidates[]`）。
-   * 双端交换 Offer → Answer 后，由 `str0m` 在单 UDP socket 上同时发起 ICE 连通性检查与 DTLS-SRTP 加密握手。
-4. **L3 诊断三元组（失败一等公民）**：
-   * 无论哪条链路失败，必须输出结构化 `DiagnosticTriplet { local_net, remote_net, failure_reason, suggested_action }`，例如检测到 Android 蜂窝网且无 Overlay 时直接给出黄牌警告并建议切 WiFi 或开启 Tailscale/EasyTier。
+w2w follows a three-layer architecture sharing a single pure-Rust protocol and P2P core across four platforms:
 
-### 2.2 传输层与媒体/控制双通道
-* **传输底座**：`str0m`（纯 Rust Sans-I/O WebRTC，MIT/Apache-2.0），全权接管单 UDP socket，自带 ICE 打洞、DTLS-SRTP 端到端加密、TWCC/GCC 拥塞控制与 NACK/PLI 丢包恢复；**支持同局域网/Overlay 下直接 UDP/TCP 轻量信令交换 + 跨公网离线码交换**。
-* **媒体流**：
-  * 帧封装协议（跨四端统一）：`[magic:2B="W2"][codec:1B (1=H264, 2=RAW_JPEG/RGBA)][flags:1B (bit0=keyframe)][width:2B][height:2B][seq:4B][timestamp_ms:8B][payload_len:4B][payload...]`。
-  * 编码抽象 `VideoEncoder` / `VideoDecoder` Trait：
-    * **桌面端默认**：H.264（静态 `openh264` 零外部工具链依赖，兼容 Win/Linux/macOS 全架构，零 `vcpkg`/FFmpeg 地狱），预留硬编/JPEG 快速帧模式热切换接口。
-    * **Android 端**：原生 `MediaCodec`（H.264 `video/avc` 硬编/硬解，零拷贝直连 `SurfaceView` / `VirtualDisplay`）。
-* **控制通道（DataChannel / 可靠有序消息）**：
-  * JSON / 二进制编码的 `ControlMessage`：
-    * `AuthRequest { controller_name, controller_platform, sas_code }`
-    * `AuthDecision { accepted: bool, reason: Option<String> }`
-    * `PointerEvent { action: Move|Down|Up|Scroll, x_norm: f32, y_norm: f32, button: u8, delta_y: f32 }`（使用 `0.0..=1.0` 归一化坐标，天然适配不同分辨率与竖屏 Android！）
-    * `KeyEvent { key_code: u32, pressed: bool, modifiers: u8 }`
-    * `AndroidNavAction { action: Back|Home|Recents|PowerDialog|Notifications }`（供桌面/手机控制 Android 时一键触发系统导航键）
-    * `Ping / Pong`（实时测 RTT 与连接健康状态）
-    * `Disconnect { reason }`
-
-### 2.3 通用安全设计（面向全球用户，简洁中性）
-1. **按需开启监听**：被控端默认不常驻公网监听端口；仅当用户主动开启被控协助时才绑定临时端口，断开后立即关闭 socket。
-2. **会话确认 + 4 位 SAS 核对码**：支持端到端加密（DTLS-SRTP）与标准会话确认 + 4 位校验码核对。
-3. **清晰的活跃共享指示**：被控期间在桌面顶部或 Android 前台通知栏显示简洁的共享状态与一键「断开」按钮。
-4. **面向全球用户定位**：不加入任何特定地区的反诈说教、弹窗引导或地区性限制逻辑。
+- **`crates/w2w-proto`**: Cross-platform wire headers (`W2`, `WA`, `W2U`, `W2I`), capability flags (`CAP_*`), offline compact signaling (`w2w1:...`), 6-KRO USB HID reconciliation, zero-allocation IMA-ADPCM codec, and diagnostic triplets.
+- **`crates/w2w-core`**: Multi-path discovery (LAN UDP `47820` / Overlay NIC detection / STUN / IPv6), pure-Rust Sans-I/O WebRTC (`str0m`), Gaming Mode UDP transport (`W2U`/`W2I` crypto, striped XOR FEC, 4-slot reassembler, delay-gradient CC), lock-free `HostConsentGuard`, and Android JNI exports (`--features android-jni`).
+- **`crates/w2w-desktop`**: Windows, macOS, and Linux unified host + controller application (`eframe`/`egui` + platform capture/injection + pure-COM Windows DXGI/MF/D3D11/WASAPI + Linux X11/Wayland/PipeWire + macOS CoreGraphics/ScreenCaptureKit).
+- **`crates/w2w-netcheck`**: Network reachability probe measuring IPv6 inbound reachability, NAT type, Overlay NICs, and 10-minute 2 Mbps steady-state stability with 2×20 s silent conntrack-aging windows.
+- **`android/`**: Native Kotlin + Jetpack Compose 4×4 app (`MediaProjection`, `MediaCodec` H.264/HEVC, `SurfaceView` 144/165 Hz, `AccessibilityService`, `AudioPlaybackCapture` + low-latency `AudioTrack`, `W2wNative` JNI bridge).
 
 ---
 
-## 3. 四端平台实现边界
+## 2. Discovery & Signaling Contract
 
-| 平台 | 主控（观看 + 控制） | 被控（采集 + 注入） | 本地/CI 产物 |
+1. **L1 — LAN Auto-Discovery (`47820/UDP`)**: Periodic lightweight beacon advertising `device_id`, `device_name`, `platform`, `listen_port`, `pubkey_fp`, and `overlay_ips`. Automatically paused during active Gaming Mode sessions to prevent micro-stutter.
+2. **L1.5 — Existing Overlay Auto-Routing**: Scans local virtual NICs (`tailscale*`, `utun*`, `zt*`, `wg*`, `et*`, `tun*` and `100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and prioritizes Overlay candidates without ever invoking or hijacking Android `VpnService`.
+3. **L2 — Offline Compact Connection Code (`w2w1:...`)**:
+   - Format: `w2w1:<base64url(deflate(CompactSignal))>` (~120–240 bytes, copy/paste or QR code).
+   - Fields: `role` (`offer`/`answer`), `session_id`, `device_name`, `platform`, `sas_nonce`, `sdp_min` (`ice_ufrag`, `ice_pwd`, `dtls_fingerprint`, `candidates[]`).
+4. **L3 — Structured Failure Diagnostics**: Every failed connection produces `DiagnosticTriplet { local_net, remote_net, failure_reason, suggested_action }`.
+
+---
+
+## 3. Wire Protocols & Transport Matrix
+
+### 3.1 Transport Encryption Matrix
+
+| Transport | Framing | Cryptographic Protection |
+|---|---|---|
+| WebRTC (`str0m`) | ICE / DTLS-SRTP + `w2w-ctrl` / media channels | **E2EE: DTLS-SRTP** |
+| Gaming Mode UDP | `W2U` (media/FEC/NACK/audio) + `W2I` (24B binary input) | **E2EE: P-256 ECDH + RFC 5869 HKDF-SHA256 (bound to 4-digit SAS) + AES-128-GCM** + 64-packet anti-replay |
+| DirectStream TCP | `WK` (control) + `W2` (video) + `WA` (audio) | **Cleartext TCP** (intended for trusted LAN or encrypted Overlay VPN; TLS/AEAD planned) |
+
+### 3.2 Framing Formats (Big-Endian Across All 4 Platforms)
+
+- **Control (`WK` over DirectStream TCP / JSON over WebRTC `w2w-ctrl`)**:
+  `[magic:2B="WK"][len:4B BE][JSON ControlMessage]` (max 256 KiB). Includes `AuthRequest`/`AuthDecision` (carrying `CAP_*` bitmask bits `0..10`), `PointerEvent` (normalized `0.0..=1.0`), `KeyEvent`, `AndroidNavAction`, `DisplayInfo`, `DisplayCapabilities`, `GamingChannelOffer`/`Accept`, `GamingModeConfig`, `AudioConfig`, `RequestKeyframe`, `FrameAck`, `Ping`/`Pong`, `Disconnect`.
+- **Video (`W2`)**:
+  24-byte header: `[magic:2B="W2"][codec:1B (1=H264, 2=JPEG, 3=RGBA, 4=HEVC, 5=AV1)][flags:1B (bit0=keyframe, bits1..2=rotation, bit3=gaming)][width:2B][height:2B][seq:4B][timestamp_ms:8B][payload_len:4B][payload...]`.
+- **Real-Time Audio (`WA` over DirectStream TCP or inside `W2U` type `0x07`)**:
+  20-byte header: `[magic:2B="WA"][codec:1B (1=PCM16, 2=IMA-ADPCM, 3=Opus reserved)][channels:1B (1..=2)][sample_rate_hz:2B (48000)][samples_per_channel:2B (480 = 10ms)][seq:4B][timestamp_ms_low:4B][payload_len:4B][payload...]`.
+  - Default **IMA-ADPCM** 48 kHz stereo 10 ms block = `8 + 479 = 487` bytes (`20 + 487 = 507 B <= 1172 B` max single UDP plaintext), embedding per-channel initial `predictor (i16 LE)` and `step_index (0..=88)` in every block so packet loss never desynchronizes subsequent frames.
+- **Gaming Mode UDP (`W2U` & `W2I`)**:
+  - Path-MTU-safe max datagram `1200 B`: `12B` AAD envelope `[magic:3B][packet_type:1B][packet_seq:8B BE]` + `<= 1172B` ciphertext + `16B` AES-128-GCM tag.
+  - `W2U` packet types: `0x01` MediaData (`26B` header + `<= 1146B` shard), `0x02` FecParity (`14B` header + striped XOR parity), `0x03` Nack (up to 32 missing shards), `0x04` Feedback (`24B` 50 Hz delay-gradient + loss + IDR bit), `0x05`/`0x06` ProbePing/Pong (`16B`), `0x07` AudioData (`WA` frame).
+  - `W2I` opcodes (`24B` fixed plaintext): `0x01` `MouseRel`, `0x02` `MouseAbs`, `0x03` `KeyScan` (USB HID Usage Page `0x07` + 6-KRO active key snapshot), `0x04` `GamepadState`.
+  - **Monotonic Microsecond Clock Contract**: Sender stamps `timestamp_us` from its local monotonic clock; receiver echoes `timestamp_us` verbatim into `FeedbackPacket::echoed_ts_us`; sender computes RTT exclusively on its own clock.
+
+---
+
+## 4. Gaming Mode, Audio & Privacy Mask Features
+
+- **Windows Zero-Copy GPU Pipeline**: Single-adapter `IDXGIOutput5::DuplicateOutput1` → `ID3D11VideoProcessorBlt` (NV12) → Media Foundation Async Hardware MFT (NVENC/AMF/QSV, H.264/HEVC, 0 B-frames) → `W2U` UDP → DXVA/MFT hardware decode → dedicated pure-D3D11 Flip-Model 240 Hz viewer (`ALLOW_TEARING`, `WAITABLE_OBJECT`, HLSL NV12→RGB, `WM_INPUT` raw input, `Ctrl+Alt+Shift+G` cursor lock, `Ctrl+Alt+Shift+Q` safe exit).
+- **Audio Backends**:
+  - Windows: Pure-COM WASAPI Loopback capture + shared-mode low-latency render (`ole32.dll` dynamic loader).
+  - Android: Android 10+ `AudioPlaybackCapture` (`USAGE_MEDIA | USAGE_GAME | USAGE_UNKNOWN`, requires `RECORD_AUDIO`) + low-latency `AudioTrack`.
+  - Linux: PipeWire / PulseAudio subprocess pipes (`parec` / `pacat`, zero C audio library dependencies).
+  - macOS: Compile-safe stub adapter (native ScreenCaptureKit / CoreAudio planned).
+- **Streamer / Privacy Mask Mode**: One-click UI toggle masking IPv4/IPv6/Overlay addresses, offline codes, and QR codes (opaque shield) across desktop and Android while keeping clipboard copy functional.
+
+---
+
+## 5. Platform Implementation Boundaries
+
+| Platform | Controller (View + Input) | Host (Capture + Inject + Audio) | Release Artifact |
 |---|---|---|---|
-| **Windows (x86_64)** | `eframe/egui` 画面渲染 + 键鼠/Android 导航栏 | Win32 GDI/DXGI 采集 + `SendInput` 注入 + `openh264` 编码 | `w2w-vX.Y.Z-windows-x86_64.zip`（含 `w2w-desktop.exe` + `w2w-netcheck.exe`） |
-| **Linux (x86_64)** | `eframe/egui` 画面渲染 + 键鼠/Android 导航栏 | X11 (`XShm`/`XTest`) + Wayland (`xdg-desktop-portal` / PipeWire 适配入口) + `openh264` | `w2w-vX.Y.Z-linux-x86_64.tar.gz`（静态/musl 可执行 + `.desktop` 启动器） |
-| **macOS (arm64/x86_64)** | `eframe/egui` 画面渲染 + 键鼠/Android 导航栏 | CoreGraphics / ScreenCaptureKit 采集 + `CGEvent` 注入 + `openh264` | `w2w-vX.Y.Z-macos-universal.tar.gz` / `.app` + `.dmg` 打包脚本与 CI 流水线 |
-| **Android (arm64-v8a / armeabi-v7a)** | Kotlin/Compose + `MediaCodec` 硬解直出 `SurfaceView` + 触控板/直触模式 + 虚拟键鼠 | `MediaProjection` + `ForegroundService` + `MediaCodec` 硬编 + `AccessibilityService` 注入 | `w2w-vX.Y.Z-android-universal.apk`（含 `libw2w_core.so`） |
+| **Windows (x86_64)** | `egui` + D3D11 Flip-Model 240 Hz viewer + `WM_INPUT` + WASAPI Render | DXGI Duplication + MF Async MFT / OpenH264 + `SendInput` + WASAPI Loopback | `w2w-vX.Y.Z-windows-x86_64.zip` |
+| **Linux (x86_64)** | `egui` + PipeWire/PulseAudio `pacat` | X11 (`XShm`/`XTest`) + Wayland (`xdg-desktop-portal` / PipeWire) + OpenH264 + `parec` | `w2w-vX.Y.Z-linux-x86_64.tar.gz` |
+| **macOS (arm64 / x86_64)** | `egui` | CoreGraphics / ScreenCaptureKit + `CGEvent` + OpenH264 | `w2w-vX.Y.Z-macos-{arm64,x86_64}.{dmg,tar.gz}` |
+| **Android (arm64-v8a / armeabi-v7a)** | Kotlin/Compose + `MediaCodec` H.264/HEVC → `SurfaceView` (up to 165 Hz) + `requestPointerCapture()` + `AudioTrack` | `MediaProjection` + `ForegroundService` + `MediaCodec` + `AccessibilityService` + `AudioPlaybackCapture` | `w2w-vX.Y.Z-android-universal.apk` |
 
 ---
 
-## 4. 明确不做的范围（v1.0.0）
-* 不托管任何官方中转或公网公共信令服务器；
-* 不写 Windows 内核驱动（不支持锁屏/UAC 提权窗口控制）；
-* 不加入任何地区性反诈提示或引导弹窗；
-* 不承诺 4G/5G 蜂窝网 Android 被控纯 P2P 必通（明确提示优先 WiFi / Overlay）。
+## 6. Explicit Non-Goals
 
----
-
-## 5. 路径与版本控制纪律
-* 所有源码、配置、脚本中**严禁出现任何硬编码绝对路径**；
-* 隐私文件、签名证书、密钥、`netcheck` 原始测速日志与大型模型权重全部写入 `.gitignore`；
-* 按里程碑小步 `git commit`，完成端到端验收与四端打包后打 `v1.0.0` 标签。
+- No official relay servers or official public signaling infrastructure.
+- No Windows kernel-mode drivers (no lock-screen or UAC prompt remote interaction).
+- No silent unattended host control or black-screen curtain mode.
+- No region-specific compliance popups or anti-fraud messaging (neutral global design).
+- No bypass of OS security boundaries (Android `FLAG_SECURE`, Android 14+ per-session `MediaProjection` consent, macOS TCC).
+- No guarantee of pure serverless P2P reachability to 4G/5G cellular Android hosts (recommend Wi-Fi or Overlay VPN).

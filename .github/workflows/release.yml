@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.0.0)"
+        description: "Release version tag (e.g. v1.2.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -170,7 +170,7 @@ jobs:
           - os: macos-14
             target: aarch64-apple-darwin
             arch: arm64
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             arch: x86_64
     runs-on: ${{ matrix.os }}
@@ -221,6 +221,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Enforce Android signing secrets on tagged releases
+        shell: bash
+        env:
+          W2W_KEYSTORE_BASE64: ${{ secrets.W2W_KEYSTORE_BASE64 }}
+          W2W_KEYSTORE_PASSWORD: ${{ secrets.W2W_KEYSTORE_PASSWORD }}
+          W2W_KEY_ALIAS: ${{ secrets.W2W_KEY_ALIAS }}
+          W2W_KEY_PASSWORD: ${{ secrets.W2W_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_B64="${W2W_KEYSTORE_BASE64:-${ANDROID_KEYSTORE_BASE64:-}}"
+          KS_PASS="${W2W_KEYSTORE_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-}}"
+          KEY_ALIAS="${W2W_KEY_ALIAS:-${ANDROID_KEY_ALIAS:-}}"
+          KEY_PASS="${W2W_KEY_PASSWORD:-${ANDROID_KEY_PASSWORD:-${KS_PASS}}}"
+
+          if [[ -n "${KS_B64}" && -n "${KS_PASS}" && -n "${KEY_ALIAS}" && -n "${KEY_PASS}" ]]; then
+            echo "[OK] Android release signing secrets detected."
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "[ERROR] Tagged release requires W2W_KEYSTORE_BASE64, W2W_KEYSTORE_PASSWORD, W2W_KEY_ALIAS, and W2W_KEY_PASSWORD secrets. Refusing to publish an unsigned/debug-signed APK." >&2
+            exit 1
+          else
+            echo "[WARN] W2W_KEYSTORE_BASE64 not configured for manual workflow_dispatch; output will be explicitly named *-unsigned.apk."
+          fi
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
@@ -259,41 +286,94 @@ jobs:
             echo "${BUILD_TOOLS_DIR}" >> "${GITHUB_PATH}"
           fi
 
-      - name: Build native libw2w_core.so (arm64-v8a + armeabi-v7a)
+      - name: Build native libw2w_core.so (arm64-v8a + armeabi-v7a, android-jni)
         shell: bash
         run: |
           mkdir -p android/app/src/main/jniLibs
-          EXTRA_ARGS=()
-          if [[ -f crates/w2w-core/Cargo.toml ]] && grep -Eq '^\s*jni\s*=' crates/w2w-core/Cargo.toml; then
-            EXTRA_ARGS+=(--features jni)
-          fi
           cargo ndk \
             -t arm64-v8a \
             -t armeabi-v7a \
             -o android/app/src/main/jniLibs \
-            build --release -p w2w-core "${EXTRA_ARGS[@]}"
+            build --release -p w2w-core --features android-jni
 
-      - name: Build Android APK
-        working-directory: android
+      - name: Verify exported W2wNative JNI symbols in libw2w_core.so
         shell: bash
         run: |
-          if [[ -f ./gradlew ]]; then
-            chmod +x ./gradlew
-            GRADLE_CMD="./gradlew"
-          else
-            GRADLE_CMD="gradle"
+          set -euo pipefail
+          NM_BIN="$(find "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt" -type f -name llvm-nm 2>/dev/null | head -n 1 || true)"
+          if [[ -z "${NM_BIN}" ]]; then
+            NM_BIN="$(command -v llvm-nm || command -v nm)"
           fi
-          ${GRADLE_CMD} assembleRelease --no-daemon
+          if [[ -z "${NM_BIN}" ]]; then
+            echo "[ERROR] Neither llvm-nm nor nm found to verify JNI exports." >&2
+            exit 1
+          fi
 
-      - name: Align & Sign Android Universal APK
+          REQUIRED_SYMBOLS=(
+            "Java_com_w2w_app_protocol_W2wNative_nativeCoreVersion"
+            "Java_com_w2w_app_protocol_W2wNative_nativeComputeSas"
+            "Java_com_w2w_app_protocol_W2wNative_nativeEncodeOfflineCode"
+            "Java_com_w2w_app_protocol_W2wNative_nativeDecodeOfflineCode"
+          )
+
+          for abi in arm64-v8a armeabi-v7a; do
+            SO_PATH="android/app/src/main/jniLibs/${abi}/libw2w_core.so"
+            if [[ ! -f "${SO_PATH}" ]]; then
+              echo "[ERROR] Missing compiled JNI library: ${SO_PATH}" >&2
+              exit 1
+            fi
+            EXPORTS="$("${NM_BIN}" -D --defined-only "${SO_PATH}")"
+            for sym in "${REQUIRED_SYMBOLS[@]}"; do
+              if ! grep -Eq "(^|[[:space:]])${sym}$" <<< "${EXPORTS}"; then
+                echo "[ERROR] Missing required JNI symbol '${sym}' in ${SO_PATH}" >&2
+                exit 1
+              fi
+            done
+            echo "[OK] Verified all 4 W2wNative JNI symbols in ${SO_PATH}"
+          done
+
+      - name: Build, Align & Sign Android Universal APK
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          W2W_KEYSTORE_BASE64: ${{ secrets.W2W_KEYSTORE_BASE64 }}
+          W2W_KEYSTORE_PASSWORD: ${{ secrets.W2W_KEYSTORE_PASSWORD }}
+          W2W_KEY_ALIAS: ${{ secrets.W2W_KEY_ALIAS }}
+          W2W_KEY_PASSWORD: ${{ secrets.W2W_KEY_PASSWORD }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          KS_B64="${W2W_KEYSTORE_BASE64:-${ANDROID_KEYSTORE_BASE64:-}}"
+          KS_PASS="${W2W_KEYSTORE_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-}}"
+          KEY_ALIAS="${W2W_KEY_ALIAS:-${ANDROID_KEY_ALIAS:-}}"
+          KEY_PASS="${W2W_KEY_PASSWORD:-${ANDROID_KEY_PASSWORD:-${KS_PASS}}}"
+
+          KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+          trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+
+          HAS_RELEASE_SIGNING=0
+          if [[ -n "${KS_B64}" && -n "${KS_PASS}" && -n "${KEY_ALIAS}" && -n "${KEY_PASS}" ]]; then
+            printf '%s' "${KS_B64}" | base64 --decode > "${KEYSTORE_FILE}"
+            export W2W_KEYSTORE_PATH="${KEYSTORE_FILE}"
+            export W2W_KEYSTORE_PASSWORD="${KS_PASS}"
+            export W2W_KEY_ALIAS="${KEY_ALIAS}"
+            export W2W_KEY_PASSWORD="${KEY_PASS}"
+            HAS_RELEASE_SIGNING=1
+          fi
+
+          (
+            cd android
+            if [[ -f ./gradlew ]]; then
+              chmod +x ./gradlew
+              ./gradlew :app:assembleRelease --no-daemon
+            else
+              gradle :app:assembleRelease --no-daemon
+            fi
+          )
+
           mkdir -p dist
           RAW_APK=""
           for candidate in \
@@ -310,31 +390,36 @@ jobs:
           fi
 
           ALIGNED_APK="${RUNNER_TEMP}/w2w-aligned.apk"
-          FINAL_APK="dist/w2w-${RELEASE_TAG}-android-universal.apk"
-
-          if command -v zipalign >/dev/null 2>&1; then
-            zipalign -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
-          else
-            cp "${RAW_APK}" "${ALIGNED_APK}"
-          fi
-
-          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" ]]; then
-            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
-            trap 'rm -f "${KEYSTORE_FILE}"' EXIT
-
+          if [[ "${HAS_RELEASE_SIGNING}" -eq 1 ]]; then
+            FINAL_APK="dist/w2w-${RELEASE_TAG}-android-universal.apk"
+            if command -v zipalign >/dev/null 2>&1; then
+              zipalign -p -f 4 "${RAW_APK}" "${ALIGNED_APK}"
+            else
+              cp "${RAW_APK}" "${ALIGNED_APK}"
+            fi
             apksigner sign \
               --ks "${KEYSTORE_FILE}" \
-              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
-              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
-              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --ks-pass "env:W2W_KEYSTORE_PASSWORD" \
+              --key-pass "env:W2W_KEY_PASSWORD" \
               --out "${FINAL_APK}" \
               "${ALIGNED_APK}"
             apksigner verify --verbose "${FINAL_APK}"
             echo "[OK] Signed and verified ${FINAL_APK}"
           else
-            cp "${ALIGNED_APK}" "${FINAL_APK}"
-            echo "[WARN] ANDROID_KEYSTORE_BASE64 not configured; packaged unsigned/aligned release APK."
+            # Strip any fallback Gradle debug signature so artifact is honestly unsigned.
+            UNSIGNED_TMP="${RUNNER_TEMP}/w2w-unsigned-raw.apk"
+            cp "${RAW_APK}" "${UNSIGNED_TMP}"
+            if command -v zip >/dev/null 2>&1; then
+              zip -q -d "${UNSIGNED_TMP}" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" || true
+            fi
+            FINAL_APK="dist/w2w-${RELEASE_TAG}-android-universal-unsigned.apk"
+            if command -v zipalign >/dev/null 2>&1; then
+              zipalign -p -f 4 "${UNSIGNED_TMP}" "${FINAL_APK}"
+            else
+              cp "${UNSIGNED_TMP}" "${FINAL_APK}"
+            fi
+            echo "[WARN] Packaged unsigned APK (manual workflow_dispatch without W2W_KEYSTORE_BASE64): ${FINAL_APK}"
           fi
 
           python3 packaging/check-hygiene.py --repo-root . --scan-dir "dist"
@@ -343,7 +428,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-android-universal
-          path: dist/w2w-${{ needs.preflight.outputs.tag }}-android-universal.apk
+          path: dist/w2w-${{ needs.preflight.outputs.tag }}-android-universal*.apk
           if-no-files-found: error
 
   publish-release:
@@ -378,20 +463,27 @@ jobs:
           LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+          APK_NAME="$(ls -1 w2w-${RELEASE_TAG}-android-universal*.apk | head -n 1)"
+
           cat > RELEASE_NOTES.md <<EOF
           # w2w ${RELEASE_TAG}
 
-          > Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, and Android (full 4x4 host and controller support).
+          > Open-source (AGPL-3.0), free, zero-login, zero-official-relay, zero-official-public-signaling P2P remote desktop across Windows, macOS, Linux, and Android (full 4×4 host & controller support).
 
           ## Release Artifacts
 
-          - **Windows (x86_64)**: \`w2w-${RELEASE_TAG}-windows-x86_64.zip\` (\`w2w-desktop.exe\`, \`w2w-netcheck.exe\`, README, licenses)
-          - **Linux (x86_64)**: \`w2w-${RELEASE_TAG}-linux-x86_64.tar.gz\` (\`w2w-desktop\`, \`w2w-netcheck\`, \`w2w.desktop\`, \`install.sh\`)
+          - **Windows (x86_64)**: \`w2w-${RELEASE_TAG}-windows-x86_64.zip\` (\`w2w-desktop.exe\`, \`w2w-netcheck.exe\`, README, LICENSE)
+          - **Linux (x86_64)**: \`w2w-${RELEASE_TAG}-linux-x86_64.tar.gz\` (\`w2w-desktop\`, \`w2w-netcheck\`, \`w2w.desktop\`, \`install.sh\`, icons)
           - **macOS (Apple Silicon / Intel)**: \`w2w-${RELEASE_TAG}-macos-arm64.dmg\` / \`.tar.gz\` and \`w2w-${RELEASE_TAG}-macos-x86_64.dmg\` / \`.tar.gz\`
-          - **Android (Universal)**: \`w2w-${RELEASE_TAG}-android-universal.apk\` (includes \`arm64-v8a\` and \`armeabi-v7a\` \`libw2w_core.so\`)
+          - **Android (Universal)**: \`${APK_NAME}\` (bundles \`arm64-v8a\` and \`armeabi-v7a\` \`libw2w_core.so\` built with \`--features android-jni\`)
           - **Checksums**: \`SHA256SUMS.txt\`
 
           ## Verify Integrity (SHA-256)
+
+          \`\`\`powershell
+          # Windows (PowerShell)
+          Get-FileHash .\w2w-${RELEASE_TAG}-windows-x86_64.zip -Algorithm SHA256
+          \`\`\`
 
           \`\`\`bash
           # Linux
@@ -400,12 +492,12 @@ jobs:
           shasum -a 256 -c SHA256SUMS.txt
           \`\`\`
 
-          ## Security Architecture
+          ## Transport Encryption Matrix & Security
 
-          - **End-to-End Encrypted**: All media and input streams run directly over WebRTC DTLS-SRTP between peers.
-          - **On-Demand Listening**: Host endpoints do not listen by default; ephemeral UDP sockets are created only when hosting and closed on disconnect.
-          - **Explicit Confirmation & SAS Verification**: Incoming sessions require manual host approval and 4-digit SAS verification.
-          - **Active Session Indicator**: Always-visible desktop sharing bar and Android foreground service notification with one-click disconnect.
+          - **Desktop WebRTC (\`str0m\`)**: End-to-end encrypted via **DTLS-SRTP** (ephemeral certs + DTLS fingerprint verification).
+          - **Gaming Mode UDP (\`W2U\` media/audio + \`W2I\` binary input)**: End-to-end encrypted via **P-256 ECDH + RFC 5869 HKDF-SHA256 (bound to 4-digit SAS) + AES-128-GCM** with a 64-packet anti-replay window.
+          - **Legacy DirectStream TCP (\`WK\` / \`W2\` / \`WA\`)**: **Cleartext TCP** — intended for trusted LANs or encrypted Overlay VPNs (Tailscale / WireGuard / EasyTier / ZeroTier); application-layer TLS/AEAD is planned.
+          - **Session Consent & Visibility**: On-demand listening (idle = zero open ports), mandatory local confirmation with 4-digit SAS + lock-free \`HostConsentGuard\`, always-visible sharing indicator with one-click disconnect, and Streamer / Privacy Mask Mode.
           EOF
 
       - name: Upload consolidated release bundle artifact

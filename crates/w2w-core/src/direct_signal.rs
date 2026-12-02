@@ -2,7 +2,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use w2w_proto::{decode_signal, encode_signal, CompactSignal, Platform, SignalRole, PROTOCOL_VERSION};
+use w2w_proto::{
+    decode_signal, encode_signal, CompactSignal, Platform, SignalRole, PROTOCOL_VERSION,
+};
 
 use crate::error::CoreError;
 
@@ -199,9 +201,7 @@ impl OfflineSignalExchange {
     pub fn decode_offer(code: &str) -> Result<CompactSignal, CoreError> {
         let sig = decode_signal(code)?;
         if sig.role != SignalRole::Offer {
-            return Err(CoreError::Signaling(
-                "offline code is not an Offer".into(),
-            ));
+            return Err(CoreError::Signaling("offline code is not an Offer".into()));
         }
         Ok(sig)
     }
@@ -230,9 +230,7 @@ impl OfflineSignalExchange {
     pub fn decode_answer(code: &str) -> Result<CompactSignal, CoreError> {
         let sig = decode_signal(code)?;
         if sig.role != SignalRole::Answer {
-            return Err(CoreError::Signaling(
-                "offline code is not an Answer".into(),
-            ));
+            return Err(CoreError::Signaling("offline code is not an Answer".into()));
         }
         Ok(sig)
     }

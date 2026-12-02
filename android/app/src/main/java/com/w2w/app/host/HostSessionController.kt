@@ -4,30 +4,29 @@ import android.content.Context
 import android.content.Intent
 import androidx.annotation.StringRes
 import com.w2w.app.R
-import com.w2w.app.controller.VideoDecoderRenderer
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.log.AppLogger
-import com.w2w.app.network.ChannelKind
+import com.w2w.app.media.DisplayCapabilitiesProvider
+import com.w2w.app.media.HardwareCodecCatalog
+import com.w2w.app.network.GamingChannelNegotiator
 import com.w2w.app.network.GamingUdpProtocol
 import com.w2w.app.network.GamingUdpTransport
 import com.w2w.app.network.P2pSession
-import com.w2w.app.network.P2pTransport
+import com.w2w.app.protocol.AudioFrame
+import com.w2w.app.protocol.ControlMessage
+import com.w2w.app.protocol.MediaFrame
+import com.w2w.app.protocol.NavActionType
+import com.w2w.app.protocol.PointerAction
+import com.w2w.app.protocol.VideoCodec
 import com.w2w.app.protocol.W2wProtocol
-import com.w2w.app.protocol.W2wProtocol.ControlMessage
-import com.w2w.app.protocol.W2wProtocol.MediaFrame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.IOException
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -56,11 +55,11 @@ data class HostStatusSnapshot(
     val framesSent: Long = 0L,
     val udpActive: Boolean = false,
     val gamingMode: Boolean = false,
+    val audioStreaming: Boolean = false,
     val statusMessage: String = ""
 )
 
 object HostSessionController {
-    private const val MAGIC_PROBE_TIMEOUT_MS = 3000
     private const val FRAMES_SENT_UI_INTERVAL_MS = 500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -77,10 +76,10 @@ object HostSessionController {
     private var negotiatedCaps: Int = 0
 
     @Volatile
-    private var serverSocket: ServerSocket? = null
+    private var localAudioEnabled: Boolean = true
 
     @Volatile
-    private var acceptJob: Job? = null
+    private var remoteAudioEnabled: Boolean = true
 
     @Volatile
     private var activeSession: P2pSession? = null
@@ -102,6 +101,18 @@ object HostSessionController {
 
     @Volatile
     private var appContext: Context? = null
+
+    private val tcpAcceptor = HostTcpAcceptor(scope) { session ->
+        synchronized(sessionAttachLock) {
+            val existing = activeSession
+            if (existing != null && !existing.isClosed) {
+                false
+            } else {
+                attachIncomingSessionLocked(session)
+                true
+            }
+        }
+    }
 
     private fun s(@StringRes resId: Int, vararg args: Any): String =
         LocaleHelper.getString(appContext, resId, *args)
@@ -135,6 +146,26 @@ object HostSessionController {
         onNeedMediaProjectionPermission = requester
     }
 
+    fun unregisterMediaProjectionRequester() {
+        onNeedMediaProjectionPermission = null
+    }
+
+    fun setLocalAudioCaptureEnabled(enabled: Boolean) {
+        localAudioEnabled = enabled
+        updateAudioCaptureState()
+    }
+
+    fun isAudioNegotiated(): Boolean =
+        localAudioEnabled && remoteAudioEnabled && ((negotiatedCaps and W2wProtocol.CAP_AUDIO) != 0)
+
+    private fun updateAudioCaptureState() {
+        val shouldStream = isAudioNegotiated() && isRemoteInputAuthorized()
+        ScreenCaptureService.setAudioCaptureEnabled(shouldStream)
+        if (_status.value.audioStreaming != shouldStream) {
+            _status.value = _status.value.copy(audioStreaming = shouldStream)
+        }
+    }
+
     fun isRemoteInputAuthorized(): Boolean =
         remoteInputAuthorized.get() && _status.value.state == HostState.SHARING
 
@@ -142,91 +173,13 @@ object HostSessionController {
         if (_status.value.state != HostState.IDLE) {
             return _status.value.listenPort
         }
-        val listener = P2pTransport.openHostListener(preferredPort)
-        serverSocket = listener
-        val port = listener.localPort
-        AppLogger.i("HostSession", "Host listener started on port $port")
+        val port = tcpAcceptor.start(preferredPort)
         _status.value = HostStatusSnapshot(
             state = HostState.LISTENING,
             listenPort = port,
             statusMessage = s(R.string.host_status_listening, port)
         )
-
-        acceptJob = scope.launch {
-            while (isActive && !listener.isClosed) {
-                val clientSocket = try {
-                    listener.accept()
-                } catch (e: IOException) {
-                    if (!isActive || listener.isClosed) break
-                    AppLogger.w("HostSession", "Transient accept() IOException: ${e.message}")
-                    delay(150L)
-                    continue
-                } catch (t: Throwable) {
-                    if (!isActive || listener.isClosed) break
-                    AppLogger.w("HostSession", "Transient accept() error: ${t.message}")
-                    delay(150L)
-                    continue
-                }
-
-                // Pre-validate w2w magic ("WK" or "W2") before checking/touching activeSession
-                // so desktop Auto WebRTC / port probes never poison or race an active session.
-                scope.launch {
-                    probeAndAttachIncomingSocket(clientSocket)
-                }
-            }
-        }
         return port
-    }
-
-    private fun probeAndAttachIncomingSocket(clientSocket: Socket) {
-        P2pTransport.tuneLowLatencySocket(clientSocket)
-        val remoteAddr = clientSocket.remoteSocketAddress?.toString()?.removePrefix("/") ?: "unknown"
-        val magic = ByteArray(2)
-        val isValidW2w = runCatching {
-            clientSocket.soTimeout = MAGIC_PROBE_TIMEOUT_MS
-            val rawIn = clientSocket.getInputStream()
-            var offset = 0
-            while (offset < 2) {
-                val read = rawIn.read(magic, offset, 2 - offset)
-                if (read <= 0) return@runCatching false
-                offset += read
-            }
-            clientSocket.soTimeout = 0
-            val isCtrl = magic[0] == W2wProtocol.CONTROL_STREAM_MAGIC[0] &&
-                magic[1] == W2wProtocol.CONTROL_STREAM_MAGIC[1]
-            val isMedia = magic[0] == W2wProtocol.MEDIA_MAGIC[0] &&
-                magic[1] == W2wProtocol.MEDIA_MAGIC[1]
-            isCtrl || isMedia
-        }.getOrDefault(false)
-
-        if (!isValidW2w) {
-            AppLogger.i("HostSession", "Ignored non-w2w probe socket from $remoteAddr")
-            runCatching { clientSocket.close() }
-            return
-        }
-
-        val attached = synchronized(sessionAttachLock) {
-            val existing = activeSession
-            if (existing != null && !existing.isClosed) {
-                false
-            } else {
-                val lowerRemote = remoteAddr.lowercase()
-                val kind = when {
-                    lowerRemote.startsWith("100.") || lowerRemote.contains("fd7a:115c:a1e0:") -> ChannelKind.OVERLAY
-                    remoteAddr.count { it == ':' } >= 2 -> ChannelKind.IPV6
-                    else -> ChannelKind.LAN
-                }
-                AppLogger.i("HostSession", "Accepted validated TCP connection from $remoteAddr [${kind.wireName}]")
-                val session = P2pSession(clientSocket, remoteAddr, kind, prefetchedMagic = magic)
-                attachIncomingSessionLocked(session)
-                true
-            }
-        }
-
-        if (!attached) {
-            AppLogger.w("HostSession", "Rejected concurrent validated socket from $remoteAddr while session active")
-            runCatching { clientSocket.close() }
-        }
     }
 
     private fun attachIncomingSessionLocked(session: P2pSession) {
@@ -234,12 +187,13 @@ object HostSessionController {
         closeUdpTransport()
         remoteInputAuthorized.set(false)
         negotiatedCaps = 0
+        remoteAudioEnabled = true
         framesSentCounter.set(0L)
         lastFramesUiUpdateMs.set(0L)
         sessionJobs = session.startLoops(
             scope = scope,
             onControl = { msg -> handleIncomingControl(session, msg) },
-            onMediaFrame = { /* Host does not receive remote video frames */ },
+            onMediaFrame = { /* Host does not consume remote video frames */ },
             onRttUpdated = { rtt ->
                 if (activeUdp?.isActiveAndVerified != true) {
                     _status.value = _status.value.copy(rttMs = rtt)
@@ -261,7 +215,6 @@ object HostSessionController {
                 RemoteInputAccessibilityService.cancelActiveGesture()
                 negotiatedCaps = message.caps and W2wProtocol.LOCAL_CAPABILITIES
 
-                // Immediately send Ping(seq=0) so desktop liveness probe succeeds in 1-3ms
                 scope.launch(Dispatchers.IO) {
                     session.sendControl(ControlMessage.Ping(seq = 0L, sentMs = System.currentTimeMillis()))
                 }
@@ -301,12 +254,12 @@ object HostSessionController {
 
             is ControlMessage.GamingModeConfig -> {
                 if (isRemoteInputAuthorized()) {
-                    val selectedCodec = if (message.preferredCodec == W2wProtocol.VideoCodec.HEVC &&
-                        VideoDecoderRenderer.isHardwareHevcEncodeSupported()
+                    val selectedCodec = if (message.preferredCodec == VideoCodec.HEVC &&
+                        HardwareCodecCatalog.isHardwareHevcEncodeSupported()
                     ) {
-                        W2wProtocol.VideoCodec.HEVC
+                        VideoCodec.HEVC
                     } else {
-                        W2wProtocol.VideoCodec.H264
+                        VideoCodec.H264
                     }
                     AppLogger.i(
                         "HostSession",
@@ -324,6 +277,17 @@ object HostSessionController {
                 }
             }
 
+            is ControlMessage.AudioConfig -> {
+                if (isRemoteInputAuthorized()) {
+                    remoteAudioEnabled = message.enabled
+                    AppLogger.i(
+                        "HostSession",
+                        "Peer AudioConfig: enabled=${message.enabled}, codec=${message.codec.wireName}, rate=${message.sampleRateHz}Hz ch=${message.channels}"
+                    )
+                    updateAudioCaptureState()
+                }
+            }
+
             is ControlMessage.PointerEvent -> {
                 if (isRemoteInputAuthorized()) {
                     RemoteInputAccessibilityService.dispatchPointerEvent(message)
@@ -338,7 +302,7 @@ object HostSessionController {
 
             is ControlMessage.KeyEvent -> {
                 if (isRemoteInputAuthorized() && message.pressed && (message.keyCode == 27 || message.keyCode == 4)) {
-                    RemoteInputAccessibilityService.dispatchNavAction(W2wProtocol.NavActionType.BACK)
+                    RemoteInputAccessibilityService.dispatchNavAction(NavActionType.BACK)
                 }
             }
 
@@ -360,127 +324,57 @@ object HostSessionController {
         session: P2pSession,
         offer: ControlMessage.GamingChannelOffer
     ) {
-        val peerHost = session.remoteInetAddress
-        val sasCode = _status.value.activeSasCode ?: "0000"
-        if (peerHost == null || offer.udpPort !in 1..65535 || offer.pubkeySec1B64.isBlank()) {
-            scope.launch(Dispatchers.IO) {
-                session.sendControl(
-                    ControlMessage.GamingChannelAccept(
-                        udpPort = 0,
-                        pubkeySec1B64 = "",
-                        selectedCodec = W2wProtocol.VideoCodec.H264,
-                        acceptedFps = 60,
-                        accepted = false
-                    )
-                )
-            }
-            return
-        }
-
-        val selectedCodec = if (offer.preferredCodec == W2wProtocol.VideoCodec.HEVC &&
-            VideoDecoderRenderer.isHardwareHevcEncodeSupported()
-        ) {
-            W2wProtocol.VideoCodec.HEVC
-        } else {
-            W2wProtocol.VideoCodec.H264
-        }
-        val localCaps = appContext?.let { ScreenCaptureService.queryLocalDisplayCapabilities(it) }
-        val acceptedFps = minOf(offer.targetFps.coerceIn(30, 240), localCaps?.maxRefreshHz ?: 120)
-
+        val localCaps = appContext?.let { DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(it) }
         closeUdpTransport()
-        val udp = runCatching { GamingUdpTransport(isHost = true) }.getOrElse { err ->
-            AppLogger.w("HostSession", "Failed to bind Gaming UDP socket: ${err.message}")
-            scope.launch(Dispatchers.IO) {
-                session.sendControl(
-                    ControlMessage.GamingChannelAccept(
-                        udpPort = 0,
-                        pubkeySec1B64 = "",
-                        selectedCodec = selectedCodec,
-                        acceptedFps = acceptedFps,
-                        accepted = false
-                    )
-                )
-            }
-            return
-        }
-
-        val configured = runCatching {
-            udp.configurePeer(
-                peerHost = peerHost,
-                peerPort = offer.udpPort,
-                peerPubkeySec1B64 = offer.pubkeySec1B64,
-                sasCode = sasCode,
-                initialBitrateKbps = offer.targetBitrateKbps
-            )
-            true
-        }.getOrElse { err ->
-            AppLogger.w("HostSession", "Failed to derive Gaming UDP keys: ${err.message}")
-            udp.close()
-            false
-        }
-        if (!configured) {
-            scope.launch(Dispatchers.IO) {
-                session.sendControl(
-                    ControlMessage.GamingChannelAccept(
-                        udpPort = 0,
-                        pubkeySec1B64 = "",
-                        selectedCodec = selectedCodec,
-                        acceptedFps = acceptedFps,
-                        accepted = false
-                    )
-                )
-            }
-            return
-        }
-
-        udp.fecEnabled = offer.gamingMode || ((negotiatedCaps and W2wProtocol.CAP_FEC) != 0)
-        udp.startLoops(
-            scope = scope,
-            onBinaryInput = { evt -> handleIncomingBinaryInput(evt) },
-            onRttUpdatedMs = { rttMs ->
-                _status.value = _status.value.copy(rttMs = rttMs)
-            },
-            onKeyframeRequested = {
-                ScreenCaptureService.requestKeyFrameNow(appContext)
-            },
-            onBitrateRecommendationBps = { bps ->
-                ScreenCaptureService.updateLiveBitrateBps(bps)
-            }
+        val result = GamingChannelNegotiator.acceptOffer(
+            isHost = true,
+            peerHost = session.remoteInetAddress,
+            offer = offer,
+            sasCode = _status.value.activeSasCode ?: "0000",
+            localMaxRefreshHz = localCaps?.maxRefreshHz ?: 120,
+            supportsHevc = HardwareCodecCatalog.isHardwareHevcEncodeSupported(),
+            fecEnabled = offer.gamingMode || ((negotiatedCaps and W2wProtocol.CAP_FEC) != 0)
         )
-        activeUdp = udp
+        if (result == null) {
+            scope.launch(Dispatchers.IO) {
+                session.sendControl(GamingChannelNegotiator.buildDeclinedAccept())
+            }
+            return
+        }
 
+        val udp = result.transport
+        activeUdp = udp
         _status.value = _status.value.copy(gamingMode = offer.gamingMode)
         ScreenCaptureService.updateGamingConfig(
             enabled = offer.gamingMode,
-            targetFps = acceptedFps,
+            targetFps = result.acceptedFps,
             targetBitrateKbps = offer.targetBitrateKbps,
-            preferredCodec = selectedCodec
+            preferredCodec = result.selectedCodec
+        )
+
+        udpProbeJob = GamingChannelNegotiator.startAndProbe(
+            scope = scope,
+            udp = udp,
+            onBinaryInput = { evt -> handleIncomingBinaryInput(evt) },
+            onRttUpdatedMs = { rttMs -> _status.value = _status.value.copy(rttMs = rttMs) },
+            onKeyframeRequested = { ScreenCaptureService.requestKeyFrameNow(appContext) },
+            onBitrateRecommendationBps = { bps -> ScreenCaptureService.updateLiveBitrateBps(bps) },
+            onProbeFinished = { reachable ->
+                if (activeUdp === udp) {
+                    if (reachable) {
+                        AppLogger.i("HostSession", "Gaming UDP channel verified; switching media output to W2U")
+                        _status.value = _status.value.copy(udpActive = true)
+                        ScreenCaptureService.requestKeyFrameNow(appContext)
+                    } else {
+                        AppLogger.w("HostSession", "Gaming UDP probe timed out (250ms); staying on TCP DirectStream")
+                        closeUdpTransport()
+                    }
+                }
+            }
         )
 
         scope.launch(Dispatchers.IO) {
-            session.sendControl(
-                ControlMessage.GamingChannelAccept(
-                    udpPort = udp.localPort,
-                    pubkeySec1B64 = udp.localKeyPair.pubkeySec1B64,
-                    selectedCodec = selectedCodec,
-                    acceptedFps = acceptedFps,
-                    accepted = true
-                )
-            )
-        }
-
-        udpProbeJob = scope.launch(Dispatchers.IO) {
-            val reachable = udp.probeReachability(timeoutMs = 250L)
-            if (activeUdp === udp) {
-                if (reachable) {
-                    AppLogger.i("HostSession", "Gaming UDP channel verified; switching media output to W2U")
-                    _status.value = _status.value.copy(udpActive = true)
-                    ScreenCaptureService.requestKeyFrameNow(appContext)
-                } else {
-                    AppLogger.w("HostSession", "Gaming UDP probe timed out (250ms); staying on TCP DirectStream")
-                    closeUdpTransport()
-                }
-            }
+            session.sendControl(result.acceptMessage)
         }
     }
 
@@ -489,10 +383,10 @@ object HostSessionController {
         when (evt) {
             is GamingUdpProtocol.BinaryInputEvent.MouseAbs -> {
                 val action = when (evt.action) {
-                    1 -> W2wProtocol.PointerAction.DOWN
-                    2 -> W2wProtocol.PointerAction.UP
-                    3 -> W2wProtocol.PointerAction.SCROLL
-                    else -> W2wProtocol.PointerAction.MOVE
+                    1 -> PointerAction.DOWN
+                    2 -> PointerAction.UP
+                    3 -> PointerAction.SCROLL
+                    else -> PointerAction.MOVE
                 }
                 RemoteInputAccessibilityService.dispatchPointerEvent(
                     ControlMessage.PointerEvent(
@@ -507,7 +401,7 @@ object HostSessionController {
 
             is GamingUdpProtocol.BinaryInputEvent.KeyScan -> {
                 if (evt.pressed && evt.hidUsage == 0x29) {
-                    RemoteInputAccessibilityService.dispatchNavAction(W2wProtocol.NavActionType.BACK)
+                    RemoteInputAccessibilityService.dispatchNavAction(NavActionType.BACK)
                 }
             }
 
@@ -534,8 +428,10 @@ object HostSessionController {
                     framesSent = 0L,
                     udpActive = false,
                     gamingMode = false,
+                    audioStreaming = isAudioNegotiated(),
                     statusMessage = s(R.string.host_status_sharing, pending.controllerName, pending.sasCode)
                 )
+                updateAudioCaptureState()
                 scope.launch(Dispatchers.IO) {
                     val sent = session.sendControl(
                         ControlMessage.AuthDecision(
@@ -548,8 +444,7 @@ object HostSessionController {
                         stopActiveSessionOnly(s(R.string.host_status_auth_send_failed))
                     } else if (sent && activeSession === session) {
                         appContext?.let { ctx ->
-                            val capsMsg = ScreenCaptureService.queryLocalDisplayCapabilities(ctx)
-                            session.sendControl(capsMsg)
+                            session.sendControl(DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(ctx))
                         }
                     }
                 }
@@ -647,6 +542,20 @@ object HostSessionController {
         return sent
     }
 
+    /**
+     * Routes outgoing real-time [AudioFrame] over encrypted `W2U` UDP (`0x07`) when active,
+     * falling back transparently to TCP `"WA"` DirectStream otherwise.
+     */
+    fun publishAudioFrame(frame: AudioFrame): Boolean {
+        if (!isRemoteInputAuthorized() || !isAudioNegotiated()) return false
+        val udp = activeUdp
+        return if (udp != null && udp.isActiveAndVerified) {
+            udp.sendAudioFrame(frame)
+        } else {
+            activeSession?.sendAudioFrame(frame) ?: false
+        }
+    }
+
     private fun closeUdpTransport() {
         udpProbeJob?.cancel()
         udpProbeJob = null
@@ -675,10 +584,7 @@ object HostSessionController {
         sessionJobs?.first?.cancel()
         sessionJobs?.second?.cancel()
         sessionJobs = null
-        acceptJob?.cancel()
-        acceptJob = null
-        val listenerToClose = serverSocket
-        serverSocket = null
+        tcpAcceptor.stop()
         _status.value = HostStatusSnapshot(
             state = HostState.IDLE,
             listenPort = 0,
@@ -687,7 +593,6 @@ object HostSessionController {
         scope.launch(Dispatchers.IO) {
             sessionToClose?.sendControl(ControlMessage.Disconnect("host_stopped"))
             sessionToClose?.close()
-            runCatching { listenerToClose?.close() }
         }
     }
 
@@ -710,7 +615,7 @@ object HostSessionController {
                 sessionToClose.close()
             }
         }
-        val port = serverSocket?.takeIf { !it.isClosed }?.localPort ?: 0
+        val port = tcpAcceptor.localPort
         if (port > 0) {
             _status.value = HostStatusSnapshot(
                 state = HostState.LISTENING,

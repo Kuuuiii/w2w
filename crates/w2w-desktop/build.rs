@@ -28,7 +28,10 @@ fn main() {
         ];
 
         for cxx in candidates.into_iter().flatten() {
-            if let Ok(output) = Command::new(&cxx).arg("-print-file-name=libstdc++.a").output() {
+            if let Ok(output) = Command::new(&cxx)
+                .arg("-print-file-name=libstdc++.a")
+                .output()
+            {
                 if output.status.success() {
                     let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     let src = PathBuf::from(&raw);

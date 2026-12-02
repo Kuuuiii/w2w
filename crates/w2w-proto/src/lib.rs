@@ -1,5 +1,6 @@
 //! `w2w-proto`: 100% pure-Rust shared protocol definitions for Windows, macOS, Linux, and Android.
 
+pub mod audio;
 pub mod control;
 pub mod diagnostics;
 pub mod error;
@@ -8,8 +9,14 @@ pub mod media;
 pub mod signal;
 pub mod types;
 
+pub use audio::{
+    ima_adpcm_encoded_len, AudioCodec, AudioFrame, AudioFrameHeader, ImaAdpcmDecoder,
+    ImaAdpcmEncoder, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC, DEFAULT_AUDIO_CHANNELS,
+    DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE, IMA_INDEX_TABLE, IMA_STEP_TABLE,
+    MAX_AUDIO_FRAME_PAYLOAD,
+};
 pub use control::{
-    AndroidNavButton, ControlMessage, PointerAction, CAP_BINARY_INPUT, CAP_CODEC_HEVC,
+    AndroidNavButton, ControlMessage, PointerAction, CAP_AUDIO, CAP_BINARY_INPUT, CAP_CODEC_HEVC,
     CAP_DISPLAY_INFO, CAP_FEC, CAP_GAMING_240HZ, CAP_HDR10, CAP_INTRA_REFRESH,
     CAP_KEYFRAME_REQUEST, CAP_LOW_LATENCY, CAP_UDP_MEDIA, LOCAL_CAPABILITIES,
 };
@@ -102,16 +109,8 @@ mod tests {
     #[test]
     fn media_frame_chunk_and_reassemble_out_of_order() {
         let payload: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
-        let frame = MediaFrame::new(
-            VideoCodec::Jpeg,
-            false,
-            1280,
-            720,
-            42,
-            999_001,
-            payload,
-        )
-        .unwrap();
+        let frame =
+            MediaFrame::new(VideoCodec::Jpeg, false, 1280, 720, 42, 999_001, payload).unwrap();
 
         let mut chunks = frame.to_chunks(12_000).unwrap();
         assert!(chunks.len() > 3);
@@ -213,6 +212,7 @@ mod tests {
                 | CAP_CODEC_HEVC
                 | CAP_INTRA_REFRESH
                 | CAP_HDR10
+                | CAP_AUDIO
         );
     }
 
@@ -243,7 +243,8 @@ mod tests {
         );
 
         // Omitted optional content rect fields default to (0.0, 0.0, 1.0, 1.0)
-        let minimal_info = br#"{"type":"display_info","width":1920,"height":1080,"rotation_deg":0}"#;
+        let minimal_info =
+            br#"{"type":"display_info","width":1920,"height":1080,"rotation_deg":0}"#;
         assert_eq!(
             ControlMessage::from_json_tolerant(minimal_info).unwrap(),
             Some(ControlMessage::DisplayInfo {
@@ -369,6 +370,20 @@ mod tests {
                 target_bitrate_kbps: 0,
                 preferred_codec: VideoCodec::H264,
             },
+            ControlMessage::AudioConfig {
+                enabled: true,
+                sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE,
+                channels: DEFAULT_AUDIO_CHANNELS,
+                codec: AudioCodec::Adpcm,
+                frame_duration_ms: 10,
+            },
+            ControlMessage::AudioConfig {
+                enabled: false,
+                sample_rate_hz: 0,
+                channels: 0,
+                codec: AudioCodec::Adpcm,
+                frame_duration_ms: 0,
+            },
         ];
 
         for msg in msgs {
@@ -379,6 +394,24 @@ mod tests {
                 Some(msg)
             );
         }
+
+        // Reject invalid enabled AudioConfig (channels = 3)
+        let bad_audio = ControlMessage::AudioConfig {
+            enabled: true,
+            sample_rate_hz: 48_000,
+            channels: 3,
+            codec: AudioCodec::Adpcm,
+            frame_duration_ms: 10,
+        };
+        assert!(bad_audio.to_json_bytes().is_err());
+
+        // UdpPacketType::AudioData wire roundtrip
+        assert_eq!(UdpPacketType::AudioData.as_u8(), 0x07);
+        assert_eq!(
+            UdpPacketType::try_from(0x07).unwrap(),
+            UdpPacketType::AudioData
+        );
+        assert!(UdpPacketType::try_from(0x08).is_err());
 
         // Reject invalid zero port on offer
         let bad_offer = ControlMessage::GamingChannelOffer {

@@ -3,6 +3,18 @@ package com.w2w.app
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.OverlayScanner
 import com.w2w.app.network.ScannedInterface
+import com.w2w.app.protocol.AudioCodec
+import com.w2w.app.protocol.CompactSignal
+import com.w2w.app.protocol.ControlMessage
+import com.w2w.app.protocol.DiagnosticSeverity
+import com.w2w.app.protocol.IceCandidateInfo
+import com.w2w.app.protocol.LanBeacon
+import com.w2w.app.protocol.MediaFrame
+import com.w2w.app.protocol.MediaFrameHeader
+import com.w2w.app.protocol.NavActionType
+import com.w2w.app.protocol.PointerAction
+import com.w2w.app.protocol.SdpMin
+import com.w2w.app.protocol.VideoCodec
 import com.w2w.app.protocol.W2wNative
 import com.w2w.app.protocol.W2wProtocol
 import org.junit.Assert.assertArrayEquals
@@ -22,7 +34,7 @@ class W2wProtocolTest {
 
     @Test
     fun lanBeacon_roundTripAndListenPortCompat() {
-        val original = W2wProtocol.LanBeacon(
+        val original = LanBeacon(
             v = 1,
             deviceId = "dev-android-01",
             deviceName = "Pixel 9",
@@ -33,12 +45,11 @@ class W2wProtocolTest {
             pubkeyFp = "abcdef0123456789"
         )
         val json = original.toJsonString()
-        val parsed = W2wProtocol.LanBeacon.fromJsonString(json)
+        val parsed = LanBeacon.fromJsonString(json)
         assertEquals(original, parsed)
 
-        // 验证兼容仅携带 listen_port 的跨端信标
         val legacyJson = """{"v":1,"device_id":"win-1","device_name":"Workstation","platform":"windows","listen_port":49000,"host_ready":true,"overlay_ips":["100.64.0.9"]}"""
-        val legacy = W2wProtocol.LanBeacon.fromJsonString(legacyJson)
+        val legacy = LanBeacon.fromJsonString(legacyJson)
         assertEquals("win-1", legacy.deviceId)
         assertEquals("windows", legacy.platform)
         assertEquals(49000, legacy.signalPort)
@@ -47,19 +58,19 @@ class W2wProtocolTest {
 
     @Test
     fun offlineCode_roundTripRustSdpAndZlibFallback() {
-        val signal = W2wProtocol.CompactSignal(
+        val signal = CompactSignal(
             role = "offer",
             sessionId = "sess9988",
             deviceName = "Galaxy S25",
             platform = W2wProtocol.PLATFORM_ANDROID,
             sasNonce = "4291",
-            sdpMin = W2wProtocol.SdpMin(
+            sdpMin = SdpMin(
                 iceUfrag = "ufrag1",
                 icePwd = "pwd1234567890",
                 dtlsFingerprint = "sha256:deadbeef",
                 candidates = listOf(
-                    W2wProtocol.IceCandidateInfo("100.100.1.5", 47821, "overlay", "tcp"),
-                    W2wProtocol.IceCandidateInfo("192.168.1.20", 47821, "lan", "tcp")
+                    IceCandidateInfo("100.100.1.5", 47821, "overlay", "tcp"),
+                    IceCandidateInfo("192.168.1.20", 47821, "lan", "tcp")
                 )
             )
         )
@@ -71,7 +82,6 @@ class W2wProtocolTest {
         assertEquals(signal.sessionId, decoded.sessionId)
         assertEquals(signal.sdpMin, decoded.sdpMin)
 
-        // 验证直接解析 Rust w2w-proto 输出的 CompactSignal (sdp_or_offer 为标准 SDP)
         val rustSdp = """
             v=0
             a=ice-ufrag:rustufrag
@@ -80,13 +90,13 @@ class W2wProtocolTest {
             a=candidate:1 1 udp 2122260223 100.90.1.10 51234 typ host
             a=candidate:2 1 udp 2122194687 192.168.50.8 51234 typ host
         """.trimIndent()
-        val rustSignal = W2wProtocol.CompactSignal(
+        val rustSignal = CompactSignal(
             role = "offer",
             sessionId = "rust-sess",
             deviceName = "WinPC",
             platform = "windows",
             sasNonce = "nonceA",
-            sdpMin = W2wProtocol.SdpMin("", "", "", emptyList()),
+            sdpMin = SdpMin("", "", "", emptyList()),
             rawSdpOrOffer = rustSdp
         )
         val rustCode = W2wProtocol.encodeOfflineCode(rustSignal)
@@ -97,7 +107,7 @@ class W2wProtocolTest {
         assertEquals("100.90.1.10", decodedRust.sdpMin.candidates[0].ip)
         assertEquals(51234, decodedRust.sdpMin.candidates[0].port)
 
-        // 验证兼容 zlib-wrapped deflate（nowrap = false）
+        // Verify zlib-wrapped deflate fallback (nowrap = false)
         val rawBytes = signal.toJsonString().toByteArray(StandardCharsets.UTF_8)
         val zlibDeflater = Deflater(Deflater.DEFAULT_COMPRESSION, false)
         zlibDeflater.setInput(rawBytes)
@@ -117,7 +127,7 @@ class W2wProtocolTest {
     @Test
     fun mediaFrameHeader_exactBigEndian24Bytes() {
         val payload = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E)
-        val header = W2wProtocol.MediaFrameHeader(
+        val header = MediaFrameHeader(
             codec = W2wProtocol.CODEC_H264,
             flags = W2wProtocol.FLAG_KEYFRAME,
             width = 1920,
@@ -126,7 +136,7 @@ class W2wProtocolTest {
             timestampMs = 0x0000018E12345678L,
             payloadLen = payload.size
         )
-        val frame = W2wProtocol.MediaFrame(header, payload)
+        val frame = MediaFrame(header, payload)
         val encoded = frame.encode()
 
         assertEquals(24 + payload.size, encoded.size)
@@ -141,7 +151,7 @@ class W2wProtocolTest {
         assertArrayEquals(byteArrayOf(0x01, 0x02, 0x03, 0x04), encoded.copyOfRange(8, 12))
         assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x08), encoded.copyOfRange(20, 24))
 
-        val decoded = W2wProtocol.MediaFrame.decode(encoded)
+        val decoded = MediaFrame.decode(encoded)
         assertEquals(frame, decoded)
         assertTrue(decoded.header.isKeyframe)
         assertEquals(0, decoded.header.rotationDeg)
@@ -151,7 +161,7 @@ class W2wProtocolTest {
     fun mediaFrameHeader_rotationBitsPreserveKeyframeFlag() {
         for (deg in listOf(0, 90, 180, 270)) {
             val keyFlags = W2wProtocol.flagsWithRotation(keyframe = true, rotationDeg = deg, gamingMode = true)
-            val keyHeader = W2wProtocol.MediaFrameHeader(
+            val keyHeader = MediaFrameHeader(
                 codec = W2wProtocol.CODEC_HEVC,
                 flags = keyFlags,
                 width = 1280,
@@ -160,18 +170,18 @@ class W2wProtocolTest {
                 timestampMs = 100L,
                 payloadLen = 4
             )
-            val decodedKey = W2wProtocol.MediaFrameHeader.decode(keyHeader.encode(), 0)
+            val decodedKey = MediaFrameHeader.decode(keyHeader.encode(), 0)
             assertTrue(decodedKey.isKeyframe)
             assertTrue(decodedKey.isGamingMode)
-            assertEquals(W2wProtocol.VideoCodec.HEVC, decodedKey.videoCodec)
+            assertEquals(VideoCodec.HEVC, decodedKey.videoCodec)
             assertEquals(deg, decodedKey.rotationDeg)
 
             val deltaFlags = W2wProtocol.flagsWithRotation(keyframe = false, rotationDeg = deg, gamingMode = false)
             val deltaHeader = keyHeader.copy(codec = W2wProtocol.CODEC_H264, flags = deltaFlags)
-            val decodedDelta = W2wProtocol.MediaFrameHeader.decode(deltaHeader.encode(), 0)
+            val decodedDelta = MediaFrameHeader.decode(deltaHeader.encode(), 0)
             assertFalse(decodedDelta.isKeyframe)
             assertFalse(decodedDelta.isGamingMode)
-            assertEquals(W2wProtocol.VideoCodec.H264, decodedDelta.videoCodec)
+            assertEquals(VideoCodec.H264, decodedDelta.videoCodec)
             assertEquals(deg, decodedDelta.rotationDeg)
         }
     }
@@ -188,82 +198,95 @@ class W2wProtocolTest {
         assertEquals(128, W2wProtocol.CAP_CODEC_HEVC)
         assertEquals(256, W2wProtocol.CAP_INTRA_REFRESH)
         assertEquals(512, W2wProtocol.CAP_HDR10)
-        assertEquals(0xFF, W2wProtocol.LOCAL_CAPABILITIES)
-        assertEquals(4, W2wProtocol.VideoCodec.HEVC.code)
-        assertEquals(5, W2wProtocol.VideoCodec.AV1.code)
+        assertEquals(1024, W2wProtocol.CAP_AUDIO)
+        assertEquals(0xFF or W2wProtocol.CAP_AUDIO, W2wProtocol.LOCAL_CAPABILITIES)
+        assertEquals(4, VideoCodec.HEVC.code)
+        assertEquals(5, VideoCodec.AV1.code)
         assertEquals(0x08, W2wProtocol.FRAME_FLAG_GAMING_MODE)
 
         val messages = listOf(
-            W2wProtocol.ControlMessage.AuthRequest("MacBook Pro", "macos", "7392", caps = W2wProtocol.LOCAL_CAPABILITIES),
-            W2wProtocol.ControlMessage.AuthDecision(true, null, caps = W2wProtocol.LOCAL_CAPABILITIES),
-            W2wProtocol.ControlMessage.AuthDecision(false, "user_rejected", caps = 0),
-            W2wProtocol.ControlMessage.PointerEvent(W2wProtocol.PointerAction.DOWN, 0.25f, 0.75f, W2wProtocol.BUTTON_LEFT, 0f),
-            W2wProtocol.ControlMessage.PointerEvent(W2wProtocol.PointerAction.SCROLL, 0.5f, 0.5f, W2wProtocol.BUTTON_LEFT, -2.5f),
-            W2wProtocol.ControlMessage.KeyEvent(65, true, W2wProtocol.MOD_CTRL),
-            W2wProtocol.ControlMessage.AndroidNavAction(W2wProtocol.NavActionType.RECENTS),
-            W2wProtocol.ControlMessage.Ping(42L, 1700000001234L),
-            W2wProtocol.ControlMessage.Pong(42L, 1700000001234L),
-            W2wProtocol.ControlMessage.Disconnect("normal"),
-            W2wProtocol.ControlMessage.FrameAck(99L, 1700000009999L),
-            W2wProtocol.ControlMessage.RequestKeyframe,
-            W2wProtocol.ControlMessage.DisplayInfo(1080, 2400, 90, 0.05f, 0.1f, 0.95f, 0.9f),
-            W2wProtocol.ControlMessage.DisplayCapabilities(1264, 2780, 144, supportsHevc = true, supportsHdr10 = true),
-            W2wProtocol.ControlMessage.GamingChannelOffer(51234, "BAECAwQ=", W2wProtocol.VideoCodec.HEVC, 144, 20000, true),
-            W2wProtocol.ControlMessage.GamingChannelAccept(51235, "BAUGBwg=", W2wProtocol.VideoCodec.HEVC, 144, true),
-            W2wProtocol.ControlMessage.GamingModeConfig(true, 165, 25000, W2wProtocol.VideoCodec.HEVC)
+            ControlMessage.AuthRequest("MacBook Pro", "macos", "7392", caps = W2wProtocol.LOCAL_CAPABILITIES),
+            ControlMessage.AuthDecision(true, null, caps = W2wProtocol.LOCAL_CAPABILITIES),
+            ControlMessage.AuthDecision(false, "user_rejected", caps = 0),
+            ControlMessage.PointerEvent(PointerAction.DOWN, 0.25f, 0.75f, W2wProtocol.BUTTON_LEFT, 0f),
+            ControlMessage.PointerEvent(PointerAction.SCROLL, 0.5f, 0.5f, W2wProtocol.BUTTON_LEFT, -2.5f),
+            ControlMessage.KeyEvent(65, true, W2wProtocol.MOD_CTRL),
+            ControlMessage.AndroidNavAction(NavActionType.RECENTS),
+            ControlMessage.Ping(42L, 1700000001234L),
+            ControlMessage.Pong(42L, 1700000001234L),
+            ControlMessage.Disconnect("normal"),
+            ControlMessage.FrameAck(99L, 1700000009999L),
+            ControlMessage.RequestKeyframe,
+            ControlMessage.DisplayInfo(1080, 2400, 90, 0.05f, 0.1f, 0.95f, 0.9f),
+            ControlMessage.DisplayCapabilities(1264, 2780, 144, supportsHevc = true, supportsHdr10 = true),
+            ControlMessage.GamingChannelOffer(51234, "BAECAwQ=", VideoCodec.HEVC, 144, 20000, true),
+            ControlMessage.GamingChannelAccept(51235, "BAUGBwg=", VideoCodec.HEVC, 144, true),
+            ControlMessage.GamingModeConfig(true, 165, 25000, VideoCodec.HEVC),
+            ControlMessage.AudioConfig(true, 48000, 2, AudioCodec.ADPCM, 10),
+            ControlMessage.AudioConfig(false, 44100, 1, AudioCodec.PCM16, 20),
+            ControlMessage.AudioConfig(true, 48000, 2, AudioCodec.OPUS, 10)
         )
 
         for (msg in messages) {
             val encoded = msg.toJsonString()
-            val decoded = W2wProtocol.ControlMessage.fromJsonString(encoded)
+            val decoded = ControlMessage.fromJsonString(encoded)
             assertEquals(msg, decoded)
         }
 
-        // Verify Rust serde default enum wire names ("Hevc", "H264", "Av1")
-        val offerJson = W2wProtocol.ControlMessage.GamingChannelOffer(
-            50000, "BAAA", W2wProtocol.VideoCodec.HEVC, 144, 18000, true
+        // Verify exact Rust serde wire field names for AudioConfig
+        val audioJson = ControlMessage.AudioConfig(
+            enabled = true,
+            sampleRateHz = 48000,
+            channels = 2,
+            codec = AudioCodec.ADPCM,
+            frameDurationMs = 10
+        ).toJsonString()
+        assertTrue(audioJson.contains("\"type\":\"audio_config\""))
+        assertTrue(audioJson.contains("\"sample_rate_hz\":48000"))
+        assertTrue(audioJson.contains("\"channels\":2"))
+        assertTrue(audioJson.contains("\"codec\":\"Adpcm\""))
+        assertTrue(audioJson.contains("\"frame_duration_ms\":10"))
+
+        val offerJson = ControlMessage.GamingChannelOffer(
+            50000, "BAAA", VideoCodec.HEVC, 144, 18000, true
         ).toJsonString()
         assertTrue(offerJson.contains("\"type\":\"gaming_channel_offer\""))
         assertTrue(offerJson.contains("\"preferred_codec\":\"Hevc\""))
         assertTrue(offerJson.contains("\"target_bitrate_kbps\":18000"))
 
-        val acceptJson = W2wProtocol.ControlMessage.GamingChannelAccept(
-            50001, "BAAA", W2wProtocol.VideoCodec.H264, 120, true
+        val acceptJson = ControlMessage.GamingChannelAccept(
+            50001, "BAAA", VideoCodec.H264, 120, true
         ).toJsonString()
         assertTrue(acceptJson.contains("\"type\":\"gaming_channel_accept\""))
         assertTrue(acceptJson.contains("\"selected_codec\":\"H264\""))
 
-        val configJson = W2wProtocol.ControlMessage.GamingModeConfig(
-            true, 240, 30000, W2wProtocol.VideoCodec.AV1
+        val configJson = ControlMessage.GamingModeConfig(
+            true, 240, 30000, VideoCodec.AV1
         ).toJsonString()
         assertTrue(configJson.contains("\"type\":\"gaming_mode_config\""))
         assertTrue(configJson.contains("\"preferred_codec\":\"Av1\""))
 
-        // Legacy AuthRequest / AuthDecision without "caps" default to 0
-        val legacyAuthReq = W2wProtocol.ControlMessage.fromJsonString(
+        val legacyAuthReq = ControlMessage.fromJsonString(
             """{"type":"auth_request","controller_name":"WinPC","controller_platform":"windows","sas_code":"1234"}"""
-        ) as W2wProtocol.ControlMessage.AuthRequest
+        ) as ControlMessage.AuthRequest
         assertEquals(0, legacyAuthReq.caps)
 
-        val legacyAuthDec = W2wProtocol.ControlMessage.fromJsonString(
+        val legacyAuthDec = ControlMessage.fromJsonString(
             """{"type":"auth_decision","accepted":true}"""
-        ) as W2wProtocol.ControlMessage.AuthDecision
+        ) as ControlMessage.AuthDecision
         assertEquals(0, legacyAuthDec.caps)
 
-        // Unknown message type returns null gracefully instead of throwing
-        val unknown = W2wProtocol.ControlMessage.fromJsonString(
+        val unknown = ControlMessage.fromJsonString(
             """{"type":"future_v2_feature","foo":123}"""
         )
         assertNull(unknown)
 
-        // 校验 Pong 序列化字段名与 Rust w2w-proto::ControlMessage::Pong (echoed_ms) 字节一致
-        val pongJson = W2wProtocol.ControlMessage.Pong(7L, 123456L).toJsonString()
+        val pongJson = ControlMessage.Pong(7L, 123456L).toJsonString()
         assertTrue(pongJson.contains("\"echoed_ms\":123456"))
 
-        // 校验归一化坐标自动裁剪到 0..1
-        val clamped = W2wProtocol.ControlMessage.fromJsonString(
+        val clamped = ControlMessage.fromJsonString(
             """{"type":"pointer_event","action":"move","x_norm":1.8,"y_norm":-0.3,"button":0,"delta_y":0}"""
-        ) as W2wProtocol.ControlMessage.PointerEvent
+        ) as ControlMessage.PointerEvent
         assertEquals(1.0f, clamped.xNorm, 0.0001f)
         assertEquals(0.0f, clamped.yNorm, 0.0001f)
     }
@@ -276,6 +299,7 @@ class W2wProtocolTest {
         assertEquals(4, sasAb.length)
         assertTrue(sasAb.all(Char::isDigit))
         assertNotNull(W2wNative.backendLabel)
+        assertTrue(W2wNative.coreVersion().startsWith("kotlin-"))
     }
 
     @Test
@@ -293,7 +317,6 @@ class W2wProtocolTest {
         val tailscaleV6 = InetAddress.getByName("fd7a:115c:a1e0::7")
         assertEquals(ChannelKind.OVERLAY, OverlayScanner.classifyAddress("tun0", tailscaleV6, "fd7a:115c:a1e0::7"))
 
-        // 蜂窝且无 Overlay -> 返回通道警告诊断三元组
         val cellOnly = OverlayScanner.buildProfile(
             isWifi = false,
             isCellular = true,
@@ -301,10 +324,9 @@ class W2wProtocolTest {
             scanned = listOf(ScannedInterface("rmnet0", "10.12.34.56", ChannelKind.CELLULAR))
         )
         assertNotNull(cellOnly.yellowCardWarning)
-        assertEquals(W2wProtocol.DiagnosticSeverity.WARNING, cellOnly.yellowCardWarning?.severity)
+        assertEquals(DiagnosticSeverity.WARNING, cellOnly.yellowCardWarning?.severity)
         assertEquals(ChannelKind.CELLULAR, cellOnly.preferredChannel)
 
-        // 蜂窝但检测到 Overlay (tun0) -> 自动借道，无需警告
         val cellWithOverlay = OverlayScanner.buildProfile(
             isWifi = false,
             isCellular = true,

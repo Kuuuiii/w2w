@@ -14,12 +14,11 @@ pub fn diagnose_connection(
 
     let both_have_overlay = !local.overlay_ips.is_empty() && !remote.overlay_ips.is_empty();
     let both_have_ipv6 = local.has_global_ipv6 && remote.has_global_ipv6;
-    let android_cellular_no_overlay = (local.platform == Platform::Android
-        && local.is_cellular
-        && local.overlay_ips.is_empty())
-        || (remote.platform == Platform::Android
-            && remote.is_cellular
-            && remote.overlay_ips.is_empty());
+    let android_cellular_no_overlay =
+        (local.platform == Platform::Android && local.is_cellular && local.overlay_ips.is_empty())
+            || (remote.platform == Platform::Android
+                && remote.is_cellular
+                && remote.overlay_ips.is_empty());
 
     // 1. UDP completely blocked on either side
     if local.nat_type == NatType::UdpBlocked || remote.nat_type == NatType::UdpBlocked {

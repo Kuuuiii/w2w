@@ -87,7 +87,9 @@ pub fn parse_binding_response(
     expected_tx_id: [u8; 12],
 ) -> Result<SocketAddr, CoreError> {
     if packet.len() < 20 {
-        return Err(CoreError::Stun("response shorter than 20-byte header".into()));
+        return Err(CoreError::Stun(
+            "response shorter than 20-byte header".into(),
+        ));
     }
     let msg_type = u16::from_be_bytes([packet[0], packet[1]]);
     if msg_type != STUN_BINDING_SUCCESS {
@@ -125,10 +127,8 @@ pub fn parse_binding_response(
             ATTR_XOR_MAPPED_ADDRESS => {
                 return decode_xor_mapped_address(val, expected_tx_id);
             }
-            ATTR_MAPPED_ADDRESS => {
-                if mapped_fallback.is_none() {
-                    mapped_fallback = decode_mapped_address(val).ok();
-                }
+            ATTR_MAPPED_ADDRESS if mapped_fallback.is_none() => {
+                mapped_fallback = decode_mapped_address(val).ok();
             }
             _ => {}
         }
@@ -237,7 +237,9 @@ impl StunClient {
                 Err(e) => return Err(CoreError::Io(e)),
             }
         }
-        Err(CoreError::Stun("failed to receive valid STUN response".into()))
+        Err(CoreError::Stun(
+            "failed to receive valid STUN response".into(),
+        ))
     }
 
     /// Resolve a `host:port` string to the first matching IPv4 or IPv6 [`SocketAddr`].

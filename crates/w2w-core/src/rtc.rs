@@ -365,9 +365,9 @@ impl W2wRtcSession {
         if let Some(ctrl_cid) = self.ctrl_channel {
             while let Some(front) = self.ctrl_queue.front() {
                 let wrote = match self.rtc.channel(ctrl_cid) {
-                    Some(mut chan) => chan
-                        .write(false, front)
-                        .map_err(|e| CoreError::Rtc(format!("control channel write failed: {e}")))?,
+                    Some(mut chan) => chan.write(false, front).map_err(|e| {
+                        CoreError::Rtc(format!("control channel write failed: {e}"))
+                    })?,
                     None => false,
                 };
                 // Every mutation of Rtc (via Channel::write) must drain poll_output!
@@ -589,7 +589,11 @@ mod tests {
         );
         assert_eq!(
             queue.back().map(Vec::as_slice),
-            Some((MAX_MEDIA_QUEUE_CHUNKS as u32 + 17).to_be_bytes().as_slice())
+            Some(
+                (MAX_MEDIA_QUEUE_CHUNKS as u32 + 17)
+                    .to_be_bytes()
+                    .as_slice()
+            )
         );
     }
 
@@ -614,8 +618,18 @@ mod tests {
         for i in 0..5u8 {
             push_media_chunk_bounded(&mut offerer.media_queue, vec![i; 64]);
         }
-        let ping_a = ControlMessage::Ping { seq: 1, sent_ms: 10 }.to_json_bytes().unwrap();
-        let ping_b = ControlMessage::Ping { seq: 2, sent_ms: 20 }.to_json_bytes().unwrap();
+        let ping_a = ControlMessage::Ping {
+            seq: 1,
+            sent_ms: 10,
+        }
+        .to_json_bytes()
+        .unwrap();
+        let ping_b = ControlMessage::Ping {
+            seq: 2,
+            sent_ms: 20,
+        }
+        .to_json_bytes()
+        .unwrap();
         offerer.ctrl_queue.push_back(ping_a);
         offerer.ctrl_queue.push_back(ping_b);
 

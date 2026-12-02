@@ -245,4 +245,26 @@
     <string name="logs_count_caption">%1$d 件</string>
     <string name="logs_empty_title">一致するログはありません</string>
     <string name="logs_empty_desc">接続試行、コーデック設定、診断情報がリアルタイムに記録されます。</string>
+
+    <!-- 配信者プライバシーマスクモード -->
+    <string name="cd_privacy_mask_on">プライバシーモード ON（タップして無効化）</string>
+    <string name="cd_privacy_mask_off">プライバシーモード OFF（タップして有効化）</string>
+    <string name="msg_privacy_mask_enabled">プライバシーモード有効 — IP・接続コード・QR を画面上で隠します</string>
+    <string name="msg_privacy_mask_disabled">プライバシーモードを無効にしました</string>
+    <string name="msg_copied_address_masked">アドレスをクリップボードにコピーしました（プライバシーモード中）</string>
+    <string name="privacy_qr_hidden_title">プライバシーモード中は QR 非表示</string>
+    <string name="privacy_qr_hidden_desc">タップしてスキャン用に一時表示</string>
+    <string name="privacy_qr_tap_to_hide">タップして QR を再び隠す</string>
+    <string name="privacy_badge_active">プライバシー ON</string>
+
+    <!-- リアルタイム音声ストリーミング -->
+    <string name="viewer_audio_on">音声 ON</string>
+    <string name="viewer_audio_muted">ミュート</string>
+    <string name="viewer_cd_audio_toggle">リモート音声再生を切替</string>
+    <string name="host_audio_title">システム音声ストリーミング</string>
+    <string name="host_audio_desc_ready">画面共有と同時に端末内のメディア・ゲーム音声を送信します（Android 10 以降）。</string>
+    <string name="host_audio_desc_need_perm">内部音声キャプチャには音声権限が必要です。権限なしでも映像共有は利用できます。</string>
+    <string name="host_audio_desc_unsupported">内部音声キャプチャには Android 10 (API 29) 以降が必要です。</string>
+    <string name="host_audio_grant_btn">音声権限を許可</string>
+    <string name="msg_audio_perm_denied">音声権限が未許可のため、映像のみで共有を続行します</string>
 </resources>

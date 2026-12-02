@@ -52,7 +52,7 @@ jobs:
           Write-Host "[OK] packaging/package-release.ps1 syntax valid."
 
   rust-workspace:
-    name: Rust Test (${{ matrix.os }})
+    name: Rust Quality Gate (${{ matrix.os }})
     needs: hygiene-check
     strategy:
       fail-fast: false
@@ -87,11 +87,22 @@ jobs:
             libxcb-xfixes0-dev \
             libgtk-3-dev
 
-      - name: Setup Rust toolchain
+      - name: Setup Rust toolchain (with rustfmt & clippy)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict Clippy across workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Verify w2w-core compiles with android-jni feature
+        run: cargo check -p w2w-core --features android-jni
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
@@ -100,7 +111,7 @@ jobs:
         run: cargo build --workspace
 
   android-ci:
-    name: Android NDK + Gradle Test & APK Build
+    name: Android NDK JNI + Gradle Test, Lint & APK Build
     needs: hygiene-check
     runs-on: ubuntu-latest
     steps:
@@ -138,19 +149,52 @@ jobs:
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
           echo "[OK] Using ANDROID_NDK_HOME=${NDK_PATH}"
 
-      - name: Build native libw2w_core.so for arm64-v8a & armeabi-v7a
+      - name: Build native libw2w_core.so for arm64-v8a & armeabi-v7a (android-jni)
         shell: bash
         run: |
           mkdir -p android/app/src/main/jniLibs
-          EXTRA_ARGS=()
-          if [[ -f crates/w2w-core/Cargo.toml ]] && grep -Eq '^\s*jni\s*=' crates/w2w-core/Cargo.toml; then
-            EXTRA_ARGS+=(--features jni)
-          fi
           cargo ndk \
             -t arm64-v8a \
             -t armeabi-v7a \
             -o android/app/src/main/jniLibs \
-            build --release -p w2w-core "${EXTRA_ARGS[@]}"
+            build --release -p w2w-core --features android-jni
+
+      - name: Verify exported W2wNative JNI symbols in libw2w_core.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          NM_BIN="$(find "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt" -type f -name llvm-nm 2>/dev/null | head -n 1 || true)"
+          if [[ -z "${NM_BIN}" ]]; then
+            NM_BIN="$(command -v llvm-nm || command -v nm)"
+          fi
+          if [[ -z "${NM_BIN}" ]]; then
+            echo "[ERROR] Neither llvm-nm nor nm found to verify JNI exports." >&2
+            exit 1
+          fi
+          echo "[INFO] Verifying JNI exports with ${NM_BIN}"
+
+          REQUIRED_SYMBOLS=(
+            "Java_com_w2w_app_protocol_W2wNative_nativeCoreVersion"
+            "Java_com_w2w_app_protocol_W2wNative_nativeComputeSas"
+            "Java_com_w2w_app_protocol_W2wNative_nativeEncodeOfflineCode"
+            "Java_com_w2w_app_protocol_W2wNative_nativeDecodeOfflineCode"
+          )
+
+          for abi in arm64-v8a armeabi-v7a; do
+            SO_PATH="android/app/src/main/jniLibs/${abi}/libw2w_core.so"
+            if [[ ! -f "${SO_PATH}" ]]; then
+              echo "[ERROR] Missing compiled JNI library: ${SO_PATH}" >&2
+              exit 1
+            fi
+            EXPORTS="$("${NM_BIN}" -D --defined-only "${SO_PATH}")"
+            for sym in "${REQUIRED_SYMBOLS[@]}"; do
+              if ! grep -Eq "(^|[[:space:]])${sym}$" <<< "${EXPORTS}"; then
+                echo "[ERROR] Missing required JNI symbol '${sym}' in ${SO_PATH}" >&2
+                exit 1
+              fi
+            done
+            echo "[OK] Verified all 4 W2wNative JNI symbols in ${SO_PATH}"
+          done
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
@@ -162,15 +206,15 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Run Android unit tests and build Debug APK
+      - name: Run Android unit tests, lint, and build Debug APK
         working-directory: android
         shell: bash
         run: |
           if [[ -f ./gradlew ]]; then
             chmod +x ./gradlew
-            ./gradlew testDebugUnitTest assembleDebug --no-daemon
+            ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
           else
-            gradle testDebugUnitTest assembleDebug --no-daemon
+            gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
           fi
 
       - name: Upload CI Debug APK artifact

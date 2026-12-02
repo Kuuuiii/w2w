@@ -4,6 +4,7 @@
 //! on `x86_64-unknown-linux-musl`.
 
 use std::env;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use w2w_proto::{AndroidNavButton, PointerAction};
@@ -16,8 +17,8 @@ use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 
 use super::{
-    InputInjector, PixelFormat, PlatformError, ScreenCapturer, ScreenFrame, MOD_ALT, MOD_CTRL,
-    MOD_META, MOD_SHIFT,
+    InputInjector, PixelFormat, PlatformError, PlatformHostNotice, ScreenCapturer, ScreenFrame,
+    MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
 };
 
 /// Detect whether the current Linux desktop session is Wayland.
@@ -28,16 +29,36 @@ pub fn is_wayland_session() -> bool {
             .unwrap_or(false)
 }
 
-/// Informational notice for Linux Wayland sessions regarding Portal / XWayland.
-pub fn wayland_environment_notice() -> Option<String> {
+/// Platform environment notice for Linux Wayland sessions regarding Portal / XWayland.
+pub fn platform_host_notice() -> Option<PlatformHostNotice> {
     if is_wayland_session() {
-        Some(
-            "Wayland session detected: X11/XWayland fallback is attempted first; for native Wayland screen capture and input injection, grant xdg-desktop-portal (PipeWire ScreenCast / RemoteDesktop) permissions or run under X11."
-                .to_string(),
-        )
+        Some(PlatformHostNotice::WaylandPortal)
     } else {
         None
     }
+}
+
+/// Detect Linux user locale from standard POSIX locale environment variables.
+pub fn detect_os_locale() -> Option<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Return `$XDG_CONFIG_HOME/w2w` or `~/.config/w2w`.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("w2w"));
+        }
+    }
+    env::var_os("HOME").map(|p| PathBuf::from(p).join(".config").join("w2w"))
 }
 
 /// Pure-Rust X11 screen capturer using `x11rb::protocol::xproto::get_image`.
@@ -87,15 +108,7 @@ impl ScreenCapturer for LinuxScreenCapturer {
 
         let img = self
             .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.root,
-                0,
-                0,
-                width,
-                height,
-                !0u32,
-            )
+            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, width, height, !0u32)
             .map_err(|e| PlatformError::CaptureFailed(format!("X11 get_image send: {e}")))?
             .reply()
             .map_err(|e| PlatformError::CaptureFailed(format!("X11 get_image reply: {e}")))?;

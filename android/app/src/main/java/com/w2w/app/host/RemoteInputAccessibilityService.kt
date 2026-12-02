@@ -2,20 +2,17 @@ package com.w2w.app.host
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.content.Context
 import android.graphics.Path
-import android.hardware.display.DisplayManager
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
-import android.util.DisplayMetrics
-import android.view.Display
 import android.view.ViewConfiguration
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import com.w2w.app.protocol.W2wProtocol
+import com.w2w.app.media.DisplayCapabilitiesProvider
+import com.w2w.app.protocol.ControlMessage
+import com.w2w.app.protocol.NavActionType
+import com.w2w.app.protocol.PointerAction
 import kotlin.math.hypot
 
 /**
@@ -110,30 +107,10 @@ class RemoteInputAccessibilityService : AccessibilityService() {
         handler.post(block)
     }
 
-    private fun queryPhysicalDisplayBounds(): Pair<Int, Int> {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            val w = bounds.width().takeIf { it > 0 } ?: 1080
-            val h = bounds.height().takeIf { it > 0 } ?: 1920
-            return w to h
-        }
-        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-        val metrics = DisplayMetrics()
-        if (display != null) {
-            @Suppress("DEPRECATION")
-            display.getRealMetrics(metrics)
-        } else {
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay?.getRealMetrics(metrics)
-        }
-        val w = metrics.widthPixels.takeIf { it > 0 } ?: 1080
-        val h = metrics.heightPixels.takeIf { it > 0 } ?: 1920
-        return w to h
-    }
+    private fun queryPhysicalDisplayBounds(): Pair<Int, Int> =
+        DisplayCapabilitiesProvider.queryPhysicalBounds(this)
 
-    private fun handlePointerEventOnInjector(event: W2wProtocol.ControlMessage.PointerEvent) {
+    private fun handlePointerEventOnInjector(event: ControlMessage.PointerEvent) {
         if (!HostSessionController.isRemoteInputAuthorized()) {
             finalizeActiveStrokeImmediately()
             return
@@ -144,10 +121,10 @@ class RemoteInputAccessibilityService : AccessibilityService() {
         val y = (event.yNorm.coerceIn(0f, 1f) * heightPx).coerceIn(1f, (heightPx - 1).toFloat())
 
         when (event.action) {
-            W2wProtocol.PointerAction.DOWN -> onPointerDown(x, y)
-            W2wProtocol.PointerAction.MOVE -> onPointerMove(x, y)
-            W2wProtocol.PointerAction.UP -> onPointerUp(x, y)
-            W2wProtocol.PointerAction.SCROLL -> onPointerScroll(x, y, event.deltaY, heightPx)
+            PointerAction.DOWN -> onPointerDown(x, y)
+            PointerAction.MOVE -> onPointerMove(x, y)
+            PointerAction.UP -> onPointerUp(x, y)
+            PointerAction.SCROLL -> onPointerScroll(x, y, event.deltaY, heightPx)
         }
     }
 
@@ -367,7 +344,7 @@ class RemoteInputAccessibilityService : AccessibilityService() {
         val currentStroke = activeStroke
         val fx = lastDispatchedX
         val fy = lastDispatchedY
-        val gen = ++strokeGen
+        strokeGen++
         resetTouchStateLocked()
 
         if (currentStroke != null) {
@@ -381,8 +358,6 @@ class RemoteInputAccessibilityService : AccessibilityService() {
                 )
             }
         }
-        @Suppress("UNUSED_VARIABLE")
-        val _gen = gen
     }
 
     private fun resetTouchStateLocked() {
@@ -464,14 +439,14 @@ class RemoteInputAccessibilityService : AccessibilityService() {
         injectorHandler?.removeCallbacks(watchdogRunnable)
     }
 
-    private fun handleNavActionOnInjector(action: W2wProtocol.NavActionType) {
+    private fun handleNavActionOnInjector(action: NavActionType) {
         if (!HostSessionController.isRemoteInputAuthorized()) return
         val globalAction = when (action) {
-            W2wProtocol.NavActionType.BACK -> GLOBAL_ACTION_BACK
-            W2wProtocol.NavActionType.HOME -> GLOBAL_ACTION_HOME
-            W2wProtocol.NavActionType.RECENTS -> GLOBAL_ACTION_RECENTS
-            W2wProtocol.NavActionType.POWER_DIALOG -> GLOBAL_ACTION_POWER_DIALOG
-            W2wProtocol.NavActionType.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
+            NavActionType.BACK -> GLOBAL_ACTION_BACK
+            NavActionType.HOME -> GLOBAL_ACTION_HOME
+            NavActionType.RECENTS -> GLOBAL_ACTION_RECENTS
+            NavActionType.POWER_DIALOG -> GLOBAL_ACTION_POWER_DIALOG
+            NavActionType.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
         }
         performGlobalAction(globalAction)
     }
@@ -492,12 +467,12 @@ class RemoteInputAccessibilityService : AccessibilityService() {
 
         fun isServiceEnabled(): Boolean = instance != null
 
-        fun dispatchPointerEvent(event: W2wProtocol.ControlMessage.PointerEvent) {
+        fun dispatchPointerEvent(event: ControlMessage.PointerEvent) {
             val svc = instance ?: return
             svc.postOnInjector { svc.handlePointerEventOnInjector(event) }
         }
 
-        fun dispatchNavAction(action: W2wProtocol.NavActionType) {
+        fun dispatchNavAction(action: NavActionType) {
             val svc = instance ?: return
             svc.postOnInjector { svc.handleNavActionOnInjector(action) }
         }

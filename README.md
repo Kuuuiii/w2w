@@ -1,138 +1,120 @@
+<p align="right">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 # w2w — Cross-Platform Peer-to-Peer Remote Desktop
 
-> **开源 · 免费 · 免登录 · 零官方中转 · 零托管公共信令 · Windows / macOS / Linux / Android 四端 4×4 互通（全端均支持主控与被控）**
+> **Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling · Full 4×4 Host & Controller across Windows, macOS, Linux, and Android**
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](#许可证)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#下载与使用指南)
-[![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#四端分级连通率说明)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-v1.2.0-teal.svg)](CHANGELOG.md)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg)](#download--usage)
+[![Zero Relay](https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg)](#connectivity-tiers)
 
-**w2w** 是一款面向全球用户的开源免费纯 P2P 跨平台远程桌面工具：无需注册账号、不经过任何官方中转服务器、不依赖官方公共信令服务。通过**局域网自动发现 → 本机已有 Overlay 网络自动借道 → 跨公网离线紧凑连接码**三级通道，直接建立端到端加密连接，实现 Windows、macOS、Linux 与 Android 任意两端之间的 4×4 互控；并在 **v1.1.0** 中新增 **游戏模式（Gaming Mode：1080p→1080p @ 240 FPS 零拷贝硬件管线 + `W2U`/`W2I` 加密 UDP 零队头阻塞通道）**。
-
-### v1.1.0 Gaming Mode 性能亮点
-
-- **Windows 零拷贝单卡 GPU 管线**：`IDXGIOutput5::DuplicateOutput1`（兼容 SDR 与 HDR10/FP16 游戏）→ `ID3D11VideoProcessorBlt` 显存内直转 NV12 → 通用 **Windows Media Foundation 硬件异步 MFT**（自动适配 NVIDIA NVENC / AMD AMF / Intel QSV，支持 H.264 与 HEVC 实时码率调节，0 B 帧，0 MB/s PCIe CPU 回读）。
-- **独立纯 D3D11 Flip-Model 240Hz 全屏渲染器**：`IDXGISwapChain3`（`FLIP_DISCARD | ALLOW_TEARING | WAITABLE_OBJECT`）+ HLSL NV12→RGB 直出，全屏期间 `egui` 暂停重绘（0 Hz），原生 `WM_INPUT` 原始键鼠捕获 + `Ctrl+Alt+Shift+G` `ClipCursor` 鼠标锁定，按 `Ctrl+Alt+Shift+Q` 一键安全退出。
-- **零队头阻塞加密 UDP（`W2U` / `W2I`）**：基于 P-256 ECDH + RFC 5869 HKDF-SHA256 绑定 4 位 SAS 码派生双向 `AES-128-GCM` 密钥（零堆分配原地加解密），内置条纹交错 XOR FEC、4 槽零分配重组环、8 帧 NACK 重传环（RTT < 4ms 选择性重传 / ≥ 4ms 即时 IDR）、50Hz 延迟梯度拥塞控制、Windows `CreateWaitableTimerExW(HIGH_RESOLUTION)` 精准节拍（不修改全局 `timeBeginPeriod`）以及 250ms UDP 探测失败自动无缝回落 TCP DirectStream。
-- **24 字节固定 `W2I` 二进制游戏输入**：原生相对鼠标增量（`MouseRel`）+ USB HID Usage Page `0x07` 扫描码（附 6-KRO 当前按住键快照丢包自愈）+ 锁自由 `AtomicBool` 授权快路径，并同步暂停后台 LAN 广播以消除抖动。
-- **Android 144Hz/165Hz & 硬件 HEVC**：解除 120Hz 刷新率锁（原生适配 144Hz/165Hz 面板）、支持 `video/hevc` 低延迟硬编硬解、修复逐帧 `containsSpsNal` 扫描与高刷 Touchpad Compose 重组开销，并支持 Android 8+ 外接键鼠 `requestPointerCapture()` 相对输入。
-- **实测基准（NVIDIA GeForce RTX 5060 Ti，1920×1080 → 1920×1080 Release）**：
-  - H.264 全链路零拷贝（NVENC MFT 编码 + `W2U` AES-128-GCM 重组 + DXVA 硬解）：**编码 1.40 ms（716 FPS 上限）· 加密重组 0.009 ms · 解码 0.14 ms · 端到端管线 1.55 ms（645 FPS 持续吞吐）· 进程 RSS 75.6 MiB**。
-  - HEVC 硬件编码 + `W2U` 通道：**编码 1.91 ms（524 FPS 上限）· 管线 1.92 ms · 进程 RSS 78.5 MiB**。
-
-完整技术规格见 [SPEC.md](SPEC.md)。
+**w2w** is a free, open-source, pure peer-to-peer remote desktop application built for users who want direct control over their own devices and links—with no account registration, no official relay servers, and no official public signaling infrastructure. It automatically discovers peers via **LAN broadcast → existing Overlay networks (Tailscale / ZeroTier / EasyTier / WireGuard) → offline compact connection codes (`w2w1:...`)**, supporting full **4×4 host & controller** interoperability across Windows, macOS, Linux, and Android.
 
 ---
 
-## 目录
+## v1.2.0 Highlights
 
-- [四端分级连通率说明](#四端分级连通率说明)
-- [安全架构特性](#安全架构特性)
-- [四端架构总览](#四端架构总览)
-- [下载与使用指南](#下载与使用指南)
-- [各平台系统权限说明](#各平台系统权限说明)
-- [阶段 0：w2w-netcheck 网络实测工具](#阶段-0w2w-netcheck-网络实测工具)
-- [本地开发与四端构建指南](#本地开发与四端构建指南)
-- [v1.0.0 明确不做的范围](#v100-明确不做的范围)
-- [许可证](#许可证)
+- **Gaming Mode (1080p→1080p @ 240 FPS Zero-Copy Pipeline)**:
+  - **Single-Adapter Windows GPU Pipeline**: `IDXGIOutput5::DuplicateOutput1` (SDR + HDR10/FP16 aware) → `ID3D11VideoProcessorBlt` in-VRAM NV12 conversion → universal **Windows Media Foundation Hardware Async MFT** (NVIDIA NVENC / AMD AMF / Intel QSV, H.264 & HEVC, zero B-frames, real-time bitrate control, 0 MB/s PCIe CPU readback).
+  - **Dedicated Pure-D3D11 Flip-Model 240 Hz Viewer**: `IDXGISwapChain3` (`FLIP_DISCARD | ALLOW_TEARING | WAITABLE_OBJECT`) + HLSL NV12→RGB shader; pauses `egui` repaints (0 Hz) in fullscreen; native `WM_INPUT` raw mouse/keyboard capture, `Ctrl+Alt+Shift+G` `ClipCursor` lock, and `Ctrl+Alt+Shift+Q` safe exit.
+  - **Head-of-Line-Free Encrypted UDP (`W2U` / `W2I`)**: P-256 ECDH + RFC 5869 HKDF-SHA256 (bound to the 4-digit SAS) + zero-allocation in-place **AES-128-GCM**, striped XOR FEC, 4-slot zero-alloc reassembler ring, 8-frame selective NACK ring (`RTT < 4 ms` NACK / `≥ 4 ms` immediate IDR), 50 Hz delay-gradient congestion control, `CreateWaitableTimerExW(HIGH_RESOLUTION)` pacing, 24-byte `W2I` binary input with USB HID 6-KRO reconciliation, and automatic 250 ms fallback to TCP DirectStream.
+  - **Android High-Refresh & HW HEVC**: Unlocked 144 Hz / 165 Hz panels, hardware `video/hevc` encode/decode, and Android 8+ `requestPointerCapture()` relative mouse capture.
+- **Real-Time Low-Latency System Audio**:
+  - **48 kHz Stereo 10 ms IMA-ADPCM (`487 B/pkt`) + PCM16**: Self-synchronizing packet blocks fit inside a single encrypted `W2U` UDP datagram (`0x07`) or DirectStream TCP `"WA"` frame—single-packet loss never desynchronizes subsequent audio (~43 dB steady-state SNR).
+  - **Native Platform Backends**: Windows pure-COM **WASAPI Loopback & Render** (zero `.lib` linking), **Android 10+ `AudioPlaybackCapture`** + low-latency `AudioTrack`, and **Linux PipeWire / PulseAudio** (`parec` / `pacat`, musl-safe; macOS compile-safe adapter stub).
+- **Streamer / Privacy Mask Mode**:
+  - One-click eye toggle masks local IPv4/IPv6/Overlay addresses, offline connection codes, and renders an opaque privacy shield over QR codes—while Copy buttons still copy real endpoints off-screen so you can share safely during livestreams or screen recordings.
+
+### Verified Gaming Mode Benchmark (`NVIDIA GeForce RTX 5060 Ti`)
+
+Measured on Windows x86_64 Release build (`1920×1080 → 1920×1080`, zero-copy GPU pipeline):
+
+| Codec | Encode Latency (Throughput Ceiling) | `W2U` AES-128-GCM + Reassembly | Hardware Decode | End-to-End Pipeline (Sustained) | Process RSS |
+|---|---|---|---|---|---|
+| **H.264 (NVENC MFT)** | ~1.40 ms (716 FPS ceiling) | ~0.009 ms | ~0.14 ms | **1.55–1.59 ms (628–645 FPS)** | **~76 MiB** |
+| **HEVC (NVENC MFT)** | ~1.91 ms (524 FPS ceiling) | ~0.009 ms | — | **1.92–1.96 ms** | **~78–80 MiB** |
 
 ---
 
-## 四端分级连通率说明
+## Transport Encryption Matrix
 
-纯 P2P 无中转连接受物理网络环境（CGNAT、运营商 IPv6 防火墙、路由器 conntrack 老化、企业/校园网 UDP 封锁）制约。w2w 按真实网络场景诚实分级标注预期连通率：
+w2w supports three transport paths across different network and latency tiers. Their exact cryptographic properties are documented transparently below:
 
-| 链路场景 | 覆盖的四端组合 | 预期连通率（视实际网络而定） | 说明 |
+| Transport Path | Wire Magic / Protocol | Confidentiality & Integrity | When Used |
 |---|---|---|---|
-| **同局域网（LAN）** | 任意四端 4×4 互控（含 Android 被控） | **~100%** | **核心保证**（UDP 47820 自动发现，免复制直连） |
-| **已有 Overlay（Tailscale / ZeroTier / EasyTier / WireGuard 等）** | 任意四端 4×4 互控（含蜂窝网 Android） | **~95%+** | **核心保证**（自动识别虚拟网卡并优先借道） |
-| **家庭宽带 ↔ 家庭宽带 / WiFi 下 Android（同 ISP）** | 四端互控 | ~65%–80%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
-| **家庭宽带 ↔ 家庭宽带（跨 ISP）** | 四端互控 | ~55%–70%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
-| **移动蜂窝网主控 → 家庭宽带被控** | Android / 笔电 → Win / macOS / Linux | ~45%–60%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
-| **任意端 → 4G/5G 蜂窝网 Android 被控** | 任意端 → 4G/5G Android | **<20%–40%**（强依赖移动 IPv6 入站与前台保活） | **不保证高可用**，建议切换 WiFi 或启用本机 Overlay |
-| **严格防火墙网（企业 / 校园 / 酒店）** | 任意组合 | **0%–15%** | **不承诺**（若封禁非 DNS UDP，需走已有 VPN/Overlay） |
+| **Desktop WebRTC (`str0m`)** | ICE / DTLS-SRTP + SCTP DataChannel | **E2EE: DTLS-SRTP** (ephemeral certs + DTLS fingerprint bound in signaling) | Offline compact code (`w2w1:...`) cross-Internet & WebRTC sessions |
+| **Gaming Mode UDP** | `"W2U"` (media/FEC/NACK/audio) & `"W2I"` (24B binary input) | **E2EE: P-256 ECDH + RFC 5869 HKDF-SHA256 (bound to 4-digit SAS) + AES-128-GCM** + 64-packet anti-replay window | Gaming Mode 240 Hz direct UDP channel negotiated over control link |
+| **Legacy DirectStream TCP** | `"WK"` (JSON control), `"W2"` (video), `"WA"` (audio) | **Cleartext TCP** — relies on trusted LAN or Overlay VPN encryption (Tailscale / WireGuard / EasyTier / ZeroTier) | LAN / Overlay direct TCP fallback & Android↔Desktop direct connect |
 
-> 无论哪条链路建连失败，w2w 均会输出结构化**诊断三元组** `DiagnosticTriplet { local_net, remote_net, failure_reason, suggested_action }`，清晰指出失败原因与建议切换路径（例如切 WiFi 或启用 Tailscale / ZeroTier / WireGuard）。
+> **Security Note**: DirectStream TCP (`WK`/`W2`/`WA`) is intentionally unencrypted at the application layer in `v1.2.0` and should only be used on trusted LANs or encrypted Overlay networks (WireGuard / Tailscale / EasyTier). Application-layer TLS/AEAD encapsulation for DirectStream TCP is tracked on the roadmap—see [SECURITY.md](SECURITY.md).
 
 ---
 
-## 安全架构特性
+## Connectivity Tiers
 
-w2w 采用零信任、端到端加密与最小暴露面设计：
+Pure serverless P2P reachability is bounded by real-world network physics (CGNAT, carrier IPv6 firewalls, router conntrack timeouts, and strict UDP-blocking enterprise firewalls):
 
-1. **端到端加密传输（DTLS-SRTP）**：全部视频流与输入控制通道运行在 WebRTC DTLS-SRTP 加密链路之上，无任何第三方中转节点可解密画面或键鼠输入。
-2. **按需开启监听**：被控端默认不监听网络端口；仅在用户主动启动「开启被控」时才临时分配 UDP socket，会话结束立即关闭释放。
-3. **显式会话确认 + 4 位 SAS 指纹核对**：任何入站连接均需被控端核对 4 位短认证码（SAS）并手动确认「允许」后才会启动推流与输入注入，不提供静默无人值守直连。
-4. **活跃共享状态指示与一键断开**：
-   - 桌面端被控期间常驻醒目的会话状态条与一键「立即断开」按钮；
-   - Android 端使用系统标准的 `foregroundServiceType="mediaProjection"` 前台服务通知栏并提供快捷断开入口。
-5. **透明与最小权限原则**：不提供黑屏遮蔽功能，不安装内核级驱动，不绕过操作系统原生安全机制（如 Windows UAC 与 Android `FLAG_SECURE`）。
+| Network Scenario | Platform Matrix | Expected Reachability | Guarantee Tier |
+|---|---|---|---|
+| **Same LAN** | Any 4×4 (including Android host) | **~100%** | **Core guarantee** (UDP `47820` auto-discovery, zero copy-paste) |
+| **Existing Overlay (Tailscale / ZeroTier / EasyTier / WireGuard)** | Any 4×4 (including cellular Android) | **~95%+** | **Core guarantee** (auto-detects virtual NICs; never hijacks Android `VpnService`) |
+| **Home Broadband ↔ Home Broadband / Wi-Fi Android (same ISP)** | 4×4 | ~65%–80% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
+| **Home Broadband ↔ Home Broadband (cross-ISP)** | 4×4 | ~55%–70% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
+| **Cellular Controller → Home Broadband Host** | Android / Laptop → Desktop | ~45%–60% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
+| **Any Peer → 4G/5G Cellular Android Host** | Any → Cellular Android | **<20%–40%** (depends on mobile IPv6 inbound & background survival) | **Not guaranteed** — switch to Wi-Fi or use an Overlay VPN |
+| **Strict Firewall (Enterprise / Campus / Hotel)** | Any | **0%–15%** | **Not guaranteed** when non-DNS UDP is blocked |
 
----
-
-## 四端架构总览
-
-w2w 采用 **单一共享 Rust 核心（`w2w-proto` + `w2w-core`）+ 桌面纯 Rust 应用（`w2w-desktop`）+ Android 原生 Kotlin/Compose 应用（`android/`）** 三层架构：
-
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│                           UI 与平台交互壳层                                  │
-├───────────────────┬───────────────────┬───────────────────┬────────────────┤
-│   Windows 桌面    │    macOS 桌面     │    Linux 桌面     │  Android 原生  │
-│  eframe / egui    │  eframe / egui    │  eframe / egui    │ Kotlin+Compose │
-│  GDI / DXGI 采集  │ ScreenCaptureKit  │ X11 XShm /        │ MediaProjection│
-│  SendInput 注入   │ CGEvent 注入      │ Wayland Portal    │ Accessibility  │
-│  OpenH264 编解码  │ OpenH264 编解码   │ XTest / OpenH264  │ MediaCodec硬编 │
-├───────────────────┴───────────────────┴───────────────────┴────────────────┤
-│                 共享 Rust 内核（crates/w2w-core + w2w-proto）               │
-│  • 3 级通道枚举：L1 局域网 UDP 47820 → L1.5 Overlay 网卡借道 → L2 离线码     │
-│  • 传输引擎：str0m (纯 Rust Sans-I/O WebRTC · 单 UDP · DTLS-SRTP · GCC)    │
-│  • 会话安全：按需监听 · 4 位 SAS 指纹核对 · 显式确认 · 诊断三元组            │
-│  • 统一帧封装头("W2") + 归一化坐标(0.0..=1.0) + Android 导航键消息           │
-│  • C ABI / JNI 导出（供 Android arm64-v8a / armeabi-v7a 加载 libw2w_core.so）│
-└────────────────────────────────────────────────────────────────────────────┘
-```
-
-### 仓库目录结构
-
-```text
-w2w/
-├── Cargo.toml                   # Rust Workspace 根配置（纯相对路径）
-├── SPEC.md                      # 架构与协议唯一事实源
-├── README.md                    # 本文档
-├── LICENSE                      # GNU AGPL-3.0 许可证全文
-├── crates/
-│   ├── w2w-proto/               # 跨四端数据协议、帧头、w2w1 离线码、诊断三元组
-│   ├── w2w-core/                # P2P 引擎、通道枚举、str0m 会话、安全状态机、JNI/C ABI
-│   ├── w2w-netcheck/            # 阶段 0 网络实测探针（稳态流 + NAT/conntrack 老化测试）
-│   └── w2w-desktop/             # Windows / macOS / Linux 主控 + 被控一体应用
-├── android/                     # Android 原生工程（Kotlin / Compose / MediaCodec / JNI）
-├── packaging/                   # 四端标准化打包脚本、.desktop、Info.plist、卫生检查
-└── .github/workflows/           # GitHub Actions 四端自动化测试（CI）与发版（Release）
-```
+Whenever any path fails, w2w emits a structured **`DiagnosticTriplet`** (`local_net`, `remote_net`, `failure_reason`, `suggested_action`) explaining the root cause and recommended recovery action.
 
 ---
 
-## 下载与使用指南
+## Security Architecture
 
-### 1. 下载对应平台 Release 产物
+w2w is designed for global transparency, user consent, and minimal OS attack surface:
 
-前往本仓库的 **GitHub Releases** 页面，按平台下载对应文件与 `SHA256SUMS.txt`：
+1. **On-Demand Listening**: Hosts do not bind open network ports while idle. Listening sockets are created only when the user explicitly starts hosting and closed immediately on disconnect.
+2. **Mandatory Local Confirmation + 4-Digit SAS**: Incoming sessions require manual host approval after verifying the peer name and 4-digit Short Authentication String (SAS). No silent unattended control is provided.
+3. **Lock-Free Consent Enforcement**: `HostConsentGuard` maintains an `AtomicBool` fast path enforced on every `W2I` 1000 Hz gaming input packet as well as standard control messages.
+4. **Always-Visible Sharing Indicator**: Active host sessions display a persistent desktop status banner or an Android `foregroundServiceType="mediaProjection"` notification with one-click disconnect.
+5. **Streamer / Privacy Mask Mode**: Masks IPv4/IPv6/Overlay endpoints, offline codes, and QR codes on screen without breaking clipboard copy workflows.
+6. **Zero Kernel Drivers & OS Respect**: No kernel-mode drivers, no black-screen curtain mode, no Android `VpnService` hijacking, and no bypass of OS security boundaries (Windows UAC / lock screen, Android `FLAG_SECURE`).
 
-| 平台 | Release 产物文件名 | 包含内容 |
+Full details and vulnerability reporting procedures are in [SECURITY.md](SECURITY.md).
+
+---
+
+## Documentation Map
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Crate/package Mermaid DAGs, Gaming Mode & Audio pipeline, complete wire protocol reference, and `unsafe` boundary map.
+- [SPEC.md](SPEC.md) — Concise `v1.2.0` technical specification and platform capability matrix.
+- [SECURITY.md](SECURITY.md) — Transport encryption matrix, session security invariants, and disclosure policy.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, quality gates, module boundaries, and PR checklist.
+- [CHANGELOG.md](CHANGELOG.md) — Version history (`v1.2.0`, `v1.1.0`, `v1.0.4`, `v1.0.0`).
+- [docs/adr/README.md](docs/adr/README.md) — Architecture Decision Records (ADRs).
+
+---
+
+## Download & Usage
+
+### 1. Release Artifacts
+
+Download platform packages and `SHA256SUMS.txt` from **GitHub Releases**:
+
+| Platform | Artifact | Contents |
 |---|---|---|
-| **Windows (x86_64)** | `w2w-v1.0.4-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE` |
-| **Linux (x86_64)** | `w2w-v1.0.4-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、`README.md`、`LICENSE` |
-| **macOS (Apple Silicon)** | `w2w-v1.0.0-macos-arm64.dmg` / `.tar.gz` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist` 权限说明） |
-| **macOS (Intel)** | `w2w-v1.0.0-macos-x86_64.dmg` / `.tar.gz` | 同上（`x86_64-apple-darwin` 构建） |
-| **Android (Universal)** | `w2w-v1.0.0-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的统一安装包 |
+| **Windows (x86_64)** | `w2w-v1.2.0-windows-x86_64.zip` | `w2w-desktop.exe`, `w2w-netcheck.exe`, `README.md`, `LICENSE` |
+| **Linux (x86_64)** | `w2w-v1.2.0-linux-x86_64.tar.gz` | `w2w-desktop`, `w2w-netcheck`, `w2w.desktop`, `install.sh`, icons, `README.md`, `LICENSE` |
+| **macOS (Apple Silicon / Intel)** | `w2w-v1.2.0-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app` (`w2w-desktop`, `w2w-netcheck`, complete `Info.plist`) |
+| **Android (Universal)** | `w2w-v1.2.0-android-universal.apk` | Universal APK bundling `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` |
 
-### 2. 校验文件完整性（SHA-256）
-
-下载后建议对照 `SHA256SUMS.txt` 校验：
+Verify checksums before running:
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\w2w-v1.0.0-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\w2w-v1.2.0-windows-x86_64.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -143,100 +125,57 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
-### 3. Linux 快速安装桌面入口
+### 2. Linux Desktop Entry Installation
 
 ```bash
-tar -xzf w2w-v1.0.0-linux-x86_64.tar.gz
-cd w2w-v1.0.0-linux-x86_64
-./install.sh                  # 安装到 $HOME/.local/bin 与桌面应用菜单（无需 root）
-# 如需卸载: ./install.sh --uninstall
+tar -xzf w2w-v1.2.0-linux-x86_64.tar.gz
+cd w2w-v1.2.0-linux-x86_64
+./install.sh                  # Installs into $HOME/.local/bin and desktop menu (no root needed)
+# Uninstall: ./install.sh --uninstall
 ```
 
-### 4. 三种连接方式
+### 3. Three Ways to Connect
 
-1. **同局域网自动发现（免复制粘贴）**：
-   - 两端连接同一 WiFi / 局域网；
-   - 被控端点击「开启被控」；
-   - 主控端在局域网设备列表（UDP `47820` 自动发现）中直接点击目标设备，被控端核对 4 位 SAS 码并确认「允许」即可连通。
-2. **已安装 Overlay 组网自动借道（跨网推荐）**：
-   - 若两端已运行 Tailscale / ZeroTier / EasyTier / WireGuard，w2w 会自动扫描系统虚拟网卡（如 `tailscale*`、`utun*`、`zt*`、`wg*`、`et*`、`tun*` 及 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`）并优先使用 Overlay 候选地址，**不会抢占 Android `VpnService`**。
-3. **跨公网离线紧凑连接码（零服务器）**：
-   - 主控端生成紧凑连接码 `w2w1:<base64url>`（约 120–240 字节，支持文本复制或二维码）；
-   - 通过任意聊天工具、邮件或备忘录发给被控端粘贴，被控端回传 Answer 码；
-   - 双端通过 `str0m` 在单 UDP socket 上并发 ICE 打洞与 DTLS-SRTP 握手，被控端核对 4 位 SAS 码确认「允许」后开始控制。
+1. **LAN Auto-Discovery (Zero Copy-Paste)**: Connect both devices to the same LAN/Wi-Fi → start Hosting on the target → click the discovered peer (UDP `47820`) on the controller → verify the 4-digit SAS and click Allow.
+2. **Existing Overlay Auto-Routing**: If Tailscale, ZeroTier, EasyTier, or WireGuard is running, w2w automatically detects virtual interfaces (`tailscale*`, `utun*`, `zt*`, `wg*`, `et*`, `tun*`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and prioritizes them.
+3. **Offline Compact Connection Code (`w2w1:...`)**: Generate an Offer code (~120–240 bytes, text or QR), send it via any messenger, paste the host's Answer code back, and connect directly over `str0m` WebRTC DTLS-SRTP.
 
 ---
 
-## 各平台系统权限说明
+## Platform Permissions Guide
 
-四端操作系统对屏幕采集与输入注入均有严格的权限边界，请按以下指引完成首次授权：
-
-### Windows
-- **SmartScreen 提示**：未签名的开源发布包首次运行可能触发 Windows SmartScreen 未知发布者提示；可核对 `SHA256SUMS.txt` 或自行从源码复现构建。
-- **防火墙**：首次启动时允许 `w2w-desktop` 通过网络（UDP `47820` 局域网发现 + 临时 UDP 媒体端口）。
-- **系统边界**：不安装内核驱动，因此**不支持锁屏/登录界面与 UAC 管理员提权弹窗的远端操作**。
-
-### macOS（TCC 权限）
-- **必需权限**（系统设置 → 隐私与安全性）：
-  1. **屏幕录制（Screen Recording）**：`NSScreenCaptureUsageDescription` — 用于被控端采集屏幕画面（最低要求 macOS 12.3+）。
-  2. **辅助功能（Accessibility）**：`NSAccessibilityUsageDescription` — 用于被控端通过 `CGEvent` 注入远端键鼠事件。
-  3. **本地网络（Local Network）**：`NSLocalNetworkUsageDescription` — 用于局域网 UDP 47820 自动发现。
-- **macOS 15+ 定期重弹提示**：macOS 15 及以上系统会定期要求重新确认屏幕录制授权，属系统默认安全策略。
-- **未公证开源构建首次打开**：若系统提示「无法验证开发者」，请右键点击 `w2w.app` 选择「打开」，或在终端运行：
-  ```bash
-  xattr -dr com.apple.quarantine w2w.app
-  ```
-
-### Linux（X11 与 Wayland）
-- **X11 会话**：通过 `XShm`（采集）与 `XTest`（输入注入）开箱即用。
-- **Wayland 会话**：通过 `xdg-desktop-portal` + PipeWire 与 `RemoteDesktop` Portal 交互授权（GNOME / KDE 主流桌面环境支持良好；Wayland 安全模型要求每次会话启动时由用户在系统弹窗中确认共享屏幕）。
-- **防火墙（ufw / firewalld）**：如需局域网发现，放行 `47820/udp`。
-
-### Android（13 / 14+ 权限指引）
-1. **Android 14+ 录屏权限**：系统要求每次启动 `MediaProjection` 屏幕共享都必须弹出确认框，无法静默复用历史 Token。
-2. **Android 13+「受限设置（Restricted Settings）」解锁无障碍权限**（仅当手机作为**被控端**需要远端操控时）：
-   - 侧载安装的 APK 默认被 Android 13+ 限制开启无障碍服务；
-   - 解锁步骤：**设置 → 应用 → w2w → 右上角 `⋮` 菜单 → 允许受限设置（Allow restricted settings）** → 返回「无障碍（Accessibility）」开启 **w2w 远程控制服务**。
-3. **后台保活与电池优化**：
-   - 被控期间 w2w 会展示系统前台服务通知栏，请保持通知权限开启；
-   - 在系统电池设置中将 w2w 设为**无限制（Unrestricted）**，防止系统省电策略在切换应用时终止共享进程。
-4. **`FLAG_SECURE` 限制**：银行、密码管理器等声明了 `FLAG_SECURE` 的窗口会由 Android 系统强制渲染为黑屏，w2w 不会绕过此系统级保护。
+- **Windows**: Allow `w2w-desktop` through Windows Firewall (UDP `47820` discovery + ephemeral media ports). Unsigned open-source binaries may trigger SmartScreen; verify `SHA256SUMS.txt` or build from source. No kernel driver is installed (lock screen and UAC prompts are not remotely interactive).
+- **macOS (12.3+)**: Grant **Screen Recording**, **Accessibility**, and **Local Network** in *System Settings → Privacy & Security*. macOS 15+ periodically re-prompts Screen Recording permission by OS design. For unnotarized builds, right-click `w2w.app` → *Open* or run `xattr -dr com.apple.quarantine w2w.app`.
+- **Linux**: X11 uses `XShm` / `XTest` out of the box; Wayland uses `xdg-desktop-portal` + PipeWire (interactive screen-share consent per session). For real-time audio, install `pipewire-pulse` or `pulseaudio-utils` (`parec` / `pacat`). Allow `47820/udp` in `ufw` / `firewalld` for LAN discovery.
+- **Android (API 26+ / Android 13–14+)**:
+  - Android 14+ requires an interactive `MediaProjection` prompt for every hosting session.
+  - Android 13+ sideloaded APKs require unlocking **Restricted Settings** (*Settings → Apps → w2w → `⋮` → Allow restricted settings*) before enabling the **w2w Accessibility Service** for remote input injection.
+  - Set battery usage to **Unrestricted** and keep foreground notifications enabled while hosting.
+  - Grant `RECORD_AUDIO` on Android 10+ to enable internal `AudioPlaybackCapture` streaming (optional; video-only works without it).
+  - Apps using `FLAG_SECURE` are blanked by Android itself and are never bypassed.
 
 ---
 
-## 阶段 0：`w2w-netcheck` 网络实测工具
+## Network Reachability Probe (`w2w-netcheck`)
 
-在跨公网使用前，建议使用内置探针 `w2w-netcheck` 实测所在网络环境的真实 P2P 可达性（IPv6 可打洞率、IPv4 NAT 类型、Overlay 虚拟网卡探测、路由器 conntrack 老化与稳态吞吐）。
-
-### 实测项说明
-- **本地网络画像**：枚举本机 LAN、Overlay（Tailscale/ZeroTier/EasyTier/WireGuard）、IPv6 全局地址与 STUN 映射 NAT 类型；
-- **双端打洞与 10 分钟稳态流压测**：支持单 UDP socket 持续 10 分钟 2 Mbps 稳态流测试，并在中间插入 **2 × 20s 静默老化窗口**，专门检测路由器的短老化与 NAT 会话表限制；
-- **诊断三元组输出**：出现建连失败或丢包时直接输出结构化原因与网络建议。
-
-### 运行方式
+Before relying on cross-Internet P2P, run `w2w-netcheck` to measure your real IPv6 inbound reachability, NAT type, detected Overlay NICs, and 10-minute 2 Mbps steady-state stability with 2×20 s silent conntrack-aging windows:
 
 ```bash
-# 查看完整命令行参数与子命令帮助
 cargo run --release -p w2w-netcheck -- --help
-
-# 或直接使用 Release 包中的可执行文件
-./w2w-netcheck --help
 ```
 
-常见实测流程：
-1. **单机本地环境自检**：运行 `w2w-netcheck` 检查本机 IPv6 全局地址、NAT 类型与已识别的 Overlay 虚拟网卡；
-2. **跨网双端对测**：在两端分别按 `--help` 提示启动探针，记录首次联通耗时、10 分钟 2 Mbps 稳态丢包率以及 2×20s 静默后会话是否存活；
-3. **隐私提醒**：导出的 `netcheck-results*.json` / `.csv` 已默认加入 `.gitignore`，**对外分享前请先脱敏公网 IP，切勿提交到仓库**。
+> Exported `netcheck-results*.json` / `.csv` files are gitignored by default. Redact public IPs before sharing logs publicly.
 
 ---
 
-## 本地开发与四端构建指南
+## Quick-Start Build Guide
 
-> 所有构建与打包命令均基于项目根目录的**相对路径**，无任何硬编码绝对路径。
+All build and packaging commands use relative paths from the repository root.
 
-### 1. 基础环境要求
-- **Rust**：1.78+（通过 [rustup](https://rustup.rs) 安装）
-- **Linux 桌面开发依赖（Ubuntu / Debian）**：
+### Prerequisites
+
+- **Rust**: 1.78+ via [rustup](https://rustup.rs)
+- **Linux desktop dependencies (Ubuntu / Debian)**:
   ```bash
   sudo apt-get update
   sudo apt-get install -y pkg-config cmake nasm \
@@ -244,65 +183,55 @@ cargo run --release -p w2w-netcheck -- --help
     libgl1-mesa-dev libxkbcommon-dev libwayland-dev \
     libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgtk-3-dev
   ```
-- **Android 开发依赖**（如需编译 APK）：JDK 17、Android SDK & NDK、`cargo-ndk`、`rustup target add aarch64-linux-android armv7-linux-androideabi`。
+- **Android build dependencies**: JDK 17, Android SDK & NDK, `cargo-ndk`, and targets `aarch64-linux-android` + `armv7-linux-androideabi`.
 
-### 2. 运行测试与编译桌面端（Windows / macOS / Linux）
+### Build & Test Desktop (Windows / macOS / Linux)
 
 ```bash
-# 运行全部 Rust workspace 单元测试与集成测试
+# Formatting, strict Clippy, tests, and Android JNI feature check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo check -p w2w-core --features android-jni
 
-# 编译桌面应用与网络实测探针（Release）
+# Build Release binaries
 cargo build --release -p w2w-desktop -p w2w-netcheck
 ```
 
-### 3. 编译 Android 原生内核与 APK
+### Build Android Native Core & APK
+
+> **Important**: Always pass `--features android-jni` to `cargo ndk` so `libw2w_core.so` exports the JNI bridge symbols required by `W2wNative.kt`.
 
 ```bash
-# 1. 编译 arm64-v8a 与 armeabi-v7a 原生动态库 libw2w_core.so
+# 1. Build libw2w_core.so for arm64-v8a & armeabi-v7a with JNI exports enabled
 cargo ndk -t arm64-v8a -t armeabi-v7a \
   -o android/app/src/main/jniLibs \
-  build --release -p w2w-core
+  build --release -p w2w-core --features android-jni
 
-# 2. 运行 Android 单元测试并构建 APK
+# 2. Run unit tests, lint, and assemble APK
 cd android
-./gradlew testDebugUnitTest assembleDebug
-# 构建 Release APK（请在本地配置签名属性或使用 CI Secrets，切勿提交 keystore！）
-./gradlew assembleRelease
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+# Release APK (configure W2W_KEYSTORE_* env vars locally or via CI secrets; never commit keystores!)
+./gradlew :app:assembleRelease
 ```
 
-### 4. 标准化打包与发版流水线
+### Repository Hygiene & Release Packaging
 
-- **仓库卫生与隐私自检**（检查零硬编码绝对路径、无私钥/缓存入库、`Info.plist` 合法性）：
-  ```bash
-  python3 packaging/check-hygiene.py --repo-root .
-  ```
-- **macOS 本地组装 `w2w.app`、`.tar.gz` 与 `.dmg`**：
-  ```bash
-  bash packaging/macos/package-macos.sh --version v1.0.0
-  ```
-- **Windows 本地一键汇总打包**（输出到 `dist/v1.0.0/`，自动生成 `SHA256SUMS.txt` 与 `RELEASE_NOTES.md`，打包前自动拦截任何 `.key`/`.jks`/`.env`/`.cache` 隐私文件）：
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.0.0
-  ```
-- **GitHub Actions 四端自动发版**：
-  - 每次 Push / PR 自动触发 `.github/workflows/ci.yml`（绝对路径与隐私扫描 + Win/Linux/macOS `cargo test --workspace` + Android NDK/Gradle 单测与构建）；
-  - 推送版本标签（如 `git tag v1.0.0 && git push origin v1.0.0`）自动触发 `.github/workflows/release.yml`，并行构建 Windows / Linux / macOS (`arm64` + `x86_64`) / Android 四端标准包、生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+```bash
+# Check for hardcoded absolute paths, private files, and valid macOS Info.plist
+python3 packaging/check-hygiene.py --repo-root .
+
+# macOS bundle (.app, .tar.gz, .dmg)
+bash packaging/macos/package-macos.sh --version v1.2.0
+```
+
+```powershell
+# Windows local release bundle (dist/v1.2.0/)
+powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.2.0
+```
 
 ---
 
-## v1.0.0 明确不做的范围
+## License
 
-- 不托管任何官方中转或公网公共信令服务器；
-- 不写 Windows 内核驱动（不支持锁屏/登录界面与 UAC 提权窗口控制）；
-- 不提供永久静默无人值守控机或黑屏隐私遮蔽模式；
-- 不承诺 4G/5G 蜂窝网 Android 被控纯 P2P 必通（明确引导优先 WiFi 或已有 Overlay）；
-- 不绕过 Android `FLAG_SECURE` 系统级保护。
-
----
-
-## 许可证
-
-本项目采用 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源许可证：
-
-- [LICENSE](LICENSE)（GNU Affero General Public License, Version 3）
+Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE) for full terms.

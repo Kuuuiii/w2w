@@ -16,14 +16,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ScreenShare
@@ -32,18 +26,16 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -57,30 +49,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
 import com.w2w.app.host.HostSessionController
-import com.w2w.app.host.PendingAuthRequest
 import com.w2w.app.i18n.AppLanguage
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.i18n.findActivity
 import com.w2w.app.log.AppLogger
 import com.w2w.app.state.AppTab
 import com.w2w.app.state.W2wViewModel
-import com.w2w.app.ui.HomeScreen
 import com.w2w.app.ui.HostScreen
 import com.w2w.app.ui.LogsScreen
 import com.w2w.app.ui.QrScannerOverlay
-import com.w2w.app.ui.ViewerScreen
-import com.w2w.app.ui.theme.W2wDangerRed
-import com.w2w.app.ui.theme.W2wSafeGreen
+import com.w2w.app.ui.components.IncomingConnectionConfirmDialog
+import com.w2w.app.ui.home.HomeScreen
 import com.w2w.app.ui.theme.W2wTheme
+import com.w2w.app.ui.theme.W2wWarningAmber
+import com.w2w.app.ui.viewer.ViewerScreen
 
 class MainActivity : ComponentActivity() {
 
@@ -98,6 +85,18 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         AppLogger.i("MainActivity", "Notification permission result: granted=$granted")
         viewModel.refreshEnvironment()
+    }
+
+    private val recordAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        AppLogger.i("MainActivity", "RECORD_AUDIO permission result: granted=$granted")
+        viewModel.refreshEnvironment()
+        if (granted) {
+            HostSessionController.setLocalAudioCaptureEnabled(viewModel.audioEnabled.value)
+        } else {
+            viewModel.showToast(LocaleHelper.getString(this, R.string.msg_audio_perm_denied))
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -135,6 +134,7 @@ class MainActivity : ComponentActivity() {
                         onOpenAppInfo = { openAppDetailsSettings() },
                         onOpenAccessibility = { openAccessibilitySettings() },
                         onRequestNotification = { requestNotificationPermissionIfNeeded() },
+                        onRequestRecordAudio = { requestRecordAudioPermission() },
                         onOpenBatterySettings = { openBatteryOptimizationSettings() }
                     )
                 }
@@ -145,6 +145,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshEnvironment()
+    }
+
+    override fun onDestroy() {
+        HostSessionController.unregisterMediaProjectionRequester()
+        super.onDestroy()
     }
 
     private fun openAppDetailsSettings() {
@@ -170,6 +175,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestRecordAudioPermission() {
+        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
     private fun openBatteryOptimizationSettings() {
         runCatching {
             val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
@@ -187,6 +196,7 @@ private fun W2wRootContent(
     onOpenAppInfo: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onRequestNotification: () -> Unit,
+    onRequestRecordAudio: () -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -198,6 +208,8 @@ private fun W2wRootContent(
     val permissions by viewModel.permissions.collectAsState()
     val localOfflineCode by viewModel.localOfflineCode.collectAsState()
     val inputMode by viewModel.inputMode.collectAsState()
+    val privacyMaskEnabled by viewModel.privacyMaskEnabled.collectAsState()
+    val audioCaptureEnabled by viewModel.audioEnabled.collectAsState()
     val toastMessage by viewModel.toastMessage.collectAsState()
     val logEntries by viewModel.logEntries.collectAsState()
 
@@ -242,6 +254,21 @@ private fun W2wRootContent(
                             )
                         },
                         actions = {
+                            // 1-tap Streamer Privacy Mask toggle
+                            IconButton(onClick = { viewModel.togglePrivacyMask() }) {
+                                Icon(
+                                    imageVector = if (privacyMaskEnabled) {
+                                        Icons.Default.VisibilityOff
+                                    } else {
+                                        Icons.Default.Visibility
+                                    },
+                                    contentDescription = ctx.getString(
+                                        if (privacyMaskEnabled) R.string.cd_privacy_mask_on else R.string.cd_privacy_mask_off
+                                    ),
+                                    tint = if (privacyMaskEnabled) W2wWarningAmber else LocalContentColor.current
+                                )
+                            }
+
                             Box {
                                 IconButton(onClick = { langMenuExpanded = true }) {
                                     Icon(
@@ -322,6 +349,7 @@ private fun W2wRootContent(
                         peers = peers,
                         localOfflineCode = localOfflineCode,
                         lastDiagnostic = controllerStatus.lastDiagnostic,
+                        privacyMaskEnabled = privacyMaskEnabled,
                         onRefreshNetwork = { viewModel.refreshEnvironment() },
                         onOpenQrScanner = { showQrScanner = true },
                         onConnectDirectLan = { viewModel.connectDirectLan(it) },
@@ -338,6 +366,10 @@ private fun W2wRootContent(
                         hostStatus = hostStatus,
                         localOfflineCode = localOfflineCode,
                         permissions = permissions,
+                        privacyMaskEnabled = privacyMaskEnabled,
+                        audioCaptureEnabled = audioCaptureEnabled,
+                        onToggleAudioCapture = { viewModel.setHostAudioCaptureEnabled(it) },
+                        onRequestAudioPermission = onRequestRecordAudio,
                         onStartHost = { viewModel.startHostListeningAndGenerateCode() },
                         onStopHost = { viewModel.stopHostListening() },
                         onRefreshNetwork = { viewModel.refreshEnvironment() },
@@ -351,9 +383,11 @@ private fun W2wRootContent(
                     AppTab.VIEWER -> ViewerScreen(
                         snapshot = controllerStatus,
                         inputMode = inputMode,
+                        privacyMaskEnabled = privacyMaskEnabled,
                         controllerManager = viewModel.controllerManager,
                         onToggleInputMode = { viewModel.toggleInputMode() },
                         onToggleGamingMode = { viewModel.toggleGamingMode() },
+                        onToggleAudio = { viewModel.toggleViewerAudio() },
                         onDisconnect = { viewModel.disconnectController() }
                     )
 
@@ -381,76 +415,9 @@ private fun W2wRootContent(
     hostStatus.pendingRequest?.let { pending ->
         IncomingConnectionConfirmDialog(
             request = pending,
+            privacyMaskEnabled = privacyMaskEnabled,
             onApprove = { HostSessionController.approvePendingRequest() },
             onReject = { HostSessionController.rejectPendingRequest() }
         )
     }
-}
-
-@Composable
-private fun IncomingConnectionConfirmDialog(
-    request: PendingAuthRequest,
-    onApprove: () -> Unit,
-    onReject: () -> Unit
-) {
-    val ctx = LocalContext.current
-    AlertDialog(
-        onDismissRequest = { /* Explicit Allow or Reject required */ },
-        properties = DialogProperties(
-            dismissOnBackPress = false,
-            dismissOnClickOutside = false
-        ),
-        title = {
-            Text(
-                text = ctx.getString(R.string.confirm_dialog_title),
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    text = "${request.controllerName} (${request.controllerPlatform})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = ctx.getString(R.string.confirm_dialog_source, request.remoteAddress),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-                Text(
-                    text = ctx.getString(R.string.confirm_dialog_sas_hint),
-                    style = MaterialTheme.typography.labelMedium
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = request.sasCode,
-                    style = MaterialTheme.typography.displayMedium,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = onReject,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = W2wDangerRed)
-                ) {
-                    Text(ctx.getString(R.string.confirm_dialog_reject))
-                }
-                Button(
-                    onClick = onApprove,
-                    colors = ButtonDefaults.buttonColors(containerColor = W2wSafeGreen)
-                ) {
-                    Text(ctx.getString(R.string.confirm_dialog_approve))
-                }
-            }
-        }
-    )
 }

@@ -6,8 +6,8 @@ import android.net.NetworkCapabilities
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.log.AppLogger
-import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
-import com.w2w.app.protocol.W2wProtocol.DiagnosticTriplet
+import com.w2w.app.protocol.DiagnosticSeverity
+import com.w2w.app.protocol.DiagnosticTriplet
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -188,7 +188,7 @@ object OverlayScanner {
     fun buildProfile(
         isWifi: Boolean,
         isCellular: Boolean,
-        hasSystemVpnTransport: Boolean,
+        @Suppress("UNUSED_PARAMETER") hasSystemVpnTransport: Boolean,
         scanned: List<ScannedInterface>,
         context: Context? = null
     ): LocalNetworkProfile {
@@ -211,8 +211,6 @@ object OverlayScanner {
             .distinct()
 
         // Never let generic proxy VPN (TRANSPORT_VPN + non-mesh tun0) trigger hasOverlay
-        @Suppress("UNUSED_VARIABLE")
-        val vpnHintIgnored = hasSystemVpnTransport
         val hasOverlay = overlayIps.isNotEmpty()
         val effectiveWifi = isWifi || lanIps.isNotEmpty()
         val effectiveCellular = isCellular || (!effectiveWifi && scanned.any { it.kind == ChannelKind.CELLULAR })

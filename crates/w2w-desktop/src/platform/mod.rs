@@ -1,4 +1,7 @@
-//! Cross-platform screen capture and input injection abstractions for Windows, Linux, and macOS.
+//! Cross-platform screen capture, input injection, locale, and config directory abstractions
+//! for Windows, Linux, and macOS.
+
+use std::path::PathBuf;
 
 use thiserror::Error;
 use w2w_proto::{hid_usage_to_win_vk, AndroidNavButton, GamingInputPacket, PointerAction};
@@ -7,14 +10,24 @@ use w2w_proto::{hid_usage_to_win_vk, AndroidNavButton, GamingInputPacket, Pointe
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod synthetic;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+pub use synthetic::{NoopInputInjector, SyntheticCapturer};
 
 /// Keyboard modifier bitmask aligned with `w2w-proto::ControlMessage::KeyEvent`.
 pub const MOD_SHIFT: u8 = 0x01;
 pub const MOD_CTRL: u8 = 0x02;
 pub const MOD_ALT: u8 = 0x04;
 pub const MOD_META: u8 = 0x08;
+
+/// Platform environment notice rendered in the Host view (localized by the UI layer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformHostNotice {
+    WaylandPortal,
+    MacosPermissions,
+}
 
 /// Platform capture / input injection errors.
 #[derive(Debug, Error)]
@@ -217,7 +230,7 @@ pub trait InputInjector: Send {
     /// Execute an Android-style navigation action mapped onto desktop shortcuts.
     fn inject_android_nav(&mut self, action: AndroidNavButton) -> Result<(), PlatformError>;
 
-    /// Inject a binary v1.1.0 Gaming Mode input packet (`W2I` UDP fast path).
+    /// Inject a binary Gaming Mode input packet (`W2I` UDP fast path).
     ///
     /// Default fallback maps `MouseAbs` and `KeyScan` onto [`Self::inject_pointer`] and
     /// [`Self::inject_key`] for non-Windows platforms.
@@ -289,89 +302,6 @@ pub trait InputInjector: Send {
     fn backend_name(&self) -> &'static str;
 }
 
-/// Deterministic synthetic capturer used as a headless fallback and in automated self-tests.
-pub struct SyntheticCapturer {
-    width: u32,
-    height: u32,
-    tick: u32,
-}
-
-impl SyntheticCapturer {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width: (width.max(32)) & !1,
-            height: (height.max(32)) & !1,
-            tick: 0,
-        }
-    }
-}
-
-impl ScreenCapturer for SyntheticCapturer {
-    fn capture_frame(&mut self) -> Result<ScreenFrame, PlatformError> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let mut rgba = vec![0u8; w * h * 4];
-        let phase = (self.tick.wrapping_mul(11)) as usize;
-        self.tick = self.tick.wrapping_add(1);
-
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) * 4;
-                let bar = ((x + phase) / 40) % 4;
-                let (r, g, b) = match bar {
-                    0 => (32u8, 128u8, 224u8),
-                    1 => (48u8, 192u8, 128u8),
-                    2 => (224u8, 160u8, 48u8),
-                    _ => (40u8, 48u8, 64u8),
-                };
-                let grad = ((y * 255) / h.max(1)) as u8;
-                rgba[idx] = r.saturating_add(grad / 6);
-                rgba[idx + 1] = g.saturating_add(grad / 8);
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = 255;
-            }
-        }
-        ScreenFrame::new(self.width, self.height, rgba)
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "synthetic-rgba"
-    }
-}
-
-/// No-op input injector used in headless tests or when display input access is unavailable.
-pub struct NoopInputInjector;
-
-impl InputInjector for NoopInputInjector {
-    fn inject_pointer(
-        &mut self,
-        _action: PointerAction,
-        _x_norm: f32,
-        _y_norm: f32,
-        _button: u8,
-        _delta_y: f32,
-    ) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    fn inject_key(
-        &mut self,
-        _key_code: u32,
-        _pressed: bool,
-        _modifiers: u8,
-    ) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    fn inject_android_nav(&mut self, _action: AndroidNavButton) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-}
-
 /// Create the native screen capturer for the current desktop operating system.
 pub fn create_native_capturer() -> Result<Box<dyn ScreenCapturer>, PlatformError> {
     #[cfg(target_os = "windows")]
@@ -412,20 +342,57 @@ pub fn create_native_injector() -> Result<Box<dyn InputInjector>, PlatformError>
     }
 }
 
-/// Optional platform environment notice shown in the Host view (e.g. Wayland portal guidance).
-pub fn platform_host_notice() -> Option<String> {
+/// Optional platform environment notice shown in the Host view (e.g. Wayland portal or macOS permissions).
+pub fn platform_host_notice() -> Option<PlatformHostNotice> {
     #[cfg(target_os = "linux")]
     {
-        linux::wayland_environment_notice()
+        linux::platform_host_notice()
     }
     #[cfg(target_os = "macos")]
     {
-        Some(
-            "macOS requires Screen Recording and Accessibility permissions in System Settings > Privacy & Security."
-                .to_string(),
-        )
+        Some(PlatformHostNotice::MacosPermissions)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Detect the OS user locale string (e.g. `"zh-CN"`, `"ja-JP"`, `"en_US.UTF-8"`).
+pub fn detect_os_locale() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::detect_os_locale()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect_os_locale()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_os_locale()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Return the per-user configuration directory for `w2w` (`%APPDATA%/w2w`, `~/Library/Application Support/w2w`, or `$XDG_CONFIG_HOME/w2w`).
+pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::config_dir()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::config_dir()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::config_dir()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -434,6 +401,7 @@ pub fn platform_host_notice() -> Option<String> {
 /// Elevate the current Gaming Mode worker thread priority on Windows:
 /// - `is_input = true`: `THREAD_PRIORITY_HIGHEST` (+2) for sub-millisecond `W2I` input receive.
 /// - `is_input = false`: `THREAD_PRIORITY_ABOVE_NORMAL` (+1) for capture/encode/tx.
+///
 /// No-op on non-Windows platforms.
 pub fn set_gaming_thread_priority(is_input: bool) {
     #[cfg(target_os = "windows")]
@@ -463,52 +431,5 @@ pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         (1920, 1080, 60)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn screen_frame_fit_even_max_side_handles_landscape_portrait_and_odd_dims() {
-        // Landscape 1920x1080 capped to 1280 -> 1280x720
-        let mut cap = SyntheticCapturer::new(1920, 1080);
-        let frame = cap.capture_frame().unwrap();
-        let scaled = frame.fit_even_max_side(1280);
-        assert_eq!(scaled.width, 1280);
-        assert_eq!(scaled.height, 720);
-        assert_eq!(scaled.width % 2, 0);
-        assert_eq!(scaled.height % 2, 0);
-        assert_eq!(scaled.rgba.len(), (scaled.width * scaled.height * 4) as usize);
-
-        // Portrait 1080x1920 capped to 1280 -> 720x1280 (preserves portrait aspect ratio!)
-        let portrait_rgba = vec![128u8; 1080 * 1920 * 4];
-        let portrait = ScreenFrame::new(1080, 1920, portrait_rgba).unwrap();
-        let scaled_portrait = portrait.fit_even_max_side(1280);
-        assert_eq!(scaled_portrait.width, 720);
-        assert_eq!(scaled_portrait.height, 1280);
-        assert_eq!(scaled_portrait.width % 2, 0);
-        assert_eq!(scaled_portrait.height % 2, 0);
-
-        // Odd dimensions must align down to even for H.264 YUV420
-        let odd_rgba = vec![255u8; 321 * 181 * 4];
-        let odd = ScreenFrame::new(321, 181, odd_rgba).unwrap();
-        let aligned = odd.fit_even_max_side(1280);
-        assert_eq!(aligned.width, 320);
-        assert_eq!(aligned.height, 180);
-    }
-
-    #[test]
-    fn fast_frame_hash_detects_pixel_change_and_ignores_alpha() {
-        let mut a = vec![10u8, 20, 30, 255].repeat(64 * 64);
-        let mut b = a.clone();
-        // Changing alpha only must not change the hash (handles BGRX -> BGRA).
-        b[3] = 0;
-        assert_eq!(fast_frame_hash(64, 64, &a), fast_frame_hash(64, 64, &b));
-
-        // Changing RGB must change the hash.
-        a[0] = 200;
-        assert_ne!(fast_frame_hash(64, 64, &a), fast_frame_hash(64, 64, &b));
     }
 }

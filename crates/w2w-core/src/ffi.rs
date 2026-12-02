@@ -1,13 +1,11 @@
-//! Android JNI bridge (`com.w2w.app.core.W2wNative`).
+//! Android JNI bridge aligned 1:1 with `com.w2w.app.protocol.W2wNative` (`@JvmStatic` methods).
 //!
 //! Enabled via `--features android-jni` when building `libw2w_core.so` for Android targets.
 
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
-use w2w_proto::{
-    compute_sas_code, decode_signal, encode_signal, CompactSignal, NetworkProfile,
-};
+use w2w_proto::{compute_sas_code, decode_signal, encode_signal, CompactSignal, NetworkProfile};
 
 use crate::diagnostics::diagnose_connection;
 
@@ -23,66 +21,26 @@ fn error_json(msg: &str) -> String {
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
+    if s.is_null() {
+        return Err("null JNI string".into());
+    }
     env.get_string(s)
         .map(|js| js.into())
         .map_err(|e| format!("invalid JNI string: {e}"))
 }
 
-/// `external fun nativeVersion(): String`
+/// `@JvmStatic private external fun nativeCoreVersion(): String`
 #[no_mangle]
-pub extern "system" fn Java_com_w2w_app_core_W2wNative_nativeVersion(
+pub extern "system" fn Java_com_w2w_app_protocol_W2wNative_nativeCoreVersion(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
     return_jstring(&mut env, env!("CARGO_PKG_VERSION"))
 }
 
-/// `external fun nativeEncodeOfflineSignal(signalJson: String): String`
-///
-/// Accepts a JSON-serialized `CompactSignal` and returns `w2w1:...` (or `{"error":"..."}`).
+/// `@JvmStatic private external fun nativeComputeSas(nonceA: String, nonceB: String): String`
 #[no_mangle]
-pub extern "system" fn Java_com_w2w_app_core_W2wNative_nativeEncodeOfflineSignal(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    signal_json: JString<'_>,
-) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let json = read_jstring(&mut env, &signal_json)?;
-        let sig: CompactSignal =
-            serde_json::from_str(&json).map_err(|e| format!("invalid signal JSON: {e}"))?;
-        encode_signal(&sig).map_err(|e| e.to_string())
-    })();
-
-    match out {
-        Ok(code) => return_jstring(&mut env, &code),
-        Err(err) => return_jstring(&mut env, &error_json(&err)),
-    }
-}
-
-/// `external fun nativeDecodeOfflineSignal(code: String): String`
-///
-/// Accepts a `w2w1:...` code and returns JSON-serialized `CompactSignal` (or `{"error":"..."}`).
-#[no_mangle]
-pub extern "system" fn Java_com_w2w_app_core_W2wNative_nativeDecodeOfflineSignal(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    code: JString<'_>,
-) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let raw = read_jstring(&mut env, &code)?;
-        let sig = decode_signal(&raw).map_err(|e| e.to_string())?;
-        serde_json::to_string(&sig).map_err(|e| e.to_string())
-    })();
-
-    match out {
-        Ok(json) => return_jstring(&mut env, &json),
-        Err(err) => return_jstring(&mut env, &error_json(&err)),
-    }
-}
-
-/// `external fun nativeComputeSas(nonceA: String, nonceB: String): String`
-#[no_mangle]
-pub extern "system" fn Java_com_w2w_app_core_W2wNative_nativeComputeSas(
+pub extern "system" fn Java_com_w2w_app_protocol_W2wNative_nativeComputeSas(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     nonce_a: JString<'_>,
@@ -100,9 +58,52 @@ pub extern "system" fn Java_com_w2w_app_core_W2wNative_nativeComputeSas(
     }
 }
 
-/// `external fun nativeDiagnoseNetwork(localProfileJson: String, remoteProfileJson: String, failureHint: String): String`
+/// `@JvmStatic private external fun nativeEncodeOfflineCode(signalJson: String): String`
+///
+/// Accepts a JSON-serialized `CompactSignal` and returns `w2w1:...` (or `{"error":"..."}`).
 #[no_mangle]
-pub extern "system" fn Java_com_w2w_app_core_W2wNative_nativeDiagnoseNetwork(
+pub extern "system" fn Java_com_w2w_app_protocol_W2wNative_nativeEncodeOfflineCode(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    signal_json: JString<'_>,
+) -> jstring {
+    let out = (|| -> Result<String, String> {
+        let json = read_jstring(&mut env, &signal_json)?;
+        let sig: CompactSignal =
+            serde_json::from_str(&json).map_err(|e| format!("invalid signal JSON: {e}"))?;
+        encode_signal(&sig).map_err(|e| e.to_string())
+    })();
+
+    match out {
+        Ok(code) => return_jstring(&mut env, &code),
+        Err(err) => return_jstring(&mut env, &error_json(&err)),
+    }
+}
+
+/// `@JvmStatic private external fun nativeDecodeOfflineCode(code: String): String`
+///
+/// Accepts a `w2w1:...` code and returns JSON-serialized `CompactSignal` (or `{"error":"..."}`).
+#[no_mangle]
+pub extern "system" fn Java_com_w2w_app_protocol_W2wNative_nativeDecodeOfflineCode(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    code: JString<'_>,
+) -> jstring {
+    let out = (|| -> Result<String, String> {
+        let raw = read_jstring(&mut env, &code)?;
+        let sig = decode_signal(&raw).map_err(|e| e.to_string())?;
+        serde_json::to_string(&sig).map_err(|e| e.to_string())
+    })();
+
+    match out {
+        Ok(json) => return_jstring(&mut env, &json),
+        Err(err) => return_jstring(&mut env, &error_json(&err)),
+    }
+}
+
+/// `@JvmStatic private external fun nativeDiagnoseNetwork(localProfileJson: String, remoteProfileJson: String, failureHint: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_w2w_app_protocol_W2wNative_nativeDiagnoseNetwork(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     local_profile_json: JString<'_>,

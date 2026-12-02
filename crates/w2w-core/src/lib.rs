@@ -18,9 +18,9 @@ pub use discovery::{
     build_binding_request, build_binding_response, classify_interface_ip, classify_nat,
     compute_directed_broadcast_v4, is_cgnat_overlay_v4, is_lan_broadcast_candidate,
     is_overlay_interface_name, is_tailscale_ipv6, parse_binding_response, start_lan_discovery,
-    start_lan_discovery_with_pause, AddressKind, DiscoveredPeer, LanDiscoverer,
-    LocalInterfaceInfo, OverlayScanner, StunClient, StunProbeReport, DEFAULT_PEER_TTL,
-    DEFAULT_STUN_SERVER_A, DEFAULT_STUN_SERVER_B,
+    start_lan_discovery_with_pause, AddressKind, DiscoveredPeer, LanDiscoverer, LocalInterfaceInfo,
+    OverlayScanner, StunClient, StunProbeReport, DEFAULT_PEER_TTL, DEFAULT_STUN_SERVER_A,
+    DEFAULT_STUN_SERVER_B,
 };
 pub use error::CoreError;
 pub use gaming_udp::{
@@ -284,8 +284,14 @@ mod tests {
         h2.join().unwrap();
 
         assert_eq!(report.nat_type, NatType::Symmetric);
-        assert_eq!(report.mapped_a, Some("198.51.100.10:40001".parse().unwrap()));
-        assert_eq!(report.mapped_b, Some("198.51.100.10:40002".parse().unwrap()));
+        assert_eq!(
+            report.mapped_a,
+            Some("198.51.100.10:40001".parse().unwrap())
+        );
+        assert_eq!(
+            report.mapped_b,
+            Some("198.51.100.10:40002".parse().unwrap())
+        );
     }
 
     #[test]
@@ -343,7 +349,9 @@ mod tests {
 
         let diag = diagnose_connection(&local, &remote_android, None);
         assert_eq!(diag.severity, DiagnosticSeverity::Warning);
-        assert!(diag.suggested_action.contains("Wi-Fi") || diag.suggested_action.contains("Tailscale"));
+        assert!(
+            diag.suggested_action.contains("Wi-Fi") || diag.suggested_action.contains("Tailscale")
+        );
     }
 
     #[test]
@@ -398,7 +406,11 @@ mod tests {
                     Ok(answer_sig)
                 })
                 .unwrap();
-            (host_session_out.unwrap(), incoming_offer, host_nonce.to_string())
+            (
+                host_session_out.unwrap(),
+                incoming_offer,
+                host_nonce.to_string(),
+            )
         });
 
         let answer_sig =

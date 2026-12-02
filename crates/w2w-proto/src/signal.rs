@@ -54,16 +54,24 @@ impl CompactSignal {
             return Err(ProtoError::UnsupportedVersion(self.v));
         }
         if self.session_id.trim().is_empty() {
-            return Err(ProtoError::InvalidField("session_id must not be empty".into()));
+            return Err(ProtoError::InvalidField(
+                "session_id must not be empty".into(),
+            ));
         }
         if self.device_name.trim().is_empty() {
-            return Err(ProtoError::InvalidField("device_name must not be empty".into()));
+            return Err(ProtoError::InvalidField(
+                "device_name must not be empty".into(),
+            ));
         }
         if self.sas_nonce.trim().is_empty() {
-            return Err(ProtoError::InvalidField("sas_nonce must not be empty".into()));
+            return Err(ProtoError::InvalidField(
+                "sas_nonce must not be empty".into(),
+            ));
         }
         if self.sdp_or_offer.trim().is_empty() {
-            return Err(ProtoError::InvalidField("sdp_or_offer must not be empty".into()));
+            return Err(ProtoError::InvalidField(
+                "sdp_or_offer must not be empty".into(),
+            ));
         }
         Ok(())
     }
@@ -85,11 +93,12 @@ pub fn encode_signal(signal: &CompactSignal) -> Result<String, ProtoError> {
 /// into a validated [`CompactSignal`].
 pub fn decode_signal(code: &str) -> Result<CompactSignal, ProtoError> {
     let trimmed = code.trim();
-    let payload_b64 = trimmed
-        .strip_prefix(OFFLINE_SIGNAL_PREFIX)
-        .ok_or(ProtoError::InvalidSignalPrefix {
-            expected: OFFLINE_SIGNAL_PREFIX,
-        })?;
+    let payload_b64 =
+        trimmed
+            .strip_prefix(OFFLINE_SIGNAL_PREFIX)
+            .ok_or(ProtoError::InvalidSignalPrefix {
+                expected: OFFLINE_SIGNAL_PREFIX,
+            })?;
 
     // Strip any accidental whitespace/linebreaks introduced by chat apps or QR scanners.
     let cleaned_b64: String = payload_b64.chars().filter(|c| !c.is_whitespace()).collect();

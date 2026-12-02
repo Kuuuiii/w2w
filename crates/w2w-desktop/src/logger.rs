@@ -177,7 +177,8 @@ impl RingLogger {
         if let Some(file) = self.file.as_mut() {
             if file.write_all(bytes).is_ok() {
                 let _ = file.flush();
-                self.current_file_bytes = self.current_file_bytes.saturating_add(bytes.len() as u64);
+                self.current_file_bytes =
+                    self.current_file_bytes.saturating_add(bytes.len() as u64);
             }
         }
     }
@@ -460,6 +461,9 @@ mod tests {
         let dir = log_directory().expect("OS log directory should resolve");
         assert!(!dir.as_os_str().is_empty());
         let file = log_file_path().expect("log file path should resolve");
-        assert_eq!(file.file_name().and_then(|s| s.to_str()), Some(LOG_FILE_NAME));
+        assert_eq!(
+            file.file_name().and_then(|s| s.to_str()),
+            Some(LOG_FILE_NAME)
+        );
     }
 }

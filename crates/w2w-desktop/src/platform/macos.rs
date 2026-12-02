@@ -1,6 +1,8 @@
-//! macOS screen capture and input injection via standard CoreGraphics / CoreFoundation FFI.
+//! macOS screen capture and input injection via standard CoreGraphics / CoreFoundation FFI,
+//! with RAII guards (`CgImage`, `CfData`, `CgEvent`) and locale/config helpers.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::null;
 
 use w2w_proto::{AndroidNavButton, PointerAction};
@@ -95,6 +97,123 @@ extern "C" {
     fn CFRelease(cf: CFTypeRef);
 }
 
+/// RAII guard for an owned `CGImageRef`; calls `CGImageRelease` on drop.
+struct CgImage(CGImageRef);
+
+impl CgImage {
+    fn capture_display(display_id: CGDirectDisplayID) -> Option<Self> {
+        // SAFETY: `CGDisplayCreateImage` returns an owned `CGImageRef` or null.
+        let raw = unsafe { CGDisplayCreateImage(display_id) };
+        if raw.is_null() {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    fn width(&self) -> usize {
+        // SAFETY: `self.0` is a valid non-null `CGImageRef`.
+        unsafe { CGImageGetWidth(self.0) }
+    }
+
+    fn height(&self) -> usize {
+        // SAFETY: `self.0` is a valid non-null `CGImageRef`.
+        unsafe { CGImageGetHeight(self.0) }
+    }
+
+    fn bytes_per_row(&self) -> usize {
+        // SAFETY: `self.0` is a valid non-null `CGImageRef`.
+        unsafe { CGImageGetBytesPerRow(self.0) }
+    }
+
+    fn copy_data(&self) -> Option<CfData> {
+        // SAFETY: `self.0` is a valid non-null `CGImageRef`; provider is borrowed from `self.0`.
+        let provider = unsafe { CGImageGetDataProvider(self.0) };
+        if provider.is_null() {
+            return None;
+        }
+        // SAFETY: `CGDataProviderCopyData` returns an owned `CFDataRef` or null.
+        let cf_data = unsafe { CGDataProviderCopyData(provider) };
+        if cf_data.is_null() {
+            None
+        } else {
+            Some(CfData(cf_data))
+        }
+    }
+}
+
+impl Drop for CgImage {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned non-null `CGImageRef`.
+        unsafe {
+            CGImageRelease(self.0);
+        }
+    }
+}
+
+/// RAII guard for an owned `CFDataRef`; calls `CFRelease` on drop.
+struct CfData(CFDataRef);
+
+impl CfData {
+    fn as_slice(&self) -> Option<&[u8]> {
+        // SAFETY: `self.0` is a valid non-null `CFDataRef` whose bytes remain immutable until drop.
+        unsafe {
+            let ptr = CFDataGetBytePtr(self.0);
+            let len = CFDataGetLength(self.0);
+            if ptr.is_null() || len < 0 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(ptr, len as usize))
+            }
+        }
+    }
+}
+
+impl Drop for CfData {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned non-null `CFDataRef`.
+        unsafe {
+            CFRelease(self.0);
+        }
+    }
+}
+
+/// RAII guard for an owned `CGEventRef`; calls `CFRelease` on drop.
+struct CgEvent(CGEventRef);
+
+impl CgEvent {
+    fn from_raw(raw: CGEventRef) -> Option<Self> {
+        if raw.is_null() {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    fn set_flags(&self, flags: CGEventFlags) {
+        // SAFETY: `self.0` is a valid non-null `CGEventRef`.
+        unsafe {
+            CGEventSetFlags(self.0, flags);
+        }
+    }
+
+    fn post(&self) {
+        // SAFETY: `self.0` is a valid non-null `CGEventRef`.
+        unsafe {
+            CGEventPost(K_CG_HID_EVENT_TAP, self.0);
+        }
+    }
+}
+
+impl Drop for CgEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned non-null `CGEventRef` (CoreFoundation bridged type).
+        unsafe {
+            CFRelease(self.0.cast());
+        }
+    }
+}
+
 /// macOS CoreGraphics primary display capturer.
 pub struct MacScreenCapturer {
     display_id: CGDirectDisplayID,
@@ -102,6 +221,7 @@ pub struct MacScreenCapturer {
 
 impl MacScreenCapturer {
     pub fn new() -> Result<Self, PlatformError> {
+        // SAFETY: `CGMainDisplayID` is a stateless CoreGraphics query.
         let display_id = unsafe { CGMainDisplayID() };
         if display_id == 0 {
             return Err(PlatformError::DisplayUnavailable(
@@ -114,54 +234,40 @@ impl MacScreenCapturer {
 
 impl ScreenCapturer for MacScreenCapturer {
     fn capture_frame(&mut self) -> Result<ScreenFrame, PlatformError> {
-        unsafe {
-            let image = CGDisplayCreateImage(self.display_id);
-            if image.is_null() {
-                return Err(PlatformError::CaptureFailed(
-                    "CGDisplayCreateImage returned null (check Screen Recording permission)".into(),
-                ));
-            }
-            let width = CGImageGetWidth(image);
-            let height = CGImageGetHeight(image);
-            let bytes_per_row = CGImageGetBytesPerRow(image);
-            let provider = CGImageGetDataProvider(image);
-            if provider.is_null() || width == 0 || height == 0 {
-                CGImageRelease(image);
-                return Err(PlatformError::CaptureFailed(
-                    "CGImage metadata or data provider unavailable".into(),
-                ));
-            }
-            let cf_data = CGDataProviderCopyData(provider);
-            if cf_data.is_null() {
-                CGImageRelease(image);
-                return Err(PlatformError::CaptureFailed(
-                    "CGDataProviderCopyData returned null".into(),
-                ));
-            }
-
-            let ptr = CFDataGetBytePtr(cf_data);
-            let len = CFDataGetLength(cf_data).max(0) as usize;
-            let required = height.saturating_sub(1) * bytes_per_row + width * 4;
-
-            let result = if ptr.is_null() || len < required {
-                Err(PlatformError::CaptureFailed(
-                    "CFData buffer shorter than expected display image".into(),
-                ))
-            } else {
-                let raw = std::slice::from_raw_parts(ptr, len);
-                let row_bytes = width * 4;
-                let mut bgra = Vec::with_capacity(row_bytes * height);
-                for y in 0..height {
-                    let row_start = y * bytes_per_row;
-                    bgra.extend_from_slice(&raw[row_start..row_start + row_bytes]);
-                }
-                ScreenFrame::new_with_format(width as u32, height as u32, PixelFormat::Bgra, bgra)
-            };
-
-            CFRelease(cf_data);
-            CGImageRelease(image);
-            result
+        let image = CgImage::capture_display(self.display_id).ok_or_else(|| {
+            PlatformError::CaptureFailed(
+                "CGDisplayCreateImage returned null (check Screen Recording permission)".into(),
+            )
+        })?;
+        let width = image.width();
+        let height = image.height();
+        let bytes_per_row = image.bytes_per_row();
+        if width == 0 || height == 0 {
+            return Err(PlatformError::CaptureFailed(
+                "CGImage dimensions are zero".into(),
+            ));
         }
+
+        let cf_data = image.copy_data().ok_or_else(|| {
+            PlatformError::CaptureFailed("CGDataProviderCopyData returned null".into())
+        })?;
+        let raw = cf_data
+            .as_slice()
+            .ok_or_else(|| PlatformError::CaptureFailed("CFDataGetBytePtr returned null".into()))?;
+        let required = height.saturating_sub(1) * bytes_per_row + width * 4;
+        if raw.len() < required {
+            return Err(PlatformError::CaptureFailed(
+                "CFData buffer shorter than expected display image".into(),
+            ));
+        }
+
+        let row_bytes = width * 4;
+        let mut bgra = Vec::with_capacity(row_bytes * height);
+        for y in 0..height {
+            let row_start = y * bytes_per_row;
+            bgra.extend_from_slice(&raw[row_start..row_start + row_bytes]);
+        }
+        ScreenFrame::new_with_format(width as u32, height as u32, PixelFormat::Bgra, bgra)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -200,20 +306,25 @@ impl MacInputInjector {
         }
     }
 
-    fn post_key(vk: CGKeyCode, pressed: bool, flags: CGEventFlags) -> Result<(), PlatformError> {
-        unsafe {
-            let ev = CGEventCreateKeyboardEvent(null(), vk, pressed);
-            if ev.is_null() {
-                return Err(PlatformError::InputFailed(
-                    "CGEventCreateKeyboardEvent returned null".into(),
-                ));
-            }
-            if flags != 0 {
-                CGEventSetFlags(ev, flags);
-            }
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
-            CFRelease(ev.cast());
+    fn post_mouse(ev_type: CGEventType, point: CGPoint, cg_btn: CGMouseButton) {
+        // SAFETY: `CGEventCreateMouseEvent` returns an owned `CGEventRef` wrapped in RAII `CgEvent`.
+        let ev =
+            unsafe { CgEvent::from_raw(CGEventCreateMouseEvent(null(), ev_type, point, cg_btn)) };
+        if let Some(ev) = ev {
+            ev.post();
         }
+    }
+
+    fn post_key(vk: CGKeyCode, pressed: bool, flags: CGEventFlags) -> Result<(), PlatformError> {
+        // SAFETY: `CGEventCreateKeyboardEvent` returns an owned `CGEventRef` wrapped in RAII `CgEvent`.
+        let ev = unsafe { CgEvent::from_raw(CGEventCreateKeyboardEvent(null(), vk, pressed)) }
+            .ok_or_else(|| {
+                PlatformError::InputFailed("CGEventCreateKeyboardEvent returned null".into())
+            })?;
+        if flags != 0 {
+            ev.set_flags(flags);
+        }
+        ev.post();
         Ok(())
     }
 }
@@ -233,72 +344,56 @@ impl InputInjector for MacInputInjector {
         button: u8,
         delta_y: f32,
     ) -> Result<(), PlatformError> {
-        unsafe {
+        // SAFETY: Stateless CoreGraphics main display size queries.
+        let (width, height) = unsafe {
             let display = CGMainDisplayID();
-            let width = CGDisplayPixelsWide(display).max(1) as f64;
-            let height = CGDisplayPixelsHigh(display).max(1) as f64;
-            let point = CGPoint {
-                x: (x_norm.clamp(0.0, 1.0) as f64) * (width - 1.0),
-                y: (y_norm.clamp(0.0, 1.0) as f64) * (height - 1.0),
-            };
+            (
+                CGDisplayPixelsWide(display).max(1) as f64,
+                CGDisplayPixelsHigh(display).max(1) as f64,
+            )
+        };
+        let point = CGPoint {
+            x: (x_norm.clamp(0.0, 1.0) as f64) * (width - 1.0),
+            y: (y_norm.clamp(0.0, 1.0) as f64) * (height - 1.0),
+        };
 
-            match action {
-                PointerAction::Move => {
-                    let (ev_type, cg_btn) = self.move_event_for_held();
-                    let ev = CGEventCreateMouseEvent(null(), ev_type, point, cg_btn);
-                    if !ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                        CFRelease(ev.cast());
-                    }
-                }
-                PointerAction::Down => {
-                    self.held_buttons |= Self::button_bit(button);
-                    let (ev_type, cg_btn) = match button {
-                        1 => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
-                        2 => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
-                        _ => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
-                    };
-                    let ev = CGEventCreateMouseEvent(null(), ev_type, point, cg_btn);
-                    if !ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                        CFRelease(ev.cast());
-                    }
-                }
-                PointerAction::Up => {
-                    self.held_buttons &= !Self::button_bit(button);
-                    let (ev_type, cg_btn) = match button {
-                        1 => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
-                        2 => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
-                        _ => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
-                    };
-                    let ev = CGEventCreateMouseEvent(null(), ev_type, point, cg_btn);
-                    if !ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                        CFRelease(ev.cast());
-                    }
-                }
-                PointerAction::Scroll => {
-                    let move_ev = CGEventCreateMouseEvent(
-                        null(),
-                        K_CG_EVENT_MOUSE_MOVED,
-                        point,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                    );
-                    if !move_ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
-                        CFRelease(move_ev.cast());
-                    }
-                    let lines = (delta_y * 3.0).round() as i32;
-                    let scroll_ev = CGEventCreateScrollWheelEvent(
+        match action {
+            PointerAction::Move => {
+                let (ev_type, cg_btn) = self.move_event_for_held();
+                Self::post_mouse(ev_type, point, cg_btn);
+            }
+            PointerAction::Down => {
+                self.held_buttons |= Self::button_bit(button);
+                let (ev_type, cg_btn) = match button {
+                    1 => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
+                    2 => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
+                    _ => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
+                };
+                Self::post_mouse(ev_type, point, cg_btn);
+            }
+            PointerAction::Up => {
+                self.held_buttons &= !Self::button_bit(button);
+                let (ev_type, cg_btn) = match button {
+                    1 => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
+                    2 => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
+                    _ => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
+                };
+                Self::post_mouse(ev_type, point, cg_btn);
+            }
+            PointerAction::Scroll => {
+                Self::post_mouse(K_CG_EVENT_MOUSE_MOVED, point, K_CG_MOUSE_BUTTON_LEFT);
+                let lines = (delta_y * 3.0).round() as i32;
+                // SAFETY: `CGEventCreateScrollWheelEvent` returns an owned `CGEventRef` wrapped in RAII `CgEvent`.
+                let scroll_ev = unsafe {
+                    CgEvent::from_raw(CGEventCreateScrollWheelEvent(
                         null(),
                         K_CG_SCROLL_EVENT_UNIT_LINE,
                         1,
                         lines,
-                    );
-                    if !scroll_ev.is_null() {
-                        CGEventPost(K_CG_HID_EVENT_TAP, scroll_ev);
-                        CFRelease(scroll_ev.cast());
-                    }
+                    ))
+                };
+                if let Some(ev) = scroll_ev {
+                    ev.post();
                 }
             }
         }
@@ -333,22 +428,18 @@ impl InputInjector for MacInputInjector {
     fn inject_android_nav(&mut self, action: AndroidNavButton) -> Result<(), PlatformError> {
         match action {
             AndroidNavButton::Back => {
-                // Cmd + [
                 Self::post_key(33, true, K_CG_EVENT_FLAG_MASK_COMMAND)?;
                 Self::post_key(33, false, K_CG_EVENT_FLAG_MASK_COMMAND)?;
             }
             AndroidNavButton::Home => {
-                // Cmd + H
                 Self::post_key(4, true, K_CG_EVENT_FLAG_MASK_COMMAND)?;
                 Self::post_key(4, false, K_CG_EVENT_FLAG_MASK_COMMAND)?;
             }
             AndroidNavButton::Recents => {
-                // Cmd + Tab
                 Self::post_key(48, true, K_CG_EVENT_FLAG_MASK_COMMAND)?;
                 Self::post_key(48, false, K_CG_EVENT_FLAG_MASK_COMMAND)?;
             }
             AndroidNavButton::Notifications | AndroidNavButton::PowerDialog => {
-                // Escape
                 Self::post_key(53, true, 0)?;
                 Self::post_key(53, false, 0)?;
             }
@@ -363,6 +454,7 @@ impl InputInjector for MacInputInjector {
 
 /// Detect primary macOS display `(width, height, refresh_hz)`.
 pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
+    // SAFETY: Stateless CoreGraphics main display dimension queries.
     unsafe {
         let display = CGMainDisplayID();
         if display != 0 {
@@ -374,54 +466,85 @@ pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
     (1920, 1080, 60)
 }
 
+/// Detect the macOS preferred user language via `defaults read -g AppleLanguages`.
+pub fn detect_os_locale() -> Option<String> {
+    let out = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line
+            .trim()
+            .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Return `~/Library/Application Support/w2w` configuration directory.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|p| {
+        PathBuf::from(p)
+            .join("Library")
+            .join("Application Support")
+            .join("w2w")
+    })
+}
+
 fn vk_to_macos_keycode(vk: u32) -> Option<CGKeyCode> {
     match vk {
-        0x08 => Some(51), // Delete/Backspace
-        0x09 => Some(48), // Tab
-        0x0D => Some(36), // Return
-        0x1B => Some(53), // Escape
-        0x20 => Some(49), // Space
+        0x08 => Some(51),  // Delete/Backspace
+        0x09 => Some(48),  // Tab
+        0x0D => Some(36),  // Return
+        0x1B => Some(53),  // Escape
+        0x20 => Some(49),  // Space
         0x25 => Some(123), // Left
         0x26 => Some(126), // Up
         0x27 => Some(124), // Right
         0x28 => Some(125), // Down
         0x2E => Some(117), // Forward Delete
-        0x30 => Some(29), // 0
-        0x31 => Some(18), // 1
-        0x32 => Some(19), // 2
-        0x33 => Some(20), // 3
-        0x34 => Some(21), // 4
-        0x35 => Some(23), // 5
-        0x36 => Some(22), // 6
-        0x37 => Some(26), // 7
-        0x38 => Some(28), // 8
-        0x39 => Some(25), // 9
-        0x41 => Some(0),  // A
-        0x42 => Some(11), // B
-        0x43 => Some(8),  // C
-        0x44 => Some(2),  // D
-        0x45 => Some(14), // E
-        0x46 => Some(3),  // F
-        0x47 => Some(5),  // G
-        0x48 => Some(4),  // H
-        0x49 => Some(34), // I
-        0x4A => Some(38), // J
-        0x4B => Some(40), // K
-        0x4C => Some(37), // L
-        0x4D => Some(46), // M
-        0x4E => Some(45), // N
-        0x4F => Some(31), // O
-        0x50 => Some(35), // P
-        0x51 => Some(12), // Q
-        0x52 => Some(15), // R
-        0x53 => Some(1),  // S
-        0x54 => Some(17), // T
-        0x55 => Some(32), // U
-        0x56 => Some(9),  // V
-        0x57 => Some(13), // W
-        0x58 => Some(7),  // X
-        0x59 => Some(16), // Y
-        0x5A => Some(6),  // Z
+        0x30 => Some(29),  // 0
+        0x31 => Some(18),  // 1
+        0x32 => Some(19),  // 2
+        0x33 => Some(20),  // 3
+        0x34 => Some(21),  // 4
+        0x35 => Some(23),  // 5
+        0x36 => Some(22),  // 6
+        0x37 => Some(26),  // 7
+        0x38 => Some(28),  // 8
+        0x39 => Some(25),  // 9
+        0x41 => Some(0),   // A
+        0x42 => Some(11),  // B
+        0x43 => Some(8),   // C
+        0x44 => Some(2),   // D
+        0x45 => Some(14),  // E
+        0x46 => Some(3),   // F
+        0x47 => Some(5),   // G
+        0x48 => Some(4),   // H
+        0x49 => Some(34),  // I
+        0x4A => Some(38),  // J
+        0x4B => Some(40),  // K
+        0x4C => Some(37),  // L
+        0x4D => Some(46),  // M
+        0x4E => Some(45),  // N
+        0x4F => Some(31),  // O
+        0x50 => Some(35),  // P
+        0x51 => Some(12),  // Q
+        0x52 => Some(15),  // R
+        0x53 => Some(1),   // S
+        0x54 => Some(17),  // T
+        0x55 => Some(32),  // U
+        0x56 => Some(9),   // V
+        0x57 => Some(13),  // W
+        0x58 => Some(7),   // X
+        0x59 => Some(16),  // Y
+        0x5A => Some(6),   // Z
         0x70 => Some(122), // F1
         0x71 => Some(120), // F2
         0x72 => Some(99),  // F3

@@ -1,0 +1,683 @@
+//! Shared Controller control-plane state machine (`ControllerSessionCore`),
+//! lock-minimal video `FrameDeliverer`, encrypted Gaming UDP negotiation, and
+//! real-time audio playback sink (`ControllerAudioSink`, `w2w-ctrl-audio-rx`).
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use w2w_core::{
+    derive_gaming_keys, diagnose_connection, probe_udp_peer, GamingKeypair, GamingUdpSocket,
+};
+use w2w_proto::{
+    AudioCodec, AudioFrame, ControlMessage, ImaAdpcmDecoder, MediaFrame, MediaFrameHeader, NatType,
+    NetworkProfile, Platform, VideoCodec, CAP_AUDIO, CAP_KEYFRAME_REQUEST, CAP_UDP_MEDIA,
+    DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_SAMPLE_RATE, LOCAL_CAPABILITIES,
+};
+
+use crate::audio::{create_native_audio_player, AudioPlaybackBackend, NullAudioPlayer};
+use crate::codec::{AutoVideoDecoder, VideoDecoder};
+use crate::gaming_transport::CtrlGamingUdpChannel;
+use crate::logger::{log_error, log_info, log_warn};
+use crate::platform::detect_local_display_capabilities;
+use crate::session::codec_display_name;
+use crate::session::host::gaming::local_display_capabilities_msg;
+use crate::session::network::now_unix_ms;
+use crate::session::state::{ControllerPhase, DecodedRemoteFrame, RemoteDisplayInfo, SessionStore};
+
+/// Maximum buffered incoming audio frames before dropping stale audio (6 * 10ms = 60ms ceiling).
+const CTRL_AUDIO_QUEUE_CAPACITY: usize = 6;
+
+/// Transport-agnostic control sink implemented by DirectStream and WebRTC controller loops.
+pub(crate) trait ControllerControlSink {
+    fn send_control(&mut self, msg: &ControlMessage) -> Result<(), String>;
+}
+
+/// Cloneable, non-blocking handle for feeding decoded/received [`AudioFrame`]s (from either
+/// `"WA"` DirectStream TCP or `W2U 0x07` Gaming UDP) into the single `w2w-ctrl-audio-rx` thread.
+#[derive(Clone)]
+pub(crate) struct ControllerAudioTx {
+    tx: SyncSender<AudioFrame>,
+    audio_enabled: Arc<AtomicBool>,
+}
+
+impl ControllerAudioTx {
+    pub fn push(&self, frame: AudioFrame) {
+        if !self.audio_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+/// Dedicated Controller real-time audio decode + playback thread (`w2w-ctrl-audio-rx`).
+pub(crate) struct ControllerAudioSink {
+    tx: Option<SyncSender<AudioFrame>>,
+    audio_enabled: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ControllerAudioSink {
+    pub fn start(shared: Arc<SessionStore>) -> (Self, ControllerAudioTx) {
+        let (tx, rx) = mpsc::sync_channel::<AudioFrame>(CTRL_AUDIO_QUEUE_CAPACITY);
+        let audio_enabled = Arc::clone(&shared.audio_enabled);
+        let tx_handle = ControllerAudioTx {
+            tx: tx.clone(),
+            audio_enabled: Arc::clone(&audio_enabled),
+        };
+
+        let t_shared = Arc::clone(&shared);
+        let t_enabled = Arc::clone(&audio_enabled);
+
+        let thread = thread::Builder::new()
+            .name("w2w-ctrl-audio-rx".into())
+            .spawn(move || {
+                let mut player: Box<dyn AudioPlaybackBackend> = match create_native_audio_player() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        log_warn(
+                            "audio",
+                            format!("Native audio playback unavailable ({err}), using null-audio"),
+                        );
+                        Box::new(NullAudioPlayer::new())
+                    }
+                };
+                let backend_name = player.backend_name().to_string();
+                let mut last_muted = !t_enabled.load(Ordering::Acquire);
+                player.set_muted(last_muted);
+
+                if let Ok(mut c) = t_shared.controller.lock() {
+                    c.audio_backend = backend_name.clone();
+                    c.audio_enabled = !last_muted;
+                }
+                log_info(
+                    "audio",
+                    format!("Controller audio sink ready (backend='{backend_name}')"),
+                );
+
+                let adpcm_dec = ImaAdpcmDecoder::new();
+                let mut pcm_buf: Vec<i16> = Vec::with_capacity(2048);
+                let mut marked_active = false;
+
+                while let Ok(frame) = rx.recv() {
+                    if t_shared.shutdown_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let muted = !t_enabled.load(Ordering::Acquire);
+                    if muted != last_muted {
+                        player.set_muted(muted);
+                        last_muted = muted;
+                        if let Ok(mut c) = t_shared.controller.lock() {
+                            c.audio_active = !muted && marked_active;
+                        }
+                    }
+                    if muted {
+                        continue;
+                    }
+
+                    let channels = frame.header.channels;
+                    let samples_per_ch = frame.header.samples_per_channel as usize;
+                    let total_samples = samples_per_ch.saturating_mul(channels as usize);
+                    if total_samples == 0 || total_samples > 32_768 {
+                        continue;
+                    }
+
+                    let decoded_ok = match frame.header.codec {
+                        AudioCodec::Adpcm => {
+                            if pcm_buf.len() < total_samples {
+                                pcm_buf.resize(total_samples, 0);
+                            }
+                            adpcm_dec
+                                .decode_block_into(
+                                    channels,
+                                    samples_per_ch,
+                                    &frame.payload,
+                                    &mut pcm_buf[..total_samples],
+                                )
+                                .is_ok()
+                        }
+                        AudioCodec::Pcm16 => {
+                            let needed_bytes = total_samples * 2;
+                            if frame.payload.len() >= needed_bytes {
+                                pcm_buf.clear();
+                                for chunk in frame.payload[..needed_bytes].as_chunks::<2>().0 {
+                                    pcm_buf.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AudioCodec::Opus => false,
+                    };
+
+                    if decoded_ok {
+                        if !marked_active {
+                            marked_active = true;
+                            if let Ok(mut c) = t_shared.controller.lock() {
+                                c.audio_active = true;
+                            }
+                            t_shared.request_ui_repaint();
+                        }
+                        if let Err(err) = player.play_pcm(&pcm_buf[..total_samples]) {
+                            log_warn("audio", format!("Controller audio playback error: {err}"));
+                        }
+                    }
+                }
+
+                if let Ok(mut c) = t_shared.controller.lock() {
+                    c.audio_active = false;
+                }
+                log_info("audio", "Controller audio playback thread stopped");
+            })
+            .ok();
+
+        (
+            Self {
+                tx: Some(tx),
+                audio_enabled,
+                thread,
+            },
+            tx_handle,
+        )
+    }
+
+    pub fn shutdown(&mut self) {
+        self.audio_enabled.store(false, Ordering::Release);
+        // Drop our held sender clone; once all ControllerAudioTx clones drop, recv() returns Err.
+        let _ = self.tx.take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ControllerAudioSink {
+    fn drop(&mut self) {
+        let _ = self.tx.take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Build an `AudioConfig` control message reflecting the Controller's current audio preference.
+pub(crate) fn build_audio_config_msg(enabled: bool) -> ControlMessage {
+    ControlMessage::AudioConfig {
+        enabled,
+        sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE,
+        channels: DEFAULT_AUDIO_CHANNELS,
+        codec: AudioCodec::Adpcm,
+        frame_duration_ms: 10,
+    }
+}
+
+/// Lock-minimal encoded video frame deliverer for both CPU/egui viewer and Windows D3D11 240Hz viewer.
+/// Caches `last_resolution` and `last_codec_label` locally to avoid locking `shared.controller` per frame.
+pub(crate) struct FrameDeliverer {
+    decoder: AutoVideoDecoder,
+    frame_seq: u64,
+    fps_frames: u32,
+    fps_window_start: Instant,
+    byte_accum: usize,
+    last_resolution: (u32, u32),
+    last_codec_label: &'static str,
+}
+
+impl FrameDeliverer {
+    pub fn new() -> Self {
+        Self {
+            decoder: AutoVideoDecoder::new(),
+            frame_seq: 0,
+            fps_frames: 0,
+            fps_window_start: Instant::now(),
+            byte_accum: 0,
+            last_resolution: (0, 0),
+            last_codec_label: "",
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver(
+        &mut self,
+        shared: &Arc<SessionStore>,
+        codec: VideoCodec,
+        rot_deg: u16,
+        width: u16,
+        height: u16,
+        payload: &[u8],
+    ) {
+        self.byte_accum += payload.len();
+
+        // Zero-copy fast path: when Windows D3D11 Flip-Model 240Hz viewer is active, feed Annex-B directly!
+        #[cfg(target_os = "windows")]
+        if shared.gaming.d3d11_viewer_active.load(Ordering::Acquire)
+            && matches!(codec, VideoCodec::H264 | VideoCodec::Hevc)
+        {
+            if let Ok(guard) = shared.gaming.d3d11_viewer.read() {
+                if let Some(viewer) = guard.as_ref() {
+                    viewer.push_encoded_frame(crate::gpu_win::ViewerEncodedFrame {
+                        codec,
+                        width,
+                        height,
+                        payload: payload.to_vec(),
+                    });
+                    self.fps_frames += 1;
+                    let elapsed = self.fps_window_start.elapsed().as_secs_f32();
+                    if elapsed >= 0.8 {
+                        let fps = viewer.presented_fps().max(self.fps_frames as f32 / elapsed);
+                        let kbps = (self.byte_accum as f32 * 8.0 / 1000.0) / elapsed;
+                        let clabel = codec_display_name(codec);
+                        let res = (width as u32, height as u32);
+                        let mut c = shared.controller.lock().unwrap();
+                        c.fps = fps;
+                        c.bitrate_kbps = kbps;
+                        c.resolution = res;
+                        c.codec_label = clabel.into();
+                        self.last_resolution = res;
+                        self.last_codec_label = clabel;
+                        self.fps_frames = 0;
+                        self.byte_accum = 0;
+                        self.fps_window_start = Instant::now();
+                    }
+                    return;
+                }
+            }
+        }
+
+        let media = MediaFrame {
+            header: MediaFrameHeader {
+                codec,
+                flags: 0,
+                width,
+                height,
+                seq: (self.frame_seq as u32).wrapping_add(1),
+                timestamp_ms: now_unix_ms(),
+                payload_len: payload.len() as u32,
+            },
+            payload: payload.to_vec(),
+        };
+        if let Ok(Some(decoded)) = self.decoder.decode(&media) {
+            self.frame_seq += 1;
+            self.fps_frames += 1;
+            let w = decoded.width;
+            let h = decoded.height;
+            *shared.latest_frame.lock().unwrap() = Some(Arc::new(DecodedRemoteFrame {
+                seq: self.frame_seq,
+                width: w,
+                height: h,
+                rotation_deg: rot_deg,
+                codec,
+                rgba: decoded.rgba,
+            }));
+
+            let clabel = codec_display_name(codec);
+            let elapsed = self.fps_window_start.elapsed().as_secs_f32();
+            if elapsed >= 0.8 {
+                let fps = self.fps_frames as f32 / elapsed;
+                let kbps = (self.byte_accum as f32 * 8.0 / 1000.0) / elapsed;
+                let mut c = shared.controller.lock().unwrap();
+                c.fps = fps;
+                if kbps > 0.0 {
+                    c.bitrate_kbps = kbps;
+                }
+                c.resolution = (w, h);
+                c.codec_label = clabel.into();
+                self.last_resolution = (w, h);
+                self.last_codec_label = clabel;
+                self.fps_frames = 0;
+                self.byte_accum = 0;
+                self.fps_window_start = Instant::now();
+            } else if self.last_resolution != (w, h) || self.last_codec_label != clabel {
+                let mut c = shared.controller.lock().unwrap();
+                c.resolution = (w, h);
+                c.codec_label = clabel.into();
+                self.last_resolution = (w, h);
+                self.last_codec_label = clabel;
+            }
+            shared.request_ui_repaint();
+        }
+    }
+}
+
+pub(crate) struct PendingCtrlGamingOffer {
+    pub keypair: GamingKeypair,
+    pub socket: GamingUdpSocket,
+    pub peer_ip: IpAddr,
+}
+
+pub(crate) fn local_preferred_gaming_codec() -> VideoCodec {
+    #[cfg(target_os = "windows")]
+    {
+        if crate::gpu_win::probe_hw_video_capabilities().hevc_hw_dec {
+            return VideoCodec::Hevc;
+        }
+    }
+    VideoCodec::H264
+}
+
+pub(crate) fn prepare_ctrl_gaming_offer(
+    shared: &SessionStore,
+    peer_ip: IpAddr,
+) -> Option<(PendingCtrlGamingOffer, ControlMessage)> {
+    let bind_addr: SocketAddr = if peer_ip.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let socket = GamingUdpSocket::bind(bind_addr).ok()?;
+    let udp_port = socket.local_addr().ok()?.port();
+    let keypair = GamingKeypair::generate();
+    let (_w, _h, local_hz) = detect_local_display_capabilities();
+    let offer_msg = ControlMessage::GamingChannelOffer {
+        udp_port,
+        pubkey_sec1_b64: keypair.public_key_sec1_b64(),
+        preferred_codec: local_preferred_gaming_codec(),
+        target_fps: local_hz.clamp(60, 240),
+        target_bitrate_kbps: 30_000,
+        gaming_mode: shared.gaming.enabled.load(Ordering::Relaxed),
+    };
+    Some((
+        PendingCtrlGamingOffer {
+            keypair,
+            socket,
+            peer_ip,
+        },
+        offer_msg,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_ctrl_gaming_accept(
+    shared: &Arc<SessionStore>,
+    pending: PendingCtrlGamingOffer,
+    sas_code: &str,
+    host_udp_port: u16,
+    host_pub_b64: &str,
+    selected_codec: VideoCodec,
+    accepted_fps: u16,
+    last_rx_ms: Option<Arc<AtomicU64>>,
+    audio_tx: ControllerAudioTx,
+) -> Option<CtrlGamingUdpChannel> {
+    let (shared_secret, host_pub_sec1) = pending.keypair.diffie_hellman_b64(host_pub_b64).ok()?;
+    let keys = derive_gaming_keys(
+        &shared_secret,
+        sas_code,
+        &host_pub_sec1,
+        &pending.keypair.public_key_sec1(),
+    );
+    let (mut ctrl_tx, mut ctrl_rx) = keys.controller_ciphers();
+    let host_udp_addr = SocketAddr::new(pending.peer_ip, host_udp_port);
+
+    let rtt_us = match probe_udp_peer(
+        pending.socket.inner(),
+        host_udp_addr,
+        &mut ctrl_tx,
+        &mut ctrl_rx,
+        250,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            log_warn(
+                "gaming_udp",
+                format!(
+                    "Controller UDP probe to {host_udp_addr} failed ({e}); keeping reliable TCP/WebRTC stream"
+                ),
+            );
+            return None;
+        }
+    };
+
+    let cb_shared = Arc::clone(shared);
+    let mut deliverer = FrameDeliverer::new();
+
+    let chan = CtrlGamingUdpChannel::start(
+        pending.socket,
+        host_udp_addr,
+        ctrl_tx,
+        ctrl_rx,
+        rtt_us,
+        move |meta, bytes| {
+            if let Some(rx_ts) = last_rx_ms.as_ref() {
+                rx_ts.store(now_unix_ms(), Ordering::Relaxed);
+            }
+            let Ok(codec) = VideoCodec::try_from(meta.codec) else {
+                return;
+            };
+            let rot_deg = match (meta.flags & w2w_proto::FRAME_FLAG_ROTATION_MASK) >> 1 {
+                1 => 90,
+                2 => 180,
+                3 => 270,
+                _ => 0,
+            };
+            deliverer.deliver(&cb_shared, codec, rot_deg, meta.width, meta.height, bytes);
+        },
+        move |audio_frame| {
+            audio_tx.push(audio_frame);
+        },
+    )
+    .ok()?;
+
+    shared.gaming.set_ctrl_udp_input_tx(Some(chan.input_tx()));
+    {
+        let mut c = shared.controller.lock().unwrap();
+        c.udp_active = true;
+        c.rtt_ms = Some(((rtt_us + 500) / 1000) as u32);
+        c.target_fps = accepted_fps;
+        c.codec_label = codec_display_name(selected_codec).into();
+        c.hw_pipeline_label = if cfg!(target_os = "windows") {
+            "MF HW / D3D11".into()
+        } else {
+            "W2U UDP".into()
+        };
+    }
+    shared.update_lan_discovery_pause();
+    shared.request_ui_repaint();
+    log_info(
+        "gaming_udp",
+        format!(
+            "Controller Gaming UDP channel active with {host_udp_addr} (rtt={rtt_us}us, codec={selected_codec:?}, fps={accepted_fps})"
+        ),
+    );
+    Some(chan)
+}
+
+/// Outcome of processing one inbound [`ControlMessage`] inside [`ControllerSessionCore`].
+pub(crate) enum ControlOutcome {
+    Continue,
+    Approved,
+    GamingChannelReady(CtrlGamingUdpChannel),
+    Disconnected(String),
+    Rejected,
+}
+
+/// Shared control-plane state machine eliminating duplication between DirectStream and WebRTC.
+pub(crate) struct ControllerSessionCore {
+    pub remote_name: String,
+    pub remote_platform: Option<Platform>,
+    pub remote_addr: String,
+    pub transport_label: String,
+    pub sas_code: String,
+    pub peer_ip: Option<IpAddr>,
+    pub pending_offer: Option<PendingCtrlGamingOffer>,
+}
+
+impl ControllerSessionCore {
+    pub fn handle_control(
+        &mut self,
+        shared: &Arc<SessionStore>,
+        sink: &mut dyn ControllerControlSink,
+        last_rx_ms: Option<Arc<AtomicU64>>,
+        audio_tx: &ControllerAudioTx,
+        msg: ControlMessage,
+    ) -> ControlOutcome {
+        match msg {
+            ControlMessage::AuthDecision {
+                accepted,
+                reason,
+                caps,
+            } => {
+                if accepted {
+                    let effective_caps = LOCAL_CAPABILITIES & caps;
+                    log_info(
+                        "connect",
+                        format!(
+                            "Host approved session with '{}' via {} (SAS {}, peer_caps=0x{:X}, eff=0x{:X})",
+                            self.remote_name,
+                            self.transport_label,
+                            self.sas_code,
+                            caps,
+                            effective_caps
+                        ),
+                    );
+                    {
+                        let mut c = shared.controller.lock().unwrap();
+                        c.phase = ControllerPhase::Connected;
+                        c.gaming_mode = shared.gaming.enabled.load(Ordering::Relaxed);
+                        c.audio_enabled = shared.audio_enabled.load(Ordering::Acquire);
+                        c.status_text =
+                            format!("Connected to {} (SAS {})", self.remote_name, self.sas_code);
+                    }
+                    shared.update_lan_discovery_pause();
+                    shared.request_ui_repaint();
+
+                    let _ = sink.send_control(&local_display_capabilities_msg());
+                    if (effective_caps & CAP_UDP_MEDIA) != 0 {
+                        if let Some(pip) = self.peer_ip {
+                            if let Some((offer_state, offer_msg)) =
+                                prepare_ctrl_gaming_offer(shared, pip)
+                            {
+                                self.pending_offer = Some(offer_state);
+                                let _ = sink.send_control(&offer_msg);
+                            }
+                        }
+                    }
+                    if (effective_caps & CAP_AUDIO) != 0 {
+                        let audio_on = shared.audio_enabled.load(Ordering::Acquire);
+                        let _ = sink.send_control(&build_audio_config_msg(audio_on));
+                    }
+                    if (effective_caps & CAP_KEYFRAME_REQUEST) != 0 {
+                        let _ = sink.send_control(&ControlMessage::RequestKeyframe);
+                    }
+                    ControlOutcome::Approved
+                } else {
+                    let msg_text = reason.unwrap_or_else(|| "Host declined the request".into());
+                    log_warn(
+                        "connect",
+                        format!(
+                            "Host rejected session with '{}': {msg_text}",
+                            self.remote_name
+                        ),
+                    );
+                    set_controller_failure(
+                        shared,
+                        self.remote_platform,
+                        &self.remote_addr,
+                        &msg_text,
+                    );
+                    ControlOutcome::Rejected
+                }
+            }
+            ControlMessage::Ping { seq, sent_ms } => {
+                let _ = sink.send_control(&ControlMessage::Pong {
+                    seq,
+                    echoed_ms: sent_ms,
+                });
+                ControlOutcome::Continue
+            }
+            ControlMessage::Pong { echoed_ms, .. } => {
+                let rtt = now_unix_ms().saturating_sub(echoed_ms).min(u32::MAX as u64) as u32;
+                shared.controller.lock().unwrap().rtt_ms = Some(rtt);
+                shared.request_ui_repaint();
+                ControlOutcome::Continue
+            }
+            ControlMessage::DisplayInfo {
+                width,
+                height,
+                rotation_deg,
+                content_left,
+                content_top,
+                content_right,
+                content_bottom,
+            } => {
+                shared.controller.lock().unwrap().remote_display_info = Some(RemoteDisplayInfo {
+                    width,
+                    height,
+                    rotation_deg,
+                    content_left,
+                    content_top,
+                    content_right,
+                    content_bottom,
+                });
+                shared.request_ui_repaint();
+                ControlOutcome::Continue
+            }
+            ControlMessage::GamingChannelAccept {
+                udp_port,
+                pubkey_sec1_b64,
+                selected_codec,
+                accepted_fps,
+                accepted,
+            } => {
+                if accepted {
+                    if let Some(offer_state) = self.pending_offer.take() {
+                        if let Some(chan) = complete_ctrl_gaming_accept(
+                            shared,
+                            offer_state,
+                            &self.sas_code,
+                            udp_port,
+                            &pubkey_sec1_b64,
+                            selected_codec,
+                            accepted_fps,
+                            last_rx_ms,
+                            audio_tx.clone(),
+                        ) {
+                            return ControlOutcome::GamingChannelReady(chan);
+                        }
+                    }
+                } else {
+                    self.pending_offer = None;
+                }
+                ControlOutcome::Continue
+            }
+            ControlMessage::Disconnect { reason } => {
+                ControlOutcome::Disconnected(format!("Host ended session: {reason}"))
+            }
+            _ => ControlOutcome::Continue,
+        }
+    }
+}
+
+pub(crate) fn set_controller_failure(
+    shared: &Arc<SessionStore>,
+    remote_platform: Option<Platform>,
+    remote_addr: &str,
+    err_msg: &str,
+) {
+    log_error(
+        "connect",
+        format!("Controller failure ({remote_addr}): {err_msg}"),
+    );
+    let local_profile = shared.network.lock().unwrap().profile.clone();
+    let remote_profile = NetworkProfile {
+        platform: remote_platform.unwrap_or(Platform::Linux),
+        has_lan_ipv4: !remote_addr.contains('['),
+        has_global_ipv6: remote_addr.contains('['),
+        overlay_ips: Vec::new(),
+        nat_type: NatType::Unknown,
+        is_cellular: false,
+        public_endpoints: vec![remote_addr.to_string()],
+    };
+    let diag = diagnose_connection(&local_profile, &remote_profile, Some(err_msg));
+    let mut c = shared.controller.lock().unwrap();
+    c.phase = ControllerPhase::Disconnected;
+    c.status_text = format!("Failed: {err_msg}");
+    c.last_diagnostic = Some(diag);
+    drop(c);
+    shared.request_ui_repaint();
+}

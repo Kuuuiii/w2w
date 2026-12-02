@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::audio::AudioCodec;
 use crate::error::ProtoError;
 use crate::media::VideoCodec;
 use crate::types::Platform;
@@ -34,6 +35,9 @@ pub const CAP_INTRA_REFRESH: u32 = 1 << 8;
 /// Capability flag: peer supports HDR10 display/transport signaling.
 pub const CAP_HDR10: u32 = 1 << 9;
 
+/// Capability flag: peer supports real-time audio streaming (`AudioFrame` + `ControlMessage::AudioConfig`).
+pub const CAP_AUDIO: u32 = 1 << 10;
+
 /// Combined capability bitmask advertised by this build.
 pub const LOCAL_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST
     | CAP_DISPLAY_INFO
@@ -44,7 +48,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST
     | CAP_GAMING_240HZ
     | CAP_CODEC_HEVC
     | CAP_INTRA_REFRESH
-    | CAP_HDR10;
+    | CAP_HDR10
+    | CAP_AUDIO;
 
 fn default_one_f32() -> f32 {
     1.0
@@ -165,6 +170,14 @@ pub enum ControlMessage {
         target_fps: u16,
         target_bitrate_kbps: u32,
         preferred_codec: VideoCodec,
+    },
+    /// Real-time audio streaming negotiation and runtime enable/disable toggle.
+    AudioConfig {
+        enabled: bool,
+        sample_rate_hz: u16,
+        channels: u8,
+        codec: AudioCodec,
+        frame_duration_ms: u16,
     },
 }
 
@@ -331,6 +344,29 @@ impl ControlMessage {
                     }
                 }
             }
+            ControlMessage::AudioConfig {
+                enabled: true,
+                sample_rate_hz,
+                channels,
+                frame_duration_ms,
+                ..
+            } => {
+                if *sample_rate_hz == 0 {
+                    return Err(ProtoError::InvalidField(
+                        "enabled audio_config sample_rate_hz must be non-zero".into(),
+                    ));
+                }
+                if *channels != 1 && *channels != 2 {
+                    return Err(ProtoError::InvalidField(format!(
+                        "enabled audio_config channels must be 1 or 2, got {channels}"
+                    )));
+                }
+                if *frame_duration_ms == 0 || *frame_duration_ms > 100 {
+                    return Err(ProtoError::InvalidField(format!(
+                        "enabled audio_config frame_duration_ms must be 1..=100, got {frame_duration_ms}"
+                    )));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -387,7 +423,8 @@ impl ControlMessage {
             | "display_capabilities"
             | "gaming_channel_offer"
             | "gaming_channel_accept"
-            | "gaming_mode_config" => {
+            | "gaming_mode_config"
+            | "audio_config" => {
                 let msg: Self = serde_json::from_value(value)?;
                 msg.validate()?;
                 Ok(Some(msg))

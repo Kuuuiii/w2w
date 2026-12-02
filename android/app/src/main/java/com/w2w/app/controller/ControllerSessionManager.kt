@@ -5,32 +5,39 @@ import android.os.SystemClock
 import android.view.Surface
 import androidx.annotation.StringRes
 import com.w2w.app.R
-import com.w2w.app.host.ScreenCaptureService
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.log.AppLogger
+import com.w2w.app.media.ControllerAudioPlayer
+import com.w2w.app.media.DisplayCapabilitiesProvider
+import com.w2w.app.media.DisplayMode
+import com.w2w.app.media.HardwareCodecCatalog
 import com.w2w.app.network.ChannelKind
 import com.w2w.app.network.DiscoveredPeer
-import com.w2w.app.network.GamingUdpProtocol
+import com.w2w.app.network.GamingChannelNegotiator
 import com.w2w.app.network.GamingUdpTransport
+import com.w2w.app.network.HidInputMapper
 import com.w2w.app.network.LocalNetworkProfile
 import com.w2w.app.network.P2pDiagnosticException
 import com.w2w.app.network.P2pSession
 import com.w2w.app.network.P2pTransport
 import com.w2w.app.network.SixKroKeyTracker
+import com.w2w.app.protocol.AudioCodec
+import com.w2w.app.protocol.ControlMessage
+import com.w2w.app.protocol.DiagnosticSeverity
+import com.w2w.app.protocol.DiagnosticTriplet
+import com.w2w.app.protocol.IceCandidateInfo
+import com.w2w.app.protocol.NavActionType
+import com.w2w.app.protocol.PointerAction
+import com.w2w.app.protocol.VideoCodec
 import com.w2w.app.protocol.W2wProtocol
-import com.w2w.app.protocol.W2wProtocol.ControlMessage
-import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
-import com.w2w.app.protocol.W2wProtocol.DiagnosticTriplet
-import com.w2w.app.ui.DisplayMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
@@ -56,7 +63,8 @@ data class ControllerSessionSnapshot(
     val effectiveCaps: Int = 0,
     val gamingModeEnabled: Boolean = false,
     val udpActive: Boolean = false,
-    val activeCodec: W2wProtocol.VideoCodec = W2wProtocol.VideoCodec.H264,
+    val activeCodec: VideoCodec = VideoCodec.H264,
+    val audioEnabled: Boolean = true,
     val pointerCaptured: Boolean = false,
     val displayInfo: ControlMessage.DisplayInfo? = null,
     val peerDisplayCapabilities: ControlMessage.DisplayCapabilities? = null,
@@ -70,6 +78,7 @@ class ControllerSessionManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val renderer = VideoDecoderRenderer()
+    private val audioPlayer = ControllerAudioPlayer()
     private val keyTracker = SixKroKeyTracker()
 
     private val _snapshot = MutableStateFlow(
@@ -97,14 +106,11 @@ class ControllerSessionManager(
     @Volatile
     private var effectiveCaps: Int = 0
 
-    private val udpInputSeq = AtomicLong(1L)
-
-    // Single-consumer ordered control event queue: coalesces consecutive PointerEvent(MOVE)
-    // while strictly preserving order of DOWN / UP / SCROLL / KeyEvent / AndroidNavAction.
-    private val controlQueueLock = Any()
-    private val controlQueue = ArrayDeque<ControlMessage>(64)
-    private val controlQueueSignal = Channel<Unit>(Channel.CONFLATED)
-    private var controlSenderJob: Job? = null
+    private val inputDispatcher = ControllerInputDispatcher(
+        scope = scope,
+        sessionProvider = { activeSession },
+        udpProvider = { activeUdp }
+    )
 
     private val lastKeyframeReqMs = AtomicLong(0L)
     private var frameCountWindow = 0
@@ -126,57 +132,7 @@ class ControllerSessionManager(
         renderer.onKeyframeNeeded = {
             requestKeyframeIfNegotiated()
         }
-        startControlSenderLoop()
-    }
-
-    private fun startControlSenderLoop() {
-        controlSenderJob?.cancel()
-        controlSenderJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                controlQueueSignal.receive()
-                while (isActive) {
-                    val nextMsg = synchronized(controlQueueLock) {
-                        if (controlQueue.isNotEmpty()) controlQueue.removeFirst() else null
-                    } ?: break
-                    val session = activeSession
-                    if (session != null && !session.isClosed) {
-                        session.sendControl(nextMsg)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun enqueueControl(message: ControlMessage) {
-        synchronized(controlQueueLock) {
-            if (message is ControlMessage.PointerEvent && message.action == W2wProtocol.PointerAction.MOVE) {
-                val tail = controlQueue.lastOrNull()
-                if (tail is ControlMessage.PointerEvent &&
-                    tail.action == W2wProtocol.PointerAction.MOVE &&
-                    tail.button == message.button
-                ) {
-                    controlQueue.removeLast()
-                }
-            }
-            if (controlQueue.size >= MAX_CONTROL_QUEUE_SIZE) {
-                val iter = controlQueue.iterator()
-                while (iter.hasNext()) {
-                    val item = iter.next()
-                    if (item is ControlMessage.PointerEvent && item.action == W2wProtocol.PointerAction.MOVE) {
-                        iter.remove()
-                        break
-                    }
-                }
-            }
-            controlQueue.addLast(message)
-        }
-        controlQueueSignal.trySend(Unit)
-    }
-
-    private fun clearControlQueue() {
-        synchronized(controlQueueLock) {
-            controlQueue.clear()
-        }
+        inputDispatcher.start()
     }
 
     private fun s(@StringRes resId: Int, vararg args: Any): String =
@@ -207,6 +163,30 @@ class ControllerSessionManager(
         }
     }
 
+    fun setAudioEnabled(enabled: Boolean) {
+        audioPlayer.setMuted(!enabled)
+        if (_snapshot.value.audioEnabled != enabled) {
+            _snapshot.value = _snapshot.value.copy(audioEnabled = enabled)
+        }
+        if (_snapshot.value.state == ControllerConnState.CONNECTED &&
+            (effectiveCaps and W2wProtocol.CAP_AUDIO) != 0
+        ) {
+            inputDispatcher.enqueueControl(
+                ControlMessage.AudioConfig(
+                    enabled = enabled,
+                    sampleRateHz = 48_000,
+                    channels = 2,
+                    codec = AudioCodec.ADPCM,
+                    frameDurationMs = 10
+                )
+            )
+        }
+    }
+
+    fun toggleAudio() {
+        setAudioEnabled(!_snapshot.value.audioEnabled)
+    }
+
     fun attachSurface(surface: Surface?) {
         currentSurface = surface
         renderer.attachSurface(surface)
@@ -223,7 +203,7 @@ class ControllerSessionManager(
         if (!force && now - prev < KEYFRAME_REQ_COOLDOWN_MS) return
         if (force || lastKeyframeReqMs.compareAndSet(prev, now)) {
             if (force) lastKeyframeReqMs.set(now)
-            enqueueControl(ControlMessage.RequestKeyframe)
+            inputDispatcher.enqueueControl(ControlMessage.RequestKeyframe)
         }
     }
 
@@ -231,17 +211,17 @@ class ControllerSessionManager(
         val current = _snapshot.value
         if (current.state != ControllerConnState.CONNECTED) return
         val nextEnabled = !current.gamingModeEnabled
-        val localCaps = ScreenCaptureService.queryLocalDisplayCapabilities(appContext)
+        val localCaps = DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(appContext)
         val peerCaps = current.peerDisplayCapabilities
-        val hevcSupportedBoth = VideoDecoderRenderer.isHardwareHevcDecodeSupported() &&
+        val hevcSupportedBoth = HardwareCodecCatalog.isHardwareHevcDecodeSupported() &&
             ((effectiveCaps and W2wProtocol.CAP_CODEC_HEVC) != 0) &&
             (peerCaps == null || peerCaps.supportsHevc)
         val preferredCodec = if (nextEnabled && hevcSupportedBoth) {
-            W2wProtocol.VideoCodec.HEVC
-        } else if (hevcSupportedBoth && current.activeCodec == W2wProtocol.VideoCodec.HEVC) {
-            W2wProtocol.VideoCodec.HEVC
+            VideoCodec.HEVC
+        } else if (hevcSupportedBoth && current.activeCodec == VideoCodec.HEVC) {
+            VideoCodec.HEVC
         } else {
-            W2wProtocol.VideoCodec.H264
+            VideoCodec.H264
         }
         val maxHz = if (peerCaps != null && peerCaps.maxRefreshHz > 0) {
             minOf(localCaps.maxRefreshHz, peerCaps.maxRefreshHz)
@@ -261,7 +241,7 @@ class ControllerSessionManager(
             "Gaming Mode toggled -> enabled=$nextEnabled, fps=$targetFps, bitrate=${targetBitrateKbps}kbps, codec=${preferredCodec.wireName}"
         )
 
-        enqueueControl(
+        inputDispatcher.enqueueControl(
             ControlMessage.GamingModeConfig(
                 enabled = nextEnabled,
                 targetFps = targetFps,
@@ -286,24 +266,12 @@ class ControllerSessionManager(
         AppLogger.i("Controller", "Connecting to discovered peer '${peer.deviceName}' (${peer.primaryIp}:${peer.signalPort})")
         val candidates = buildList {
             peer.overlayIps.forEach { ip ->
-                add(W2wProtocol.IceCandidateInfo(ip = ip, port = peer.signalPort, kind = "overlay"))
+                add(IceCandidateInfo(ip = ip, port = peer.signalPort, kind = "overlay"))
             }
-            add(
-                W2wProtocol.IceCandidateInfo(
-                    ip = peer.primaryIp,
-                    port = peer.signalPort,
-                    kind = peer.channelKind.wireName
-                )
-            )
+            add(IceCandidateInfo(ip = peer.primaryIp, port = peer.signalPort, kind = peer.channelKind.wireName))
         }
         val sas = W2wProtocol.deriveSas4(localDeviceName, peer.deviceId, System.currentTimeMillis().toString())
-        connectInternal(
-            remoteName = peer.deviceName,
-            remotePlatform = peer.platform,
-            candidates = candidates,
-            sasCode = sas,
-            localProfile = localProfile
-        )
+        connectInternal(peer.deviceName, peer.platform, candidates, sas, localProfile)
     }
 
     fun connectDirectAddress(
@@ -315,19 +283,8 @@ class ControllerSessionManager(
         val displayEndpoint = P2pTransport.formatEndpoint(host, port)
         val sas = W2wProtocol.deriveSas4(localDeviceName, displayEndpoint, System.currentTimeMillis().toString())
         AppLogger.i("Controller", "Connecting direct target $displayEndpoint (kind=$kind, sas=$sas)")
-        val candidate = W2wProtocol.IceCandidateInfo(
-            ip = host,
-            port = port,
-            kind = kind,
-            transport = "tcp"
-        )
-        connectInternal(
-            remoteName = displayEndpoint,
-            remotePlatform = "direct",
-            candidates = listOf(candidate),
-            sasCode = sas,
-            localProfile = localProfile
-        )
+        val candidate = IceCandidateInfo(ip = host, port = port, kind = kind, transport = "tcp")
+        connectInternal(displayEndpoint, "direct", listOf(candidate), sas, localProfile)
     }
 
     fun connectWithOfflineCode(code: String, localProfile: LocalNetworkProfile) {
@@ -335,6 +292,7 @@ class ControllerSessionManager(
             AppLogger.w("Controller", "Offline code parse failed: ${err.message}")
             _snapshot.value = ControllerSessionSnapshot(
                 state = ControllerConnState.DISCONNECTED,
+                audioEnabled = _snapshot.value.audioEnabled,
                 statusText = s(R.string.ctrl_status_code_parse_failed),
                 lastDiagnostic = DiagnosticTriplet(
                     localNet = localProfile.summaryLabel,
@@ -351,22 +309,17 @@ class ControllerSessionManager(
             "Controller",
             "Decoded offline code for '${signal.deviceName}' (${signal.platform}), ${signal.sdpMin.candidates.size} candidates, sas=$sas"
         )
-        connectInternal(
-            remoteName = signal.deviceName,
-            remotePlatform = signal.platform,
-            candidates = signal.sdpMin.candidates,
-            sasCode = sas,
-            localProfile = localProfile
-        )
+        connectInternal(signal.deviceName, signal.platform, signal.sdpMin.candidates, sas, localProfile)
     }
 
     private fun connectInternal(
         remoteName: String,
         remotePlatform: String,
-        candidates: List<W2wProtocol.IceCandidateInfo>,
+        candidates: List<IceCandidateInfo>,
         sasCode: String,
         localProfile: LocalNetworkProfile
     ) {
+        val keepAudioEnabled = _snapshot.value.audioEnabled
         disconnect("reconnect")
         effectiveCaps = 0
         keyTracker.clear()
@@ -377,6 +330,7 @@ class ControllerSessionManager(
             remoteName = remoteName,
             remotePlatform = remotePlatform,
             sasCode = sasCode,
+            audioEnabled = keepAudioEnabled,
             statusText = s(R.string.ctrl_status_connecting, remoteName)
         )
 
@@ -395,6 +349,7 @@ class ControllerSessionManager(
                     state = ControllerConnState.DISCONNECTED,
                     remoteName = remoteName,
                     remotePlatform = remotePlatform,
+                    audioEnabled = keepAudioEnabled,
                     statusText = s(R.string.ctrl_status_connect_failed),
                     lastDiagnostic = diag
                 )
@@ -408,6 +363,7 @@ class ControllerSessionManager(
                     remoteAddress = session.remoteAddress,
                     channelKind = session.channelKind,
                     sasCode = sasCode,
+                    audioEnabled = keepAudioEnabled,
                     statusText = s(R.string.ctrl_status_awaiting, remoteName, sasCode)
                 )
 
@@ -418,6 +374,9 @@ class ControllerSessionManager(
                         renderer.renderFrame(frame)
                         updateFpsAndResolution(frame.header.width, frame.header.height)
                     },
+                    onAudioFrame = { audioFrame ->
+                        audioPlayer.playFrame(audioFrame)
+                    },
                     onRttUpdated = { rtt ->
                         if (activeUdp?.isActiveAndVerified != true) {
                             _snapshot.value = _snapshot.value.copy(rttMs = rtt)
@@ -427,7 +386,8 @@ class ControllerSessionManager(
                         if (activeSession === session) {
                             AppLogger.w("Controller", "Session with '$remoteName' disconnected: $reason")
                             closeUdpTransport()
-                            clearControlQueue()
+                            inputDispatcher.clear()
+                            audioPlayer.stop()
                             keyTracker.clear()
                             effectiveCaps = 0
                             _snapshot.value = _snapshot.value.copy(
@@ -463,6 +423,7 @@ class ControllerSessionManager(
                 if (message.accepted) {
                     val negotiated = message.caps and W2wProtocol.LOCAL_CAPABILITIES
                     effectiveCaps = negotiated
+                    audioPlayer.setMuted(!_snapshot.value.audioEnabled)
                     AppLogger.i("Controller", "Host approved session (SAS=${_snapshot.value.sasCode}, caps=$negotiated)")
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.CONNECTED,
@@ -470,18 +431,28 @@ class ControllerSessionManager(
                         statusText = s(R.string.ctrl_status_connected, _snapshot.value.sasCode),
                         lastDiagnostic = null
                     )
-                    // Send immediate Ping + DisplayCapabilities
-                    enqueueControl(ControlMessage.Ping(seq = 0L, sentMs = System.currentTimeMillis()))
-                    val localCaps = ScreenCaptureService.queryLocalDisplayCapabilities(appContext)
-                    enqueueControl(localCaps)
+                    inputDispatcher.enqueueControl(ControlMessage.Ping(seq = 0L, sentMs = System.currentTimeMillis()))
+                    val localCaps = DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(appContext)
+                    inputDispatcher.enqueueControl(localCaps)
 
-                    // Automatically negotiate encrypted UDP Gaming Channel when peer supports CAP_UDP_MEDIA
+                    if ((negotiated and W2wProtocol.CAP_AUDIO) != 0) {
+                        inputDispatcher.enqueueControl(
+                            ControlMessage.AudioConfig(
+                                enabled = _snapshot.value.audioEnabled,
+                                sampleRateHz = 48_000,
+                                channels = 2,
+                                codec = AudioCodec.ADPCM,
+                                frameDurationMs = 10
+                            )
+                        )
+                    }
+
                     if ((negotiated and W2wProtocol.CAP_UDP_MEDIA) != 0) {
-                        val preferHevc = VideoDecoderRenderer.isHardwareHevcDecodeSupported() &&
+                        val preferHevc = HardwareCodecCatalog.isHardwareHevcDecodeSupported() &&
                             ((negotiated and W2wProtocol.CAP_CODEC_HEVC) != 0)
                         initiateGamingChannelOffer(
                             gamingMode = false,
-                            preferredCodec = if (preferHevc) W2wProtocol.VideoCodec.HEVC else W2wProtocol.VideoCodec.H264,
+                            preferredCodec = if (preferHevc) VideoCodec.HEVC else VideoCodec.H264,
                             targetFps = localCaps.maxRefreshHz,
                             targetBitrateKbps = 12_000
                         )
@@ -515,13 +486,9 @@ class ControllerSessionManager(
                 _snapshot.value = _snapshot.value.copy(peerDisplayCapabilities = message)
             }
 
-            is ControlMessage.GamingChannelAccept -> {
-                handleGamingChannelAccept(message)
-            }
+            is ControlMessage.GamingChannelAccept -> handleGamingChannelAccept(message)
 
-            is ControlMessage.GamingChannelOffer -> {
-                handleIncomingGamingChannelOffer(message)
-            }
+            is ControlMessage.GamingChannelOffer -> handleIncomingGamingChannelOffer(message)
 
             is ControlMessage.DisplayInfo -> {
                 val current = _snapshot.value
@@ -547,7 +514,7 @@ class ControllerSessionManager(
 
     private fun initiateGamingChannelOffer(
         gamingMode: Boolean,
-        preferredCodec: W2wProtocol.VideoCodec,
+        preferredCodec: VideoCodec,
         targetFps: Int,
         targetBitrateKbps: Int
     ) {
@@ -562,7 +529,7 @@ class ControllerSessionManager(
             "Controller",
             "Sending GamingChannelOffer (udpPort=${udp.localPort}, codec=${preferredCodec.wireName}, fps=$targetFps, gaming=$gamingMode)"
         )
-        enqueueControl(
+        inputDispatcher.enqueueControl(
             ControlMessage.GamingChannelOffer(
                 udpPort = udp.localPort,
                 pubkeySec1B64 = udp.localKeyPair.pubkeySec1B64,
@@ -577,120 +544,72 @@ class ControllerSessionManager(
     private fun handleGamingChannelAccept(accept: ControlMessage.GamingChannelAccept) {
         val udp = activeUdp ?: return
         val session = activeSession ?: return
-        val peerHost = session.remoteInetAddress
-        if (!accept.accepted || accept.udpPort !in 1..65535 || accept.pubkeySec1B64.isBlank() || peerHost == null) {
+        val ok = GamingChannelNegotiator.configureFromAccept(
+            udp = udp,
+            peerHost = session.remoteInetAddress,
+            accept = accept,
+            sasCode = _snapshot.value.sasCode
+        )
+        if (!ok) {
             AppLogger.i("Controller", "Host declined Gaming UDP channel (accepted=${accept.accepted}); staying on TCP DirectStream")
             closeUdpTransport()
             return
         }
-
-        val sasCode = _snapshot.value.sasCode.ifBlank { "0000" }
-        val configured = runCatching {
-            udp.configurePeer(
-                peerHost = peerHost,
-                peerPort = accept.udpPort,
-                peerPubkeySec1B64 = accept.pubkeySec1B64,
-                sasCode = sasCode
-            )
-            true
-        }.getOrElse { err ->
-            AppLogger.w("Controller", "Gaming UDP ECDH/HKDF key setup failed: ${err.message}")
-            closeUdpTransport()
-            false
-        }
-        if (!configured) return
-
         startUdpLoopsAndProbe(udp, accept.selectedCodec)
     }
 
     private fun handleIncomingGamingChannelOffer(offer: ControlMessage.GamingChannelOffer) {
         val session = activeSession ?: return
-        val peerHost = session.remoteInetAddress
-        if (peerHost == null || offer.udpPort !in 1..65535 || offer.pubkeySec1B64.isBlank()) {
-            enqueueControl(
-                ControlMessage.GamingChannelAccept(
-                    udpPort = 0,
-                    pubkeySec1B64 = "",
-                    selectedCodec = W2wProtocol.VideoCodec.H264,
-                    acceptedFps = 60,
-                    accepted = false
-                )
-            )
+        val localCaps = DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(appContext)
+        closeUdpTransport()
+        val res = GamingChannelNegotiator.acceptOffer(
+            isHost = false,
+            peerHost = session.remoteInetAddress,
+            offer = offer,
+            sasCode = _snapshot.value.sasCode,
+            localMaxRefreshHz = localCaps.maxRefreshHz,
+            supportsHevc = HardwareCodecCatalog.isHardwareHevcDecodeSupported(),
+            fecEnabled = offer.gamingMode || ((effectiveCaps and W2wProtocol.CAP_FEC) != 0)
+        )
+        if (res == null) {
+            inputDispatcher.enqueueControl(GamingChannelNegotiator.buildDeclinedAccept())
             return
         }
-
-        val selectedCodec = if (offer.preferredCodec == W2wProtocol.VideoCodec.HEVC &&
-            VideoDecoderRenderer.isHardwareHevcDecodeSupported()
-        ) {
-            W2wProtocol.VideoCodec.HEVC
-        } else {
-            W2wProtocol.VideoCodec.H264
-        }
-        val localCaps = ScreenCaptureService.queryLocalDisplayCapabilities(appContext)
-        val acceptedFps = minOf(offer.targetFps.coerceIn(30, 240), localCaps.maxRefreshHz)
-
-        closeUdpTransport()
-        val udp = runCatching { GamingUdpTransport(isHost = false) }.getOrNull() ?: return
-        val sasCode = _snapshot.value.sasCode.ifBlank { "0000" }
-        val configured = runCatching {
-            udp.configurePeer(
-                peerHost = peerHost,
-                peerPort = offer.udpPort,
-                peerPubkeySec1B64 = offer.pubkeySec1B64,
-                sasCode = sasCode
-            )
-            true
-        }.getOrElse {
-            udp.close()
-            false
-        }
-        if (!configured) return
-        activeUdp = udp
-
-        enqueueControl(
-            ControlMessage.GamingChannelAccept(
-                udpPort = udp.localPort,
-                pubkeySec1B64 = udp.localKeyPair.pubkeySec1B64,
-                selectedCodec = selectedCodec,
-                acceptedFps = acceptedFps,
-                accepted = true
-            )
-        )
-        startUdpLoopsAndProbe(udp, selectedCodec)
+        activeUdp = res.transport
+        inputDispatcher.enqueueControl(res.acceptMessage)
+        startUdpLoopsAndProbe(res.transport, res.selectedCodec)
     }
 
-    private fun startUdpLoopsAndProbe(udp: GamingUdpTransport, selectedCodec: W2wProtocol.VideoCodec) {
-        udp.startLoops(
+    private fun startUdpLoopsAndProbe(udp: GamingUdpTransport, selectedCodec: VideoCodec) {
+        udpProbeJob?.cancel()
+        udpProbeJob = GamingChannelNegotiator.startAndProbe(
             scope = scope,
+            udp = udp,
             onMediaFrame = { frame ->
                 renderer.renderFrame(frame)
                 updateFpsAndResolution(frame.header.width, frame.header.height)
             },
-            onRttUpdatedMs = { rttMs ->
-                _snapshot.value = _snapshot.value.copy(rttMs = rttMs)
+            onAudioFrame = { audioFrame ->
+                audioPlayer.playFrame(audioFrame)
             },
-            onKeyframeRequested = {
-                requestKeyframeIfNegotiated()
-            }
-        )
-
-        udpProbeJob?.cancel()
-        udpProbeJob = scope.launch(Dispatchers.IO) {
-            val reachable = udp.probeReachability(timeoutMs = 250L)
-            if (activeUdp === udp) {
-                if (reachable) {
-                    AppLogger.i("Controller", "Gaming UDP verified! Upgraded to W2U/W2I (${selectedCodec.wireName})")
-                    _snapshot.value = _snapshot.value.copy(
-                        udpActive = true,
-                        activeCodec = selectedCodec
-                    )
-                    requestKeyframeIfNegotiated(force = true)
-                } else {
-                    AppLogger.w("Controller", "Gaming UDP probe failed (250ms); falling back to TCP DirectStream")
-                    closeUdpTransport()
+            onRttUpdatedMs = { rttMs -> _snapshot.value = _snapshot.value.copy(rttMs = rttMs) },
+            onKeyframeRequested = { requestKeyframeIfNegotiated() },
+            onProbeFinished = { reachable ->
+                if (activeUdp === udp) {
+                    if (reachable) {
+                        AppLogger.i("Controller", "Gaming UDP verified! Upgraded to W2U/W2I (${selectedCodec.wireName})")
+                        _snapshot.value = _snapshot.value.copy(
+                            udpActive = true,
+                            activeCodec = selectedCodec
+                        )
+                        requestKeyframeIfNegotiated(force = true)
+                    } else {
+                        AppLogger.w("Controller", "Gaming UDP probe failed (250ms); falling back to TCP DirectStream")
+                        closeUdpTransport()
+                    }
                 }
             }
-        }
+        )
     }
 
     private fun closeUdpTransport() {
@@ -727,7 +646,7 @@ class ControllerSessionManager(
     }
 
     fun sendPointer(
-        action: W2wProtocol.PointerAction,
+        action: PointerAction,
         xNorm: Float,
         yNorm: Float,
         button: Int = W2wProtocol.BUTTON_LEFT,
@@ -745,27 +664,23 @@ class ControllerSessionManager(
             (effectiveCaps and W2wProtocol.CAP_BINARY_INPUT) != 0
         ) {
             val actionCode = when (action) {
-                W2wProtocol.PointerAction.MOVE -> 0
-                W2wProtocol.PointerAction.DOWN -> 1
-                W2wProtocol.PointerAction.UP -> 2
-                W2wProtocol.PointerAction.SCROLL -> 3
+                PointerAction.MOVE -> 0
+                PointerAction.DOWN -> 1
+                PointerAction.UP -> 2
+                PointerAction.SCROLL -> 3
             }
-            val evt = GamingUdpProtocol.BinaryInputEvent.MouseAbs(
-                inputSeq = udpInputSeq.getAndIncrement(),
-                tsUsLow = (System.nanoTime() / 1000L) and 0xFFFFFFFFL,
+            inputDispatcher.enqueueUdpMouseAbs(
                 xU16 = (clampedX * 65535f).roundToInt().coerceIn(0, 65535),
                 yU16 = (clampedY * 65535f).roundToInt().coerceIn(0, 65535),
                 action = actionCode,
                 button = button,
-                wheelV = (deltaY * 120f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                wheelV = (deltaY * 120f).roundToInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             )
-            scope.launch(Dispatchers.IO) {
-                udp.sendBinaryInput(evt)
-            }
             return
         }
 
-        enqueueControl(
+        inputDispatcher.enqueueControl(
             ControlMessage.PointerEvent(
                 action = action,
                 xNorm = clampedX,
@@ -787,9 +702,7 @@ class ControllerSessionManager(
         if (_snapshot.value.state != ControllerConnState.CONNECTED) return
         val udp = activeUdp
         if (udp != null && udp.isActiveAndVerified && (effectiveCaps and W2wProtocol.CAP_BINARY_INPUT) != 0) {
-            scope.launch(Dispatchers.IO) {
-                udp.sendMouseRel(dx, dy, buttonsMask, changedMask, wheelV, wheelH)
-            }
+            inputDispatcher.enqueueUdpMouseRel(dx, dy, buttonsMask, changedMask, wheelV, wheelH)
         }
     }
 
@@ -800,25 +713,22 @@ class ControllerSessionManager(
         modifiers: Int
     ): Boolean {
         if (_snapshot.value.state != ControllerConnState.CONNECTED) return false
-        val hidUsage = GamingUdpProtocol.androidKeyToHidUsage(androidKeyCode, scanCode)
+        val hidUsage = HidInputMapper.androidKeyToHidUsage(androidKeyCode, scanCode)
         if (hidUsage == 0) return false
         val kro = keyTracker.onKey(hidUsage, pressed)
 
         val udp = activeUdp
         if (udp != null && udp.isActiveAndVerified && (effectiveCaps and W2wProtocol.CAP_BINARY_INPUT) != 0) {
-            scope.launch(Dispatchers.IO) {
-                udp.sendKeyScan(
-                    hidUsage = hidUsage,
-                    pressed = pressed,
-                    modifiers = modifiers,
-                    activeCount = kro.activeCount,
-                    activeKeys = kro.activeKeys
-                )
-            }
+            inputDispatcher.enqueueUdpKeyScan(
+                hidUsage = hidUsage,
+                pressed = pressed,
+                modifiers = modifiers,
+                activeCount = kro.activeCount,
+                activeKeys = kro.activeKeys
+            )
             return true
         }
 
-        // Fallback to JSON KeyEvent over TCP control channel
         val fallbackKey = when (hidUsage) {
             in 0x04..0x1D -> 'A'.code + (hidUsage - 0x04)
             in 0x1E..0x26 -> '1'.code + (hidUsage - 0x1E)
@@ -836,18 +746,18 @@ class ControllerSessionManager(
 
     fun sendKey(keyCode: Int, pressed: Boolean, modifiers: Int = 0) {
         if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
-        enqueueControl(ControlMessage.KeyEvent(keyCode, pressed, modifiers))
+        inputDispatcher.enqueueControl(ControlMessage.KeyEvent(keyCode, pressed, modifiers))
     }
 
     fun sendKeyTap(keyCode: Int, modifiers: Int = 0) {
         if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
-        enqueueControl(ControlMessage.KeyEvent(keyCode, true, modifiers))
-        enqueueControl(ControlMessage.KeyEvent(keyCode, false, modifiers))
+        inputDispatcher.enqueueControl(ControlMessage.KeyEvent(keyCode, true, modifiers))
+        inputDispatcher.enqueueControl(ControlMessage.KeyEvent(keyCode, false, modifiers))
     }
 
-    fun sendAndroidNav(action: W2wProtocol.NavActionType) {
+    fun sendAndroidNav(action: NavActionType) {
         if (activeSession == null || _snapshot.value.state != ControllerConnState.CONNECTED) return
-        enqueueControl(ControlMessage.AndroidNavAction(action))
+        inputDispatcher.enqueueControl(ControlMessage.AndroidNavAction(action))
     }
 
     fun disconnect(reason: String = "controller_disconnected") {
@@ -859,7 +769,8 @@ class ControllerSessionManager(
         effectiveCaps = 0
         keyTracker.clear()
         closeUdpTransport()
-        clearControlQueue()
+        inputDispatcher.clear()
+        audioPlayer.stop()
         sessionJobs?.first?.cancel()
         sessionJobs?.second?.cancel()
         sessionJobs = null
@@ -886,8 +797,19 @@ class ControllerSessionManager(
         }
     }
 
+    /**
+     * Permanently stops the controller session, cancels all coroutines, quits the decoder thread,
+     * and releases audio playback resources (invoked from `W2wViewModel.onCleared()`).
+     */
+    fun shutdown() {
+        disconnect("viewmodel_cleared")
+        inputDispatcher.stop()
+        audioPlayer.release()
+        renderer.shutdown()
+        scope.cancel()
+    }
+
     companion object {
-        private const val MAX_CONTROL_QUEUE_SIZE = 128
         private const val KEYFRAME_REQ_COOLDOWN_MS = 500L
     }
 }

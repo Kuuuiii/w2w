@@ -1,11 +1,19 @@
 package com.w2w.app
 
+import com.w2w.app.media.AudioCodecAdpcm
 import com.w2w.app.network.GamingEnvelopeCipher
 import com.w2w.app.network.GamingFrameReassembler
 import com.w2w.app.network.GamingRetransmitRing
 import com.w2w.app.network.GamingUdpProtocol
 import com.w2w.app.network.GamingUdpTransport
 import com.w2w.app.network.SixKroKeyTracker
+import com.w2w.app.protocol.AudioCodec
+import com.w2w.app.protocol.AudioFrame
+import com.w2w.app.protocol.AudioFrameHeader
+import com.w2w.app.protocol.ControlMessage
+import com.w2w.app.protocol.MediaFrame
+import com.w2w.app.protocol.MediaFrameHeader
+import com.w2w.app.protocol.VideoCodec
 import com.w2w.app.protocol.W2wProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +32,7 @@ import java.net.InetAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.sin
 
 class GamingUdpTransportTest {
 
@@ -70,18 +79,17 @@ class GamingUdpTransportTest {
             bytesToHex(combinedOkm)
         )
 
-        // Verify all 5 VideoCodec wire names match Rust serde default enum names
         val expectedWireNames = mapOf(
-            W2wProtocol.VideoCodec.H264 to "H264",
-            W2wProtocol.VideoCodec.JPEG to "Jpeg",
-            W2wProtocol.VideoCodec.RGBA to "Rgba",
-            W2wProtocol.VideoCodec.HEVC to "Hevc",
-            W2wProtocol.VideoCodec.AV1 to "Av1"
+            VideoCodec.H264 to "H264",
+            VideoCodec.JPEG to "Jpeg",
+            VideoCodec.RGBA to "Rgba",
+            VideoCodec.HEVC to "Hevc",
+            VideoCodec.AV1 to "Av1"
         )
         for ((codec, wireName) in expectedWireNames) {
             assertEquals(wireName, codec.wireName)
-            assertEquals(codec, W2wProtocol.VideoCodec.fromWireName(wireName))
-            val offerJson = W2wProtocol.ControlMessage.GamingChannelOffer(
+            assertEquals(codec, VideoCodec.fromWireName(wireName))
+            val offerJson = ControlMessage.GamingChannelOffer(
                 udpPort = 51000,
                 pubkeySec1B64 = "BAAA",
                 preferredCodec = codec,
@@ -90,7 +98,7 @@ class GamingUdpTransportTest {
                 gamingMode = true
             ).toJsonString()
             assertTrue(offerJson.contains("\"preferred_codec\":\"$wireName\""))
-            val acceptJson = W2wProtocol.ControlMessage.GamingChannelAccept(
+            val acceptJson = ControlMessage.GamingChannelAccept(
                 udpPort = 51001,
                 pubkeySec1B64 = "BAAA",
                 selectedCodec = codec,
@@ -98,7 +106,7 @@ class GamingUdpTransportTest {
                 accepted = true
             ).toJsonString()
             assertTrue(acceptJson.contains("\"selected_codec\":\"$wireName\""))
-            val cfgJson = W2wProtocol.ControlMessage.GamingModeConfig(
+            val cfgJson = ControlMessage.GamingModeConfig(
                 enabled = true,
                 targetFps = 144,
                 targetBitrateKbps = 20000,
@@ -137,7 +145,6 @@ class GamingUdpTransportTest {
         assertArrayEquals(hostKeys.ctrlToHostSalt, ctrlKeys.ctrlToHostSalt)
         assertFalse(hostKeys.hostToCtrlKey.contentEquals(hostKeys.ctrlToHostKey))
 
-        // Different SAS code must produce completely different session keys
         val wrongSasKeys = GamingUdpProtocol.deriveSessionKeys(
             localKeyPair = ctrlKp,
             peerPubkeySec1B64 = hostKp.pubkeySec1B64,
@@ -180,17 +187,14 @@ class GamingUdpTransportTest {
         )
         assertEquals(12 + plaintext.size + 16, wireLen)
 
-        // Tampering with AAD header byte fails GCM verification
         val tampered = wire.copyOf()
         tampered[3] = GamingUdpProtocol.PKT_NACK
         assertNull(ctrlCipher.openInto(tampered, wireLen, outPt))
 
-        // Tampering with ciphertext fails GCM verification
         val tamperedCt = wire.copyOf()
         tamperedCt[14] = (tamperedCt[14].toInt() xor 0xFF).toByte()
         assertNull(ctrlCipher.openInto(tamperedCt, wireLen, outPt))
 
-        // Valid open succeeds
         val opened = ctrlCipher.openInto(wire, wireLen, outPt)
         assertNotNull(opened)
         assertFalse(opened!!.isInput)
@@ -198,10 +202,8 @@ class GamingUdpTransportTest {
         assertEquals(10L, opened.packetSeq)
         assertArrayEquals(plaintext, outPt.copyOfRange(0, opened.plaintextLen))
 
-        // Duplicate packet sequence is rejected by anti-replay window
         assertNull(ctrlCipher.openInto(wire, wireLen, outPt))
 
-        // Out-of-order earlier sequence (within 64-packet window) is accepted once
         val wireEarlier = ByteArray(1280)
         val earlierLen = hostCipher.sealInto(
             GamingUdpProtocol.MAGIC_MEDIA,
@@ -217,7 +219,7 @@ class GamingUdpTransportTest {
 
     @Test
     fun stripedXorFec_recoversSingleBurstAndShorterLastShard() {
-        val totalLen = GamingUdpProtocol.MAX_SHARD_PAYLOAD * 7 + 317 // 8 data shards, last shard shorter (317B)
+        val totalLen = GamingUdpProtocol.MAX_SHARD_PAYLOAD * 7 + 317
         val original = ByteArray(totalLen) { idx -> ((idx * 37 + 11) and 0xFF).toByte() }
         val dataShards = 8
         val parityShards = 3
@@ -277,9 +279,8 @@ class GamingUdpTransportTest {
             return buf to buf.size
         }
 
-        // Case 1: Burst loss of 3 consecutive shards (5, 6, 7 - including the shorter last shard 7!)
         val reassembler = GamingFrameReassembler()
-        var recovered: W2wProtocol.MediaFrame? = null
+        var recovered: MediaFrame? = null
         for (i in 0 until 5) {
             val (buf, len) = buildDataShard(i)
             val res = reassembler.pushMediaData(buf, len, currentRttUs = 2_000L)
@@ -306,7 +307,6 @@ class GamingUdpTransportTest {
     fun reassembler_4SlotRingNackWhenLowRttAndIdrWhenHighRtt() {
         val lowRttReassembler = GamingFrameReassembler()
         val shardBuf = ByteArray(GamingUdpProtocol.MEDIA_DATA_HEADER_SIZE + 100)
-        // Frame 1 missing shard 1
         GamingUdpProtocol.encodeMediaDataHeader(
             shardBuf, frameSeq = 1L, shardIdx = 0, dataShards = 2, parityShards = 0,
             codec = W2wProtocol.CODEC_H264, flags = 0, width = 1280, height = 720,
@@ -314,7 +314,6 @@ class GamingUdpTransportTest {
         )
         lowRttReassembler.pushMediaData(shardBuf, shardBuf.size, currentRttUs = 1_500L)
 
-        // Frame 2 arrives while Frame 1 is incomplete & RTT < 4ms -> NACK emitted for Frame 1 shard 1
         GamingUdpProtocol.encodeMediaDataHeader(
             shardBuf, frameSeq = 2L, shardIdx = 0, dataShards = 2, parityShards = 0,
             codec = W2wProtocol.CODEC_H264, flags = 0, width = 1280, height = 720,
@@ -325,7 +324,6 @@ class GamingUdpTransportTest {
         assertEquals(1, nackRes.nackMissingCount)
         assertEquals(1, nackRes.nackMissingIndices!![0])
 
-        // High RTT (>= 4ms): overflow 4-slot ring -> eviction flags needsIdr=true
         val highRttReassembler = GamingFrameReassembler()
         var idrTriggered = false
         for (seq in 10L..15L) {
@@ -343,7 +341,6 @@ class GamingUdpTransportTest {
 
     @Test
     fun wireCodecs_feedbackAndBinaryInputExact24BytesMatchingRust() {
-        // FeedbackPacket 24B BE
         val fb = GamingUdpProtocol.FeedbackPacket(
             lastFrameSeq = 0x11223344L,
             echoedTsUs = 0x0102030405060708L,
@@ -357,10 +354,9 @@ class GamingUdpTransportTest {
         assertEquals(fb, GamingUdpProtocol.decodeFeedback(fbBuf, 24))
         assertTrue(fb.requestsIdr)
 
-        // All 4 W2I 24B binary input variants
         val tracker = SixKroKeyTracker()
-        tracker.onKey(0x1A, true) // W
-        val kro = tracker.onKey(0x04, true) // A
+        tracker.onKey(0x1A, true)
+        val kro = tracker.onKey(0x04, true)
         assertEquals(2, kro.activeCount)
 
         val events = listOf(
@@ -428,7 +424,7 @@ class GamingUdpTransportTest {
             ctrlUdp.configurePeer(localhost, hostUdp.localPort, hostUdp.localKeyPair.pubkeySec1B64, "7392")
 
             val frameLatch = CountDownLatch(1)
-            val receivedFrame = AtomicReference<W2wProtocol.MediaFrame?>(null)
+            val receivedFrame = AtomicReference<MediaFrame?>(null)
             val inputLatch = CountDownLatch(1)
             val receivedInput = AtomicReference<GamingUdpProtocol.BinaryInputEvent?>(null)
 
@@ -451,10 +447,9 @@ class GamingUdpTransportTest {
             assertTrue(hostUdp.isActiveAndVerified)
             assertTrue(ctrlUdp.isActiveAndVerified)
 
-            // Send multi-shard HEVC frame Host -> Controller over encrypted W2U + FEC
             val payload = ByteArray(4096) { ((it * 13 + 5) and 0xFF).toByte() }
-            val frame = W2wProtocol.MediaFrame(
-                header = W2wProtocol.MediaFrameHeader(
+            val frame = MediaFrame(
+                header = MediaFrameHeader(
                     codec = W2wProtocol.CODEC_HEVC,
                     flags = W2wProtocol.flagsWithRotation(true, 0, gamingMode = true),
                     width = 1920,
@@ -472,7 +467,6 @@ class GamingUdpTransportTest {
             assertEquals(W2wProtocol.CODEC_HEVC, got!!.header.codec)
             assertArrayEquals(payload, got.payload)
 
-            // Send W2I MouseRel Controller -> Host
             assertTrue(ctrlUdp.sendMouseRel(dx = -25, dy = 14, buttonsMask = 0x01, changedMask = 0x01))
             assertTrue("Host should receive encrypted W2I MouseRel", inputLatch.await(1, TimeUnit.SECONDS))
             val gotInput = receivedInput.get() as? GamingUdpProtocol.BinaryInputEvent.MouseRel
@@ -481,6 +475,96 @@ class GamingUdpTransportTest {
             assertEquals(14, gotInput.dy)
             assertEquals(0x01, gotInput.buttonsMask)
             assertNotEquals(0L, gotInput.inputSeq)
+        } finally {
+            hostUdp.close()
+            ctrlUdp.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun loopbackUdpTransport_audioData0x07AndMonotonicRttRoundTrip() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val hostUdp = GamingUdpTransport(isHost = true)
+        val ctrlUdp = GamingUdpTransport(isHost = false)
+        try {
+            val localhost = InetAddress.getLoopbackAddress()
+            hostUdp.configurePeer(localhost, ctrlUdp.localPort, ctrlUdp.localKeyPair.pubkeySec1B64, "8123")
+            ctrlUdp.configurePeer(localhost, hostUdp.localPort, hostUdp.localKeyPair.pubkeySec1B64, "8123")
+
+            val t0 = hostUdp.nowMonotonicUs()
+            Thread.sleep(5)
+            val t1 = hostUdp.nowMonotonicUs()
+            assertTrue("Per-transport clock must be strictly monotonic", t1 > t0)
+
+            val audioLatch = CountDownLatch(1)
+            val receivedAudio = AtomicReference<AudioFrame?>(null)
+            val rttLatch = CountDownLatch(1)
+            val receivedRttMs = AtomicReference<Long?>(null)
+
+            hostUdp.startLoops(
+                scope = scope,
+                onRttUpdatedMs = { rttMs ->
+                    receivedRttMs.set(rttMs)
+                    rttLatch.countDown()
+                }
+            )
+            ctrlUdp.startLoops(
+                scope = scope,
+                onAudioFrame = { af ->
+                    receivedAudio.set(af)
+                    audioLatch.countDown()
+                }
+            )
+
+            assertTrue(ctrlUdp.probeReachability(250L))
+            assertTrue("Controller probe RTT should be within realistic loopback bounds", ctrlUdp.lastRttUs in 100L..100_000L)
+
+            // Encode 10 ms stereo 48 kHz IMA-ADPCM frame (exact 487 bytes) and send over W2U 0x07
+            val pcm = ShortArray(480 * 2) { idx ->
+                val sampleIdx = idx / 2
+                (sin(2.0 * Math.PI * 440.0 * sampleIdx / 48000.0) * 16000.0).toInt().toShort()
+            }
+            val adpcmPayload = AudioCodecAdpcm().encode(pcm, samplesPerChannel = 480, channels = 2)
+            assertEquals(487, adpcmPayload.size)
+
+            val audioFrame = AudioFrame(
+                header = AudioFrameHeader(
+                    codec = AudioCodec.ADPCM.code,
+                    channels = 2,
+                    sampleRateHz = 48_000,
+                    samplesPerChannel = 480,
+                    seq = 99L,
+                    timestampMsLow = 123456L,
+                    payloadLen = adpcmPayload.size
+                ),
+                payload = adpcmPayload
+            )
+            assertTrue(hostUdp.sendAudioFrame(audioFrame))
+            assertTrue("Controller should receive encrypted W2U 0x07 AudioFrame", audioLatch.await(1, TimeUnit.SECONDS))
+            val gotAudio = receivedAudio.get()
+            assertNotNull(gotAudio)
+            assertEquals(audioFrame, gotAudio)
+            assertEquals(AudioCodec.ADPCM, gotAudio!!.header.audioCodec)
+
+            // Send a media frame so controller's 50 Hz feedback echoes Host's monotonic timestamp
+            val tinyVideo = MediaFrame(
+                header = MediaFrameHeader(
+                    codec = W2wProtocol.CODEC_H264,
+                    flags = W2wProtocol.FLAG_KEYFRAME,
+                    width = 1280,
+                    height = 720,
+                    seq = 1L,
+                    timestampMs = 100L,
+                    payloadLen = 64
+                ),
+                payload = ByteArray(64) { 0x5A }
+            )
+            assertTrue(hostUdp.sendMediaFrame(tinyVideo))
+            assertTrue("Host should receive monotonic feedback RTT update", rttLatch.await(1, TimeUnit.SECONDS))
+            val hostRtt = receivedRttMs.get()
+            assertNotNull(hostRtt)
+            assertTrue("Loopback feedback RTT should be realistic (0..100ms), got $hostRtt", hostRtt!! in 0L..100L)
         } finally {
             hostUdp.close()
             ctrlUdp.close()

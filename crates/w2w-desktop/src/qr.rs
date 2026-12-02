@@ -115,16 +115,14 @@ fn parse_w2w_uri(rest: &str, default_port: u16) -> Result<ParsedTarget, String> 
             if let Some(host) = host_param {
                 return parse_host_or_ip(&host, port_param.unwrap_or(default_port));
             }
-            return Err("w2w://connect URI is missing 'code', 'target', or 'host' parameter".into());
+            return Err(
+                "w2w://connect URI is missing 'code', 'target', or 'host' parameter".into(),
+            );
         }
     }
 
     // w2w://[ipv6]:port[/...] or w2w://ip:port[/...]
-    let authority = trimmed
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let authority = trimmed.split(['/', '?']).next().unwrap_or("").trim();
     if authority.is_empty() {
         return Err("Missing host in w2w:// URI".into());
     }
@@ -147,7 +145,9 @@ fn parse_host_or_ip(input: &str, default_port: u16) -> Result<ParsedTarget, Stri
         } else if let Some(port_str) = after_bracket.strip_prefix(':') {
             parse_nonzero_port(port_str)?
         } else {
-            return Err(format!("Unexpected suffix after IPv6 address: '{after_bracket}'"));
+            return Err(format!(
+                "Unexpected suffix after IPv6 address: '{after_bracket}'"
+            ));
         };
         return Ok(ParsedTarget::DirectIpv6(SocketAddr::new(
             IpAddr::V6(v6),
@@ -213,7 +213,8 @@ fn is_valid_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
-    if host.starts_with('.') || host.ends_with('.') || host.starts_with('-') || host.ends_with('-') {
+    if host.starts_with('.') || host.ends_with('.') || host.starts_with('-') || host.ends_with('-')
+    {
         return false;
     }
     // Reject all-numeric dotted strings (malformed IPv4 like 999.999.1.1).
@@ -341,7 +342,7 @@ pub fn decode_qr_from_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<S
     }
 
     let mut luma = vec![255u8; width * height];
-    for (idx, px) in rgba[..expected_len].chunks_exact(4).enumerate() {
+    for (idx, px) in rgba[..expected_len].as_chunks::<4>().0.iter().enumerate() {
         let r = px[0] as u32;
         let g = px[1] as u32;
         let b = px[2] as u32;

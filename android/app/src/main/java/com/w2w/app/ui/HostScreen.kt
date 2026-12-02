@@ -1,9 +1,6 @@
 package com.w2w.app.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import androidx.compose.foundation.Image
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.Button
@@ -30,18 +28,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.w2w.app.R
@@ -53,6 +49,12 @@ import com.w2w.app.network.P2pTransport
 import com.w2w.app.protocol.W2wProtocol
 import com.w2w.app.qr.QrTools
 import com.w2w.app.state.PermissionChecklistState
+import com.w2w.app.ui.components.ChannelBadge
+import com.w2w.app.ui.components.ClipboardUtils
+import com.w2w.app.ui.components.DiagnosticCard
+import com.w2w.app.ui.components.MaskedQrCard
+import com.w2w.app.ui.components.NetworkSummaryCard
+import com.w2w.app.ui.components.PrivacyMaskUtils
 import com.w2w.app.ui.theme.W2wDangerRed
 import com.w2w.app.ui.theme.W2wSafeGreen
 
@@ -63,6 +65,10 @@ fun HostScreen(
     hostStatus: HostStatusSnapshot,
     localOfflineCode: String,
     permissions: PermissionChecklistState,
+    privacyMaskEnabled: Boolean,
+    audioCaptureEnabled: Boolean,
+    onToggleAudioCapture: (Boolean) -> Unit,
+    onRequestAudioPermission: () -> Unit,
     onStartHost: () -> Unit,
     onStopHost: () -> Unit,
     onRefreshNetwork: () -> Unit,
@@ -74,6 +80,7 @@ fun HostScreen(
 ) {
     val context = LocalContext.current
     val activePort = if (hostStatus.listenPort > 0) hostStatus.listenPort else W2wProtocol.DEFAULT_SIGNAL_PORT
+    val supportsAudioCaptureApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
     val qrBitmap = remember(localOfflineCode) {
         if (localOfflineCode.isNotBlank()) QrTools.generateQrBitmap(localOfflineCode, 512) else null
@@ -104,6 +111,7 @@ fun HostScreen(
             NetworkSummaryCard(
                 deviceName = deviceName,
                 profile = networkProfile,
+                privacyMaskEnabled = privacyMaskEnabled,
                 onRefresh = onRefreshNetwork
             )
         }
@@ -112,7 +120,8 @@ fun HostScreen(
             item {
                 DiagnosticCard(
                     title = context.getString(R.string.host_cellular_hint_title),
-                    diagnostic = warning
+                    diagnostic = warning,
+                    privacyMaskEnabled = privacyMaskEnabled
                 )
             }
         }
@@ -210,43 +219,13 @@ fun HostScreen(
                         }
                     }
 
-                    // Host Direct Connect QR Code + Local Reachable Addresses when listening/active
                     if (hostStatus.state != HostState.IDLE) {
                         if (qrBitmap != null) {
                             Spacer(modifier = Modifier.height(16.dp))
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text = context.getString(R.string.host_qr_title),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Surface(
-                                    color = Color.White,
-                                    shape = RoundedCornerShape(16.dp),
-                                    tonalElevation = 2.dp,
-                                    shadowElevation = 2.dp
-                                ) {
-                                    Image(
-                                        bitmap = qrBitmap.asImageBitmap(),
-                                        contentDescription = context.getString(R.string.host_qr_title),
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .size(220.dp)
-                                            .padding(12.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = context.getString(R.string.host_qr_hint),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
+                            MaskedQrCard(
+                                qrBitmap = qrBitmap,
+                                privacyMaskEnabled = privacyMaskEnabled
+                            )
                         }
 
                         Spacer(modifier = Modifier.height(14.dp))
@@ -265,6 +244,11 @@ fun HostScreen(
                         } else {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 reachableAddresses.forEach { (kind, endpoint) ->
+                                    val shownEndpoint = if (privacyMaskEnabled) {
+                                        PrivacyMaskUtils.maskIp(endpoint)
+                                    } else {
+                                        endpoint
+                                    }
                                     Surface(
                                         color = MaterialTheme.colorScheme.surfaceVariant,
                                         shape = RoundedCornerShape(10.dp),
@@ -277,7 +261,7 @@ fun HostScreen(
                                         ) {
                                             ChannelBadge(kind)
                                             Text(
-                                                text = endpoint,
+                                                text = shownEndpoint,
                                                 modifier = Modifier.weight(1f),
                                                 fontFamily = FontFamily.Monospace,
                                                 style = MaterialTheme.typography.bodySmall,
@@ -286,9 +270,15 @@ fun HostScreen(
                                             )
                                             IconButton(
                                                 onClick = {
-                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                    cm?.setPrimaryClip(ClipData.newPlainText("w2w_address", endpoint))
-                                                    onShowMessage(context.getString(R.string.msg_copied_address, endpoint))
+                                                    // Always copy the real unmasked IP to clipboard
+                                                    ClipboardUtils.copyText(context, "w2w_address", endpoint)
+                                                    onShowMessage(
+                                                        if (privacyMaskEnabled) {
+                                                            context.getString(R.string.msg_copied_address_masked)
+                                                        } else {
+                                                            context.getString(R.string.msg_copied_address, endpoint)
+                                                        }
+                                                    )
                                                 },
                                                 modifier = Modifier.size(34.dp)
                                             ) {
@@ -313,6 +303,11 @@ fun HostScreen(
                             fontWeight = FontWeight.Medium
                         )
                         Spacer(modifier = Modifier.height(4.dp))
+                        val shownCode = if (privacyMaskEnabled) {
+                            PrivacyMaskUtils.maskCode(localOfflineCode)
+                        } else {
+                            localOfflineCode
+                        }
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(10.dp),
@@ -323,7 +318,7 @@ fun HostScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = localOfflineCode,
+                                    text = shownCode,
                                     modifier = Modifier.weight(1f),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -331,8 +326,7 @@ fun HostScreen(
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 IconButton(onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("w2w_code", localOfflineCode))
+                                    ClipboardUtils.copyText(context, "w2w_code", localOfflineCode)
                                     onShowMessage(context.getString(R.string.msg_copied_local_code))
                                 }) {
                                     Icon(
@@ -341,6 +335,62 @@ fun HostScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // System Audio Streaming toggle card
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = context.getString(R.string.host_audio_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = when {
+                                    !supportsAudioCaptureApi -> context.getString(R.string.host_audio_desc_unsupported)
+                                    permissions.recordAudioGranted -> context.getString(R.string.host_audio_desc_ready)
+                                    else -> context.getString(R.string.host_audio_desc_need_perm)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = supportsAudioCaptureApi && audioCaptureEnabled,
+                            enabled = supportsAudioCaptureApi,
+                            onCheckedChange = { wantEnabled ->
+                                if (wantEnabled && !permissions.recordAudioGranted) {
+                                    onRequestAudioPermission()
+                                }
+                                onToggleAudioCapture(wantEnabled)
+                            }
+                        )
+                    }
+                    if (supportsAudioCaptureApi && audioCaptureEnabled && !permissions.recordAudioGranted) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(onClick = onRequestAudioPermission) {
+                            Text(context.getString(R.string.host_audio_grant_btn))
                         }
                     }
                 }

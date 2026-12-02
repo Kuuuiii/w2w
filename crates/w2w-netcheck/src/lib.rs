@@ -297,11 +297,8 @@ pub fn run_join(config: JoinConfig) -> std::io::Result<NetcheckReport> {
     }
 
     // Build schedule of silence windows evenly distributed across the run duration
-    let silence_windows = build_silence_windows(
-        duration_secs,
-        config.silence_count,
-        effective_silence_secs,
-    );
+    let silence_windows =
+        build_silence_windows(duration_secs, config.silence_count, effective_silence_secs);
 
     // Calculate per-frame byte budget for target bitrate at `fps` frames per second
     let bytes_per_sec = (config.bitrate_kbps * 1000) / 8;
@@ -357,7 +354,7 @@ pub fn run_join(config: JoinConfig) -> std::io::Result<NetcheckReport> {
                 frame_id = frame_id.wrapping_add(1);
                 let mut remaining = bytes_per_frame;
                 while remaining > 0 {
-                    let pkt_len = remaining.min(MAX_UDP_PAYLOAD).max(HEADER_LEN);
+                    let pkt_len = remaining.clamp(HEADER_LEN, MAX_UDP_PAYLOAD);
                     let payload_len = pkt_len - HEADER_LEN;
                     seq = seq.wrapping_add(1);
                     let sent_us = now.duration_since(stream_start).as_micros() as u64;
@@ -455,8 +452,8 @@ pub fn run_join(config: JoinConfig) -> std::io::Result<NetcheckReport> {
         (lost as f64 / packets_sent as f64) * 100.0
     };
 
-    let active_secs = (duration_secs as f64)
-        - (silence_windows.len() as f64 * effective_silence_secs as f64);
+    let active_secs =
+        (duration_secs as f64) - (silence_windows.len() as f64 * effective_silence_secs as f64);
     let achieved_bitrate_kbps = if active_secs > 0.0 {
         (bytes_sent as f64 * 8.0) / 1000.0 / active_secs
     } else {
@@ -539,13 +536,7 @@ fn is_in_silence(elapsed: Duration, windows: &[(Duration, Duration)]) -> bool {
         .any(|(start, end)| elapsed >= *start && elapsed < *end)
 }
 
-fn encode_packet(
-    kind: u8,
-    seq: u32,
-    frame_id: u32,
-    sent_us: u64,
-    payload_len: usize,
-) -> Vec<u8> {
+fn encode_packet(kind: u8, seq: u32, frame_id: u32, sent_us: u64, payload_len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; HEADER_LEN + payload_len];
     buf[0..4].copy_from_slice(&PACKET_MAGIC);
     buf[4] = kind;
@@ -640,7 +631,11 @@ mod tests {
         assert!(report.packets_acked > 50);
         assert_eq!(report.silence_count, 2);
         assert_eq!(report.silence_intervals_survived, 2);
-        assert!(report.loss_rate_pct < 5.0, "loss was {}", report.loss_rate_pct);
+        assert!(
+            report.loss_rate_pct < 5.0,
+            "loss was {}",
+            report.loss_rate_pct
+        );
         assert_eq!(report.verdict, "TRUE PASS");
         assert!(host_summary.data_packets_received > 50);
     }

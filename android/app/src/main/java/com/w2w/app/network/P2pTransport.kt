@@ -4,12 +4,15 @@ import android.content.Context
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.log.AppLogger
+import com.w2w.app.protocol.AudioFrame
+import com.w2w.app.protocol.AudioFrameHeader
+import com.w2w.app.protocol.ControlMessage
+import com.w2w.app.protocol.DiagnosticSeverity
+import com.w2w.app.protocol.DiagnosticTriplet
+import com.w2w.app.protocol.IceCandidateInfo
+import com.w2w.app.protocol.MediaFrame
+import com.w2w.app.protocol.MediaFrameHeader
 import com.w2w.app.protocol.W2wProtocol
-import com.w2w.app.protocol.W2wProtocol.ControlMessage
-import com.w2w.app.protocol.W2wProtocol.DiagnosticSeverity
-import com.w2w.app.protocol.W2wProtocol.DiagnosticTriplet
-import com.w2w.app.protocol.W2wProtocol.MediaFrame
-import com.w2w.app.protocol.W2wProtocol.MediaFrameHeader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,6 +56,7 @@ class P2pSession(
         this[1] = W2wProtocol.CONTROL_STREAM_MAGIC[1]
     }
     private val txMediaHeader = ByteArray(W2wProtocol.MEDIA_HEADER_SIZE)
+    private val txAudioHeader = ByteArray(W2wProtocol.AUDIO_FRAME_HEADER_SIZE)
 
     @Volatile
     var lastRttMs: Long = -1L
@@ -102,18 +106,39 @@ class P2pSession(
         }
     }
 
+    fun sendAudioFrame(frame: AudioFrame): Boolean {
+        if (isClosed) return false
+        val payloadLen = frame.header.payloadLen.coerceIn(0, frame.payload.size)
+        return synchronized(writeLock) {
+            runCatching {
+                frame.header.encodeInto(txAudioHeader, 0, overridePayloadLen = payloadLen)
+                output.write(txAudioHeader, 0, W2wProtocol.AUDIO_FRAME_HEADER_SIZE)
+                if (payloadLen > 0) {
+                    output.write(frame.payload, 0, payloadLen)
+                }
+                output.flush()
+                true
+            }.getOrElse {
+                close()
+                false
+            }
+        }
+    }
+
     fun startLoops(
         scope: CoroutineScope,
         onControl: (ControlMessage) -> Unit,
         onMediaFrame: (MediaFrame) -> Unit,
         onRttUpdated: (Long) -> Unit,
-        onDisconnected: (String) -> Unit
+        onDisconnected: (String) -> Unit,
+        onAudioFrame: ((AudioFrame) -> Unit)? = null
     ): Pair<Job, Job> {
         val readJob = scope.launch(Dispatchers.IO) {
             try {
                 // Reusable read-loop scratch buffers (single-threaded inside readJob)
                 val magic = ByteArray(2)
                 val rxMediaHeader = ByteArray(W2wProtocol.MEDIA_HEADER_SIZE)
+                val rxAudioHeader = ByteArray(W2wProtocol.AUDIO_FRAME_HEADER_SIZE)
                 var rxControlBuf = ByteArray(4096)
                 var initialMagic = prefetchedMagic?.takeIf { it.size == 2 }
                 while (isActive && !isClosed) {
@@ -133,6 +158,18 @@ class P2pSession(
                             val payload = ByteArray(header.payloadLen)
                             input.readFully(payload)
                             onMediaFrame(MediaFrame(header, payload))
+                        }
+
+                        magic[0] == W2wProtocol.AUDIO_FRAME_MAGIC[0] && magic[1] == W2wProtocol.AUDIO_FRAME_MAGIC[1] -> {
+                            rxAudioHeader[0] = magic[0]
+                            rxAudioHeader[1] = magic[1]
+                            input.readFully(rxAudioHeader, 2, W2wProtocol.AUDIO_FRAME_HEADER_SIZE - 2)
+                            val header = AudioFrameHeader.decode(rxAudioHeader, 0)
+                            val payload = ByteArray(header.payloadLen)
+                            if (header.payloadLen > 0) {
+                                input.readFully(payload)
+                            }
+                            onAudioFrame?.invoke(AudioFrame(header, payload))
                         }
 
                         magic[0] == W2wProtocol.CONTROL_STREAM_MAGIC[0] && magic[1] == W2wProtocol.CONTROL_STREAM_MAGIC[1] -> {
@@ -215,7 +252,6 @@ object P2pTransport {
 
     fun openHostListener(preferredPort: Int = W2wProtocol.DEFAULT_SIGNAL_PORT): ServerSocket {
         val listener = runCatching {
-            // Wildcard InetSocketAddress(port) binds dual-stack (IPv4 + IPv6) on Android
             ServerSocket().apply {
                 reuseAddress = true
                 bind(InetSocketAddress(preferredPort))
@@ -232,7 +268,7 @@ object P2pTransport {
     }
 
     fun connectToTarget(
-        candidates: List<W2wProtocol.IceCandidateInfo>,
+        candidates: List<IceCandidateInfo>,
         localProfile: LocalNetworkProfile,
         timeoutMs: Int = 4500,
         context: Context? = null

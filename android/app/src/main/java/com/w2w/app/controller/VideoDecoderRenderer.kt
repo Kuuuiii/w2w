@@ -1,11 +1,7 @@
 package com.w2w.app.controller
 
-import android.graphics.BitmapFactory
-import android.graphics.Color
-import android.graphics.Rect
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
-import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
@@ -14,9 +10,11 @@ import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import com.w2w.app.log.AppLogger
+import com.w2w.app.media.DisplayMode
+import com.w2w.app.media.HardwareCodecCatalog
+import com.w2w.app.protocol.MediaFrame
+import com.w2w.app.protocol.VideoCodec
 import com.w2w.app.protocol.W2wProtocol
-import com.w2w.app.ui.DisplayMode
-import com.w2w.app.ui.ViewportTransform
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -24,13 +22,9 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * High-refresh (up to 165/240 Hz) zero-copy hardware H.264 & HEVC decoder + fallback JPEG renderer.
  *
- * - Runs async [MediaCodec.Callback] on a dedicated `HandlerThread("w2w-video-decoder", THREAD_PRIORITY_URGENT_DISPLAY)`
- *   calling `releaseOutputBuffer(index, true)` immediately on every output buffer.
- * - Supports both `video/avc` (H.264) and `video/hevc` (H.265/HEVC) with clean live codec switching.
- * - Zero per-P-frame NAL linear scans: only scans NAL headers for SPS/PPS/VPS/IDR when
- *   `isKeyframe` is set or the decoder has not yet been configured/synced.
- * - Configures low-latency decode (`KEY_LOW_LATENCY`, `KEY_PRIORITY = 0`, `KEY_OPERATING_RATE`, safe
- *   vendor low-latency hints) + `FEATURE_AdaptivePlayback` (1920x1920 ceiling) for flicker-free rotation.
+ * - Runs async [MediaCodec.Callback] on a dedicated `HandlerThread("w2w-video-decoder", THREAD_PRIORITY_URGENT_DISPLAY)`.
+ * - Zero per-P-frame NAL scans once configured.
+ * - Supports clean [shutdown] terminating the `HandlerThread` when the ViewModel clears.
  */
 class VideoDecoderRenderer {
 
@@ -41,19 +35,20 @@ class VideoDecoderRenderer {
     var onKeyframeNeeded: (() -> Unit)? = null
 
     @Volatile
-    var onActiveCodecChanged: ((W2wProtocol.VideoCodec) -> Unit)? = null
+    var onActiveCodecChanged: ((VideoCodec) -> Unit)? = null
 
     private val threadLock = Any()
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
 
-    // Shared bounded frame queue (written on network IO thread, drained on decoderHandler)
+    @Volatile
+    private var isShutDown: Boolean = false
+
     private val queueLock = Any()
-    private val pendingVideoQueue = ArrayDeque<W2wProtocol.MediaFrame>(MAX_PENDING_FRAMES + 1)
-    private var pendingJpegFrame: W2wProtocol.MediaFrame? = null
+    private val pendingVideoQueue = ArrayDeque<MediaFrame>(MAX_PENDING_FRAMES + 1)
+    private var pendingJpegFrame: MediaFrame? = null
     private val lastKeyframeRequestMs = AtomicLong(0L)
 
-    // State accessed exclusively on `decoderHandler`
     @Volatile
     private var outputSurface: Surface? = null
 
@@ -73,8 +68,10 @@ class VideoDecoderRenderer {
     private var lastReportedCodec: Int = 0
     private val availableInputIndices = ArrayDeque<Int>()
 
-    private fun ensureDecoderHandler(): Handler {
+    private fun ensureDecoderHandler(): Handler? {
+        if (isShutDown) return null
         synchronized(threadLock) {
+            if (isShutDown) return null
             val existing = decoderHandler
             if (existing != null && decoderThread?.isAlive == true) {
                 return existing
@@ -99,10 +96,8 @@ class VideoDecoderRenderer {
     }
 
     fun attachSurface(surface: Surface?) {
-        val handler = ensureDecoderHandler()
+        val handler = ensureDecoderHandler() ?: return
         if (surface == null) {
-            // Synchronously detach & release MediaCodec before surfaceDestroyed returns so HWC never
-            // renders into a destroyed ANativeWindow.
             val latch = CountDownLatch(1)
             val posted = handler.post {
                 try {
@@ -128,10 +123,10 @@ class VideoDecoderRenderer {
         }
     }
 
-    fun renderFrame(frame: W2wProtocol.MediaFrame) {
+    fun renderFrame(frame: MediaFrame) {
         val surface = outputSurface ?: return
-        if (!surface.isValid) return
-        val handler = ensureDecoderHandler()
+        if (!surface.isValid || isShutDown) return
+        val handler = ensureDecoderHandler() ?: return
 
         when (frame.header.codec) {
             W2wProtocol.CODEC_H264, W2wProtocol.CODEC_HEVC -> {
@@ -142,7 +137,6 @@ class VideoDecoderRenderer {
                             pendingVideoQueue.clear()
                             pendingVideoQueue.addLast(frame)
                         } else {
-                            // Drop stale non-IDR frames to keep decode latency minimal
                             val iter = pendingVideoQueue.iterator()
                             var removedAny = false
                             while (iter.hasNext()) {
@@ -202,7 +196,6 @@ class VideoDecoderRenderer {
                 activeDecoder == null || codecSwitched -> true
                 configuredWidth == w && configuredHeight == h -> false
                 adaptivePlaybackEnabled && w <= adaptiveMaxWidth && h <= adaptiveMaxHeight -> {
-                    // Seamless AdaptivePlayback resolution switch without tearing down MediaCodec
                     configuredWidth = w
                     configuredHeight = h
                     false
@@ -211,19 +204,16 @@ class VideoDecoderRenderer {
             }
 
             val hasConfiguredCodec = !needCreate && hasReceivedKeyframe
-
-            // CRITICAL PERF FIX: never run a linear NAL scan on regular P-frames once configured!
             val isKeyOrConfig = if (nextFrame.header.isKeyframe) {
                 true
             } else if (!hasConfiguredCodec) {
-                containsSyncOrConfigNal(nextFrame.payload, codecType)
+                AnnexBNalAndJpegHelper.containsSyncOrConfigNal(nextFrame.payload, codecType)
             } else {
                 false
             }
 
             if (needCreate) {
                 if (!isKeyOrConfig) {
-                    // Discard inter-frames until a keyframe / SPS / VPS arrives
                     synchronized(queueLock) {
                         if (pendingVideoQueue.firstOrNull() === nextFrame) {
                             pendingVideoQueue.removeFirst()
@@ -233,13 +223,11 @@ class VideoDecoderRenderer {
                     continue
                 }
                 releaseDecoderOnHandler()
-                val created = configureAsyncDecoderOnHandler(surface, codecType, w, h)
-                if (!created) {
+                if (!configureAsyncDecoderOnHandler(surface, codecType, w, h)) {
                     synchronized(queueLock) { pendingVideoQueue.clear() }
                     return
                 }
                 hasReceivedKeyframe = true
-                // Wait for async onInputBufferAvailable callback to feed this frame
                 return
             }
 
@@ -307,9 +295,9 @@ class VideoDecoderRenderer {
         height: Int
     ): Boolean {
         val handler = decoderHandler ?: return false
-        val mimeType = mimeTypeForCodec(codecType) ?: return false
+        val mimeType = AnnexBNalAndJpegHelper.mimeTypeForCodec(codecType) ?: return false
 
-        val preferredHwName = findHardwareDecoderName(mimeType)
+        val preferredHwName = HardwareCodecCatalog.findHardwareDecoderName(mimeType)
         val codec = runCatching {
             if (preferredHwName != null) {
                 MediaCodec.createByCodecName(preferredHwName)
@@ -327,17 +315,15 @@ class VideoDecoderRenderer {
         }.getOrNull()
         val videoCaps = codecCaps?.videoCapabilities
 
-        // Determine safe AdaptivePlayback ceiling via VideoCapabilities.isSizeSupported
         var adaptiveMaxW = 0
         var adaptiveMaxH = 0
         val supportsAdaptive = codecCaps?.isFeatureSupported(
             MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback
         ) == true
         if (supportsAdaptive && videoCaps != null) {
-            val chosen = selectAdaptiveMaxDimensions(videoCaps, width, height)
-            if (chosen != null) {
-                adaptiveMaxW = chosen.first
-                adaptiveMaxH = chosen.second
+            AnnexBNalAndJpegHelper.selectAdaptiveMaxDimensions(videoCaps, width, height)?.let { (mw, mh) ->
+                adaptiveMaxW = mw
+                adaptiveMaxH = mh
             }
         }
 
@@ -347,7 +333,6 @@ class VideoDecoderRenderer {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            // Safe vendor low-latency hints (ignored by non-matching chipsets)
             setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
             setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
             setInteger("vendor.low-latency.enable", 1)
@@ -370,7 +355,6 @@ class VideoDecoderRenderer {
 
             override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                 if (mc !== activeDecoder) return
-                // Immediately render to SurfaceView with zero timestamp hold
                 runCatching { mc.releaseOutputBuffer(index, true) }
             }
 
@@ -458,22 +442,6 @@ class VideoDecoderRenderer {
         return true
     }
 
-    private fun selectAdaptiveMaxDimensions(
-        videoCaps: MediaCodecInfo.VideoCapabilities,
-        initialW: Int,
-        initialH: Int
-    ): Pair<Int, Int>? {
-        val candidates = listOf(
-            maxOf(1920, initialW) to maxOf(1920, initialH),
-            maxOf(1280, initialW) to maxOf(1280, initialH)
-        )
-        for ((mw, mh) in candidates) {
-            val supported = runCatching { videoCaps.isSizeSupported(mw, mh) }.getOrDefault(false)
-            if (supported) return mw to mh
-        }
-        return null
-    }
-
     private fun applyScalingMode(codec: MediaCodec, mode: DisplayMode) {
         val scalingMode = when (mode) {
             DisplayMode.FIT -> MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT
@@ -493,31 +461,8 @@ class VideoDecoderRenderer {
 
         releaseDecoderOnHandler()
         notifyCodecIfChanged(W2wProtocol.CODEC_JPEG)
-        val bmp = BitmapFactory.decodeByteArray(frame.payload, 0, frame.payload.size) ?: return
-        try {
-            notifyVideoSizeIfChanged(bmp.width, bmp.height)
-            runCatching {
-                val canvas = surface.lockCanvas(null)
-                try {
-                    val rects = ViewportTransform.computeJpegRects(
-                        canvasWidth = canvas.width,
-                        canvasHeight = canvas.height,
-                        bitmapWidth = bmp.width,
-                        bitmapHeight = bmp.height,
-                        mode = displayMode
-                    )
-                    if (displayMode == DisplayMode.FIT) {
-                        canvas.drawColor(Color.BLACK)
-                    }
-                    val src = Rect(rects.srcLeft, rects.srcTop, rects.srcRight, rects.srcBottom)
-                    val dst = Rect(rects.dstLeft, rects.dstTop, rects.dstRight, rects.dstBottom)
-                    canvas.drawBitmap(bmp, src, dst, null)
-                } finally {
-                    surface.unlockCanvasAndPost(canvas)
-                }
-            }
-        } finally {
-            if (!bmp.isRecycled) bmp.recycle()
+        AnnexBNalAndJpegHelper.renderJpegToSurface(frame, surface, displayMode)?.let { (w, h) ->
+            notifyVideoSizeIfChanged(w, h)
         }
     }
 
@@ -533,7 +478,7 @@ class VideoDecoderRenderer {
     private fun notifyCodecIfChanged(codecType: Int) {
         if (codecType != lastReportedCodec) {
             lastReportedCodec = codecType
-            W2wProtocol.VideoCodec.fromCode(codecType)?.let { vc ->
+            VideoCodec.fromCode(codecType)?.let { vc ->
                 onActiveCodecChanged?.invoke(vc)
             }
         }
@@ -545,40 +490,6 @@ class VideoDecoderRenderer {
         if (now - prev >= KEYFRAME_REQUEST_COOLDOWN_MS && lastKeyframeRequestMs.compareAndSet(prev, now)) {
             onKeyframeNeeded?.invoke()
         }
-    }
-
-    private fun containsSyncOrConfigNal(data: ByteArray, codecType: Int): Boolean {
-        var i = 0
-        val limit = data.size - 4
-        while (i < limit) {
-            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
-                val nalIndex = when {
-                    data[i + 2] == 1.toByte() -> i + 3
-                    data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> i + 4
-                    else -> -1
-                }
-                if (nalIndex in data.indices) {
-                    val b = data[nalIndex].toInt() and 0xFF
-                    if (codecType == W2wProtocol.CODEC_HEVC) {
-                        val nalType = (b ushr 1) and 0x3F
-                        // VPS(32), SPS(33), PPS(34), IDR_W_RADL(19), IDR_N_LP(20), CRA(21)
-                        if (nalType == 32 || nalType == 33 || nalType == 34 ||
-                            nalType == 19 || nalType == 20 || nalType == 21
-                        ) {
-                            return true
-                        }
-                    } else {
-                        val nalType = b and 0x1F
-                        // SPS(7), PPS(8), IDR(5)
-                        if (nalType == 7 || nalType == 5) return true
-                    }
-                    i = nalIndex + 1
-                    continue
-                }
-            }
-            i++
-        }
-        return false
     }
 
     private fun clearQueues() {
@@ -629,55 +540,23 @@ class VideoDecoderRenderer {
         }
     }
 
+    /**
+     * Permanently tears down the decoder and quits the background `HandlerThread`.
+     */
+    fun shutdown() {
+        isShutDown = true
+        release()
+        synchronized(threadLock) {
+            outputSurface = null
+            decoderHandler?.removeCallbacksAndMessages(null)
+            decoderThread?.quitSafely()
+            decoderThread = null
+            decoderHandler = null
+        }
+    }
+
     companion object {
         private const val MAX_PENDING_FRAMES = 3
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
-
-        private fun mimeTypeForCodec(codecType: Int): String? = when (codecType) {
-            W2wProtocol.CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
-            W2wProtocol.CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
-            else -> null
-        }
-
-        fun isHardwareHevcDecodeSupported(): Boolean =
-            findHardwareDecoderName(MediaFormat.MIMETYPE_VIDEO_HEVC) != null
-
-        fun isHardwareHevcEncodeSupported(): Boolean =
-            findHardwareEncoderName(MediaFormat.MIMETYPE_VIDEO_HEVC) != null
-
-        fun findHardwareDecoderName(mimeType: String): String? = runCatching {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            list.codecInfos.firstOrNull { info ->
-                !info.isEncoder &&
-                    info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
-                    isHardwareCodecInfo(info)
-            }?.name
-        }.getOrNull()
-
-        fun findHardwareEncoderName(mimeType: String): String? = runCatching {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            list.codecInfos.firstOrNull { info ->
-                info.isEncoder &&
-                    info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
-                    isHardwareCodecInfo(info)
-            }?.name
-        }.getOrNull()
-
-        private fun isHardwareCodecInfo(info: MediaCodecInfo): Boolean {
-            val name = info.name.lowercase()
-            if (name.startsWith("c2.android.") ||
-                name.startsWith("omx.google.") ||
-                name.startsWith("c2.google.") ||
-                name.contains(".sw.") ||
-                name.contains("ffmpeg")
-            ) {
-                return false
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (info.isSoftwareOnly) return false
-                return info.isHardwareAccelerated
-            }
-            return true
-        }
     }
 }

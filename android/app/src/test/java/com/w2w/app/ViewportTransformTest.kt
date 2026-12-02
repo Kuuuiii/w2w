@@ -1,8 +1,8 @@
 package com.w2w.app
 
-import com.w2w.app.ui.ActiveContentRect
-import com.w2w.app.ui.DisplayMode
-import com.w2w.app.ui.ViewportTransform
+import com.w2w.app.media.ActiveContentRect
+import com.w2w.app.media.DisplayMode
+import com.w2w.app.media.ViewportTransform
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
