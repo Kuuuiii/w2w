@@ -4,6 +4,7 @@ members = [
     "crates/w2w-proto",
     "crates/w2w-core",
     "crates/w2w-netcheck",
+    "crates/w2w-desktop",
 ]
 
 [workspace.package]
