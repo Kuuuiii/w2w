@@ -104,9 +104,9 @@ data class SdpMin(
     val candidates: List<IceCandidateInfo>
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
-        put("ice_ufrag", iceUfrag)
-        put("ice_pwd", icePwd)
-        put("dtls_fingerprint", dtlsFingerprint)
+        if (iceUfrag.isNotEmpty()) put("ice_ufrag", iceUfrag)
+        if (icePwd.isNotEmpty()) put("ice_pwd", icePwd)
+        if (dtlsFingerprint.isNotEmpty()) put("dtls_fingerprint", dtlsFingerprint)
         val arr = JSONArray()
         candidates.forEach { arr.put(it.toJson()) }
         put("candidates", arr)

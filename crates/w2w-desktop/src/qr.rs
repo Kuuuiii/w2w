@@ -288,7 +288,12 @@ pub fn generate_qr_rgba(
     if payload.is_empty() {
         return Err("QR payload must not be empty".into());
     }
-    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M)
+    let preferred_ec = if payload.len() > 100 {
+        EcLevel::L
+    } else {
+        EcLevel::M
+    };
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), preferred_ec)
         .or_else(|_| QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L))
         .map_err(|e| format!("Failed to encode QR code: {e}"))?;
 

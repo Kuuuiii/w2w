@@ -169,11 +169,11 @@ impl W2wDesktopApp {
                         None
                     };
 
-                let wide = ui.available_width() >= 680.0;
+                let wide = ui.available_width() >= 700.0;
                 if wide {
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(240.0, 0.0),
+                            Vec2::new(276.0, 0.0),
                             egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 render_host_qr_column(
@@ -310,11 +310,11 @@ fn render_host_qr_column(
 
     if let Some(tex) = qr_tex {
         if privacy_mask && !*reveal_host_qr {
-            if render_masked_qr_box(ui, s, 200.0) {
+            if render_masked_qr_box(ui, s, 240.0) {
                 *reveal_host_qr = true;
             }
         } else {
-            render_qr_box(ui, tex, 200.0);
+            render_qr_box(ui, tex, 240.0);
             if privacy_mask {
                 ui.add_space(4.0);
                 if ui.small_button(s.btn_hide_qr).clicked() {

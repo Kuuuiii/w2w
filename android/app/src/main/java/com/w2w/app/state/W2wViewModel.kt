@@ -250,26 +250,26 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         val port = HostSessionController.startListening()
         val profile = _networkProfile.value
         val candidates = buildList {
-            profile.overlayIps.forEach { ip ->
+            profile.overlayIps.take(2).forEach { ip ->
                 add(IceCandidateInfo(ip = ip, port = port, kind = "overlay"))
             }
-            profile.lanIps.forEach { ip ->
+            profile.lanIps.take(2).forEach { ip ->
                 add(IceCandidateInfo(ip = ip, port = port, kind = "lan"))
             }
-            profile.globalIpv6s.forEach { ip ->
+            profile.globalIpv6s.take(2).forEach { ip ->
                 add(IceCandidateInfo(ip = ip, port = port, kind = "ipv6"))
             }
         }
         val signal = CompactSignal(
             role = "offer",
-            sessionId = W2wProtocol.randomHex(6),
+            sessionId = "h${W2wProtocol.randomHex(3)}",
             deviceName = localDeviceName,
             platform = W2wProtocol.PLATFORM_ANDROID,
             sasNonce = W2wProtocol.randomSas4(),
             sdpMin = SdpMin(
-                iceUfrag = W2wProtocol.randomHex(4),
-                icePwd = W2wProtocol.randomHex(12),
-                dtlsFingerprint = localPubkeyFp,
+                iceUfrag = "",
+                icePwd = "",
+                dtlsFingerprint = "",
                 candidates = candidates
             )
         )

@@ -158,7 +158,27 @@ object QrTools {
         if (width <= 0 || height <= 0 || data.size < width * height) return null
         val reader = MultiFormatReader().apply { setHints(decodeHints) }
         return try {
-            val source = PlanarYUVLuminanceSource(
+            // 1. Try centered viewfinder crop first: boosts contrast & binarization accuracy when
+            //    scanning a bright monitor QR surrounded by dark UI/background.
+            val cropSide = (minOf(width, height) * 0.78f).toInt().coerceAtLeast(1)
+            val cropLeft = ((width - cropSide) / 2).coerceAtLeast(0)
+            val cropTop = ((height - cropSide) / 2).coerceAtLeast(0)
+            if (cropSide < minOf(width, height)) {
+                val cropped = PlanarYUVLuminanceSource(
+                    data,
+                    width,
+                    height,
+                    cropLeft,
+                    cropTop,
+                    cropSide,
+                    cropSide,
+                    false
+                )
+                tryDecodeLuminance(reader, cropped)?.let { return it }
+            }
+
+            // 2. Fallback to full frame for wide/off-center QR codes.
+            val fullSource = PlanarYUVLuminanceSource(
                 data,
                 width,
                 height,
@@ -168,7 +188,7 @@ object QrTools {
                 height,
                 false
             )
-            tryDecodeLuminance(reader, source)
+            tryDecodeLuminance(reader, fullSource)
         } catch (_: Throwable) {
             null
         } finally {

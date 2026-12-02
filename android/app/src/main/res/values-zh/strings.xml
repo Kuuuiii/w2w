@@ -36,11 +36,11 @@
     <!-- Home Screen -->
     <string name="home_cellular_hint_title">移动网络通道提示</string>
     <string name="home_diag_title">连接诊断详情</string>
-    <string name="home_offline_title">离线连接码（无服务器跨网直连）</string>
-    <string name="home_offline_desc">粘贴对端提供的 w2w1: 连接码即可直连，或生成本机连接码分享给主控端。</string>
-    <string name="home_offline_input_label">输入或粘贴 w2w1:… 连接码</string>
-    <string name="home_btn_connect_peer">连接对端</string>
-    <string name="home_btn_generate_code">生成本机码</string>
+    <string name="home_offline_title">连接码直连（四端一步直连）</string>
+    <string name="home_offline_desc">粘贴电脑或手机被控端的「本机连接码」(w2w1:...) 即可一步直连；也可在此生成本机连接码分享给对方。</string>
+    <string name="home_offline_input_label">输入或粘贴对方本机连接码 w2w1:…</string>
+    <string name="home_btn_connect_peer">连接码直连</string>
+    <string name="home_btn_generate_code">生成本机连接码</string>
     <string name="home_nearby_title">附近与 Overlay 发现的设备 (%1$d)</string>
     <string name="home_nearby_empty_title">暂未发现同局域网或 Overlay 设备</string>
     <string name="home_nearby_empty_desc">在另一台 Windows / macOS / Linux / Android 设备打开 w2w 后将自动出现在此列表。</string>
@@ -80,7 +80,7 @@
     <string name="host_card_title">本机被控协助</string>
     <string name="host_btn_start">开启被控协助</string>
     <string name="host_btn_stop">停止协助并关闭监听</string>
-    <string name="host_local_code_label">本机离线连接码（发送给主控端）：</string>
+    <string name="host_local_code_label">本机连接码（发给电脑/手机主控端一步直连）：</string>
     <string name="host_perm_title">系统权限快捷配置</string>
     <string name="host_perm_step1_title">1. Android 13+ 允许受限设置</string>
     <string name="host_perm_step1_desc">直接安装 APK 后若系统禁用无障碍开关，请前往「应用信息 → 右上角菜单 → 允许受限设置」。</string>
@@ -201,7 +201,7 @@
     <string name="home_btn_scan_qr">扫码连接</string>
     <string name="home_mode_lan">局域网 IP</string>
     <string name="home_mode_ipv6">IPv6</string>
-    <string name="home_mode_offline">离线码</string>
+    <string name="home_mode_offline">连接码</string>
     <string name="home_lan_input_label">192.168.1.25:47821 或 192.168.1.25</string>
     <string name="home_lan_hint">未填端口时默认使用 47821。</string>
     <string name="home_btn_connect_lan">直连局域网 IP</string>

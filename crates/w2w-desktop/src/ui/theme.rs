@@ -186,7 +186,7 @@ pub(crate) fn ensure_qr_texture(
             return Some(handle.clone());
         }
     }
-    let (w, h, rgba) = generate_qr_rgba(payload, 3, 5).ok()?;
+    let (w, h, rgba) = generate_qr_rgba(payload, 4, 6).ok()?;
     let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
     let handle = ctx.load_texture(tex_name, image, TextureOptions::NEAREST);
     *cache = Some((payload.to_string(), handle.clone()));

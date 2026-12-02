@@ -186,9 +186,22 @@ pub(crate) fn run_controller_direct_worker(
     remote_platform: Option<Platform>,
     mode: TransportMode,
 ) {
-    let (local_name, local_platform, local_profile) = {
+    let (local_name, local_platform, local_profile, local_lan_v4s) = {
         let net = shared.network.lock().unwrap();
-        (net.device_name.clone(), net.platform, net.profile.clone())
+        let lan_v4s: Vec<std::net::Ipv4Addr> = net
+            .interfaces
+            .iter()
+            .filter_map(|i| match (i.kind, i.ip) {
+                (w2w_core::AddressKind::LanPrivate, std::net::IpAddr::V4(v4)) => Some(v4),
+                _ => None,
+            })
+            .collect();
+        (
+            net.device_name.clone(),
+            net.platform,
+            net.profile.clone(),
+            lan_v4s,
+        )
     };
 
     {
@@ -350,6 +363,7 @@ pub(crate) fn run_controller_direct_worker(
             "connect",
             format!("All connection candidates to '{remote_name}' failed: {last_err}"),
         );
+        let subnet_mismatch = detect_lan_subnet_mismatch(&local_lan_v4s, &targets);
         let diag = if saw_post_connect_eof {
             DiagnosticTriplet {
                 local_net: local_profile.summary(),
@@ -362,6 +376,21 @@ pub(crate) fn run_controller_direct_worker(
                     "TCP connected but peer closed/timed out without w2w handshake ({last_err})"
                 ),
                 suggested_action: "Check VPN/TUN proxy LAN bypass (e.g. Clash or v2rayN TUN mode intercepting private/LAN IPs), verify both devices are on the same Wi-Fi without AP isolation, and confirm the remote Host is actively listening."
+                    .into(),
+                severity: DiagnosticSeverity::Error,
+            }
+        } else if let Some((local_v4, remote_v4)) = subnet_mismatch {
+            DiagnosticTriplet {
+                local_net: local_profile.summary(),
+                remote_net: targets
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                failure_reason: format!(
+                    "Different LAN subnets detected ({local_v4} vs {remote_v4}) — secondary router NAT or VPN TUN blocked inbound connection ({last_err})"
+                ),
+                suggested_action: "Connect both devices to the SAME router/Wi-Fi subnet (or switch the secondary router to AP/Bridge mode), disable VPN TUN interception on LAN, or connect both devices via Tailscale / EasyTier / ZeroTier."
                     .into(),
                 severity: DiagnosticSeverity::Error,
             }
@@ -536,6 +565,36 @@ pub(crate) fn run_controller_offline_worker(
         "WebRTC (Offline DTLS-SRTP)".into(),
         sas,
     );
+}
+
+fn detect_lan_subnet_mismatch(
+    local_lan_v4s: &[std::net::Ipv4Addr],
+    targets: &[SocketAddr],
+) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+    if local_lan_v4s.is_empty() {
+        return None;
+    }
+    let remote_lan_v4s: Vec<std::net::Ipv4Addr> = targets
+        .iter()
+        .filter_map(|t| match t.ip() {
+            std::net::IpAddr::V4(v4) if v4.is_private() => Some(v4),
+            _ => None,
+        })
+        .collect();
+    if remote_lan_v4s.is_empty() {
+        return None;
+    }
+    // If any local & remote private IPv4 share the same /24 subnet, it is not a subnet mismatch.
+    for &lv in local_lan_v4s {
+        let lo = lv.octets();
+        for &rv in &remote_lan_v4s {
+            let ro = rv.octets();
+            if lo[0] == ro[0] && lo[1] == ro[1] && lo[2] == ro[2] {
+                return None;
+            }
+        }
+    }
+    Some((local_lan_v4s[0], remote_lan_v4s[0]))
 }
 
 #[cfg(test)]

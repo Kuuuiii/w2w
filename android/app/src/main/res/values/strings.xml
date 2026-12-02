@@ -36,11 +36,11 @@
     <!-- Home Screen -->
     <string name="home_cellular_hint_title">Cellular Network Notice</string>
     <string name="home_diag_title">Connection Diagnostics</string>
-    <string name="home_offline_title">Offline Connection Code (Serverless P2P)</string>
-    <string name="home_offline_desc">Paste a peer\'s w2w1: code to connect directly, or generate your own code to share with a controller.</string>
-    <string name="home_offline_input_label">Enter or paste w2w1:… code</string>
-    <string name="home_btn_connect_peer">Connect</string>
-    <string name="home_btn_generate_code">Generate My Code</string>
+    <string name="home_offline_title">Connect Code Direct (One-Step P2P)</string>
+    <string name="home_offline_desc">Paste a Phone or PC Host\'s Connect Code (w2w1:...) to connect in one step, or generate your Host Connect Code to share.</string>
+    <string name="home_offline_input_label">Enter or paste Host Connect Code w2w1:…</string>
+    <string name="home_btn_connect_peer">Connect Code</string>
+    <string name="home_btn_generate_code">Generate Host Code</string>
     <string name="home_nearby_title">Nearby &amp; Overlay Devices (%1$d)</string>
     <string name="home_nearby_empty_title">No LAN or Overlay devices discovered yet</string>
     <string name="home_nearby_empty_desc">Open w2w on another Windows, macOS, Linux, or Android device on the same network to see it here automatically.</string>
@@ -80,7 +80,7 @@
     <string name="host_card_title">Host / Share This Screen</string>
     <string name="host_btn_start">Start Hosting</string>
     <string name="host_btn_stop">Stop Hosting &amp; Close Port</string>
-    <string name="host_local_code_label">Local offline code (share with controller):</string>
+    <string name="host_local_code_label">Host Connect Code (share with PC or Phone controller):</string>
     <string name="host_perm_title">Android System Permissions</string>
     <string name="host_perm_step1_title">1. Allow Restricted Settings (Android 13+)</string>
     <string name="host_perm_step1_desc">If Accessibility is greyed out after sideloading the APK, open App Info → top-right menu → Allow restricted settings.</string>

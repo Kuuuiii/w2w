@@ -1223,6 +1223,11 @@ pub(crate) fn run_host_worker(
 
             #[cfg(target_os = "windows")]
             if ctx.gaming.enabled {
+                // Release any standard-mode DXGI Desktop Duplication handle first; Windows allows
+                // only one IDXGIOutputDuplication per output per process (otherwise E_INVALIDARG 0x80070057).
+                if ctx.capturer.is_some() {
+                    ctx.capturer = None;
+                }
                 handled_win_gpu_gaming = true;
                 gaming::tick_windows_gpu_gaming_frame(
                     &ctx.shared,
@@ -1244,6 +1249,20 @@ pub(crate) fn run_host_worker(
             }
 
             if !handled_win_gpu_gaming {
+                if ctx.capturer.is_none() {
+                    let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            log_warn(
+                                "codec",
+                                format!("Native capturer re-init failed ({err}), using synthetic fallback"),
+                            );
+                            Box::new(SyntheticCapturer::new(1280, 720))
+                        }
+                    };
+                    ctx.last_capture_backend = cap.backend_name().to_string();
+                    ctx.capturer = Some(cap);
+                }
                 if let Some(err_reason) = ctx.tick_standard_cpu_capture() {
                     ctx.reset_to_listening(&err_reason);
                 }

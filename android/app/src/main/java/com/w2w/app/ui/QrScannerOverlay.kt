@@ -6,15 +6,20 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Size as AndroidSize
+import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -80,6 +85,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
@@ -202,10 +208,20 @@ fun QrScannerOverlay(
                                 else -> throw IllegalStateException("No available back or front camera")
                             }
 
+                            val analysisResolutionSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        AndroidSize(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                    )
+                                )
+                                .build()
+
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
                             val analysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(analysisResolutionSelector)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
                                 .also { imageAnalysis ->
@@ -237,6 +253,32 @@ fun QrScannerOverlay(
                             )
                             boundCamera = camera
                             hasFlashUnit = camera.cameraInfo.hasFlashUnit()
+
+                            // Trigger initial center focus & allow tap-to-focus on monitor QR codes.
+                            previewView.post {
+                                runCatching {
+                                    val w = previewView.width.toFloat().coerceAtLeast(1f)
+                                    val h = previewView.height.toFloat().coerceAtLeast(1f)
+                                    val centerPt = previewView.meteringPointFactory.createPoint(w / 2f, h / 2f)
+                                    val action = FocusMeteringAction.Builder(centerPt)
+                                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                        .build()
+                                    camera.cameraControl.startFocusAndMetering(action)
+                                }
+                            }
+                            previewView.setOnTouchListener { v, event ->
+                                if (event.action == MotionEvent.ACTION_UP) {
+                                    v.performClick()
+                                    runCatching {
+                                        val pt = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                                        val action = FocusMeteringAction.Builder(pt)
+                                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                            .build()
+                                        camera.cameraControl.startFocusAndMetering(action)
+                                    }
+                                }
+                                true
+                            }
                         }.onFailure { err ->
                             if (!isDisposed.get()) {
                                 AppLogger.e("QrScanner", "Failed to bind CameraX preview", err)

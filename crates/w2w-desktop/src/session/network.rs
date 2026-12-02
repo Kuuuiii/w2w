@@ -142,8 +142,26 @@ pub(crate) fn should_fallback_to_direct_stream(err: &CoreError) -> bool {
     }
 }
 
-/// Build an Android-compatible `w2w1:...` direct-connect QR signal containing all local
-/// Overlay, LAN IPv4, and Global IPv6 candidates for the currently bound host port.
+fn is_local_virtual_bridge_adapter(iface_name: &str) -> bool {
+    let lower = iface_name.to_ascii_lowercase();
+    lower.contains("vethernet")
+        || lower.contains("wsl")
+        || lower.contains("hyper-v")
+        || lower.contains("docker")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+        || lower.contains("vbox")
+        || lower.contains("loopback")
+        || lower.contains("npcap")
+        || lower.starts_with("virbr")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+}
+
+/// Build an Android-compatible `w2w1:...` direct-connect QR signal containing prioritized local
+/// Overlay, physical LAN IPv4, and up to 2 Global IPv6 candidates for the currently bound host
+/// port. Filtering host-only virtual bridges (WSL/Hyper-V/Docker) and capping redundant temporary
+/// IPv6 addresses keeps the QR code compact (Version 6–8) for instant mobile scanning.
 pub fn build_host_direct_qr_code(
     net: &NetworkSnapshot,
     listen_port: u16,
@@ -152,36 +170,74 @@ pub fn build_host_direct_qr_code(
         return Err("Host listen port must be non-zero".into());
     }
 
-    let mut candidates = Vec::new();
+    let has_physical_lan = net
+        .interfaces
+        .iter()
+        .any(|i| i.kind == AddressKind::LanPrivate && !is_local_virtual_bridge_adapter(&i.name));
+
+    let mut overlay_ips: Vec<IpAddr> = Vec::new();
+    let mut lan_ips: Vec<IpAddr> = Vec::new();
+    let mut ipv6_ips: Vec<IpAddr> = Vec::new();
+
     for iface in &net.interfaces {
-        let kind = match iface.kind {
-            AddressKind::Overlay => "overlay",
-            AddressKind::LanPrivate => "lan",
-            AddressKind::GlobalIpv6 => "ipv6",
-            _ => continue,
-        };
+        match iface.kind {
+            AddressKind::Overlay if !overlay_ips.contains(&iface.ip) => {
+                overlay_ips.push(iface.ip);
+            }
+            AddressKind::LanPrivate => {
+                if has_physical_lan && is_local_virtual_bridge_adapter(&iface.name) {
+                    continue;
+                }
+                if !lan_ips.contains(&iface.ip) {
+                    lan_ips.push(iface.ip);
+                }
+            }
+            AddressKind::GlobalIpv6 if !ipv6_ips.contains(&iface.ip) => {
+                ipv6_ips.push(iface.ip);
+            }
+            _ => {}
+        }
+    }
+
+    // Cap candidates so the QR remains low-density and scannable on any phone camera.
+    overlay_ips.truncate(2);
+    lan_ips.truncate(2);
+    ipv6_ips.truncate(2);
+
+    let mut candidates = Vec::new();
+    for ip in overlay_ips {
         candidates.push(serde_json::json!({
-            "ip": iface.ip.to_string(),
+            "ip": ip.to_string(),
             "port": listen_port,
-            "kind": kind,
-            "transport": "tcp",
+            "kind": "overlay",
+        }));
+    }
+    for ip in lan_ips {
+        candidates.push(serde_json::json!({
+            "ip": ip.to_string(),
+            "port": listen_port,
+            "kind": "lan",
+        }));
+    }
+    for ip in ipv6_ips {
+        candidates.push(serde_json::json!({
+            "ip": ip.to_string(),
+            "port": listen_port,
+            "kind": "ipv6",
         }));
     }
 
     let sdp_min = serde_json::json!({
-        "ice_ufrag": random_hex(4),
-        "ice_pwd": random_hex(12),
-        "dtls_fingerprint": net.device_id,
         "candidates": candidates,
     });
 
     let signal = CompactSignal {
         v: PROTOCOL_VERSION,
         role: SignalRole::Offer,
-        session_id: format!("host-{}", random_hex(6)),
+        session_id: format!("h{}", random_hex(3)),
         device_name: net.device_name.clone(),
         platform: net.platform,
-        sas_nonce: random_hex(8),
+        sas_nonce: random_hex(4),
         sdp_or_offer: sdp_min.to_string(),
     };
 

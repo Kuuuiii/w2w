@@ -46,7 +46,7 @@ data class LocalNetworkProfile(
  */
 object OverlayScanner {
     private val virtualIgnoredIfacePrefixes = listOf(
-        "epdg", "ims", "dummy", "p2p", "ap_br", "swlan"
+        "epdg", "ims", "dummy", "p2p", "ap_br", "swlan", "vgate", "ovnet", "ifb"
     )
     private val cellularIfacePrefixes = listOf(
         "rmnet", "r_rmnet", "v4-rmnet", "v4-r_rmnet", "ccmni", "pdp", "wwan", "clat"

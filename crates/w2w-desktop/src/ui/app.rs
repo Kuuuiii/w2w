@@ -30,8 +30,10 @@ pub struct W2wDesktopApp {
     pub(crate) active_tab: ActiveTab,
     pub(crate) lan_ip_input: String,
     pub(crate) ipv6_input: String,
+    pub(crate) connect_code_input: String,
     pub(crate) reveal_lan_input: bool,
     pub(crate) reveal_ipv6_input: bool,
+    pub(crate) reveal_connect_code_input: bool,
     pub(crate) qr_file_path_input: String,
     pub(crate) qr_scan_status: Option<(bool, String)>,
     pub(crate) transport_mode: TransportMode,
@@ -88,8 +90,10 @@ impl W2wDesktopApp {
             active_tab: ActiveTab::Connect,
             lan_ip_input: String::new(),
             ipv6_input: String::new(),
+            connect_code_input: String::new(),
             reveal_lan_input: false,
             reveal_ipv6_input: false,
+            reveal_connect_code_input: false,
             qr_file_path_input: String::new(),
             qr_scan_status: None,
             transport_mode: TransportMode::Auto,
@@ -140,6 +144,7 @@ impl W2wDesktopApp {
             self.reveal_answer_code = false;
             self.reveal_lan_input = false;
             self.reveal_ipv6_input = false;
+            self.reveal_connect_code_input = false;
         }
         self.save_preferences();
     }

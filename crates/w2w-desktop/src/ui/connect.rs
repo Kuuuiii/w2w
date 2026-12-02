@@ -199,7 +199,56 @@ impl W2wDesktopApp {
 
                 ui.add_space(8.0);
 
-                // Sub-card 3: QR Code Direct Connect
+                // Sub-card 3: One-step Connect Code Direct (w2w1:... from Android or Desktop Host)
+                subcard_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        badge(ui, "w2w1", Color32::from_rgb(21, 128, 61));
+                        ui.label(
+                            RichText::new(s.subcard_connect_code)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        let extra_w = if self.privacy_mask { 200.0 } else { 140.0 };
+                        let input_w = (ui.available_width() - extra_w).clamp(200.0, 500.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.connect_code_input)
+                                .password(self.privacy_mask && !self.reveal_connect_code_input)
+                                .hint_text(s.hint_connect_code)
+                                .desired_width(input_w),
+                        );
+                        if self.privacy_mask {
+                            let toggle_lbl = if self.reveal_connect_code_input {
+                                s.btn_hide
+                            } else {
+                                s.btn_show
+                            };
+                            if ui.small_button(toggle_lbl).clicked() {
+                                self.reveal_connect_code_input = !self.reveal_connect_code_input;
+                            }
+                        }
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let btn = egui::Button::new(
+                            RichText::new(s.btn_connect_code)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(21, 128, 61));
+                        if (ui.add(btn).clicked() || enter_pressed)
+                            && !self.connect_code_input.trim().is_empty()
+                        {
+                            let payload = self.connect_code_input.trim().to_string();
+                            self.handle_qr_payload(&payload);
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Sub-card 4: QR Code Direct Connect
                 subcard_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         badge(ui, "QR", Color32::from_rgb(15, 118, 110));
