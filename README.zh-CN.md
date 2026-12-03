@@ -8,7 +8,7 @@
   <p><strong>开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令<br/>Windows / macOS / Linux / Android 四端互通（iOS 测试版 · 暂停开发）</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-teal.svg" alt="Version v1.3.2" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.4.0-teal.svg" alt="Version v1.4.0" /></a>
     <a href="#下载与使用指南"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg" alt="Platforms" /></a>
     <a href="ios/README.md"><img src="https://img.shields.io/badge/iOS-%E6%B5%8B%E8%AF%95%E7%89%88%20(%E6%9A%82%E5%81%9C)-lightgrey.svg" alt="iOS 测试版（暂停）" /></a>
     <a href="#四端分级连通率说明"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
@@ -21,7 +21,7 @@
 
 ---
 
-## 核心亮点（v1.2.x – v1.3.2）
+## 核心亮点（v1.2.x – v1.4.0）
 
 - **实验性 iOS & iPadOS 客户端（`ios/`，测试版 · 暂停开发）**：
   - 原生 Swift 5.9+ / SwiftUI / `VideoToolbox` / ReplayKit 原型源码保留在 `ios/` 目录供社区参考（`W2wApp` 主控 + `W2wBroadcastExtension` 只读投屏被控）。**目前暂停维护且未经 iOS 真机验证**，优先保障 Windows / macOS / Linux / Android 四端质量。
@@ -140,7 +140,7 @@ w2w 面向全球用户采用中立、透明、最小暴露面的安全原则：
 - [SPEC.md](SPEC.md) — 四端核心技术规格说明书与各平台能力边界表（含暂停中的 iOS 测试版说明）。
 - [SECURITY.md](SECURITY.md) — 传输加密矩阵、会话安全不变量与漏洞披露方式。
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 本地开发配置（Rust / Android / iOS）、CI 质量门禁、模块边界纪律与 PR 检查清单。
-- [CHANGELOG.md](CHANGELOG.md) — 版本变更记录（`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.1`、`v1.2.0`、`v1.1.0`、`v1.0.4`、`v1.0.0`）。
+- [CHANGELOG.md](CHANGELOG.md) — 版本变更记录（`v1.4.0`、`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.1`、`v1.2.0`、`v1.1.0`、`v1.0.4`、`v1.0.0`）。
 - [docs/adr/README.md](docs/adr/README.md) — 核心架构决策记录（ADR）。
 
 ---
@@ -153,17 +153,17 @@ w2w 面向全球用户采用中立、透明、最小暴露面的安全原则：
 
 | 平台 | Release 产物文件名 | 包含内容 |
 |---|---|---|
-| **Windows (x86_64)** | `w2w-v1.3.2-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE` |
-| **Linux (x86_64)** | `w2w-v1.3.2-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、图标、`README.md`、`LICENSE` |
-| **macOS (Apple Silicon / Intel)** | `w2w-v1.3.2-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist`） |
-| **Android (Universal)** | `w2w-v1.3.2-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的通用安装包 |
+| **Windows (x86_64)** | `w2w-v1.4.0-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE` |
+| **Linux (x86_64)** | `w2w-v1.4.0-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、图标、`README.md`、`LICENSE` |
+| **macOS (Apple Silicon / Intel)** | `w2w-v1.4.0-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist`） |
+| **Android (Universal)** | `w2w-v1.4.0-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的通用安装包 |
 | **iOS & iPadOS（测试版 · 暂停）** | 实验源码套件（`ios/project.yml`，暂不提供预编译 `.ipa`） | `W2wApp` + `W2wBroadcastExtension` + `W2wCoreKit` 原型代码（**已暂停开发，无真机验证，默认关闭 CI**） |
 
 下载后校验 SHA-256：
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\w2w-v1.3.2-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\w2w-v1.4.0-windows-x86_64.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -177,8 +177,8 @@ shasum -a 256 -c SHA256SUMS.txt
 ### 2. Linux 快速安装桌面入口
 
 ```bash
-tar -xzf w2w-v1.3.2-linux-x86_64.tar.gz
-cd w2w-v1.3.2-linux-x86_64
+tar -xzf w2w-v1.4.0-linux-x86_64.tar.gz
+cd w2w-v1.4.0-linux-x86_64
 ./install.sh                  # 安装到 $HOME/.local/bin 与桌面应用菜单（无需 root）
 # 卸载: ./install.sh --uninstall
 ```
@@ -341,12 +341,12 @@ xcodebuild \
 python3 packaging/check-hygiene.py --repo-root .
 
 # macOS 组装 w2w.app / .tar.gz / .dmg
-bash packaging/macos/package-macos.sh --version v1.3.2
+bash packaging/macos/package-macos.sh --version v1.4.0
 ```
 
 ```powershell
-# Windows 本地打包（输出至 dist/v1.3.2/）
-powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.3.2
+# Windows 本地打包（输出至 dist/v1.4.0/）
+powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.4.0
 ```
 
 ---

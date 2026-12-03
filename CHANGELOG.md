@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.0] - 2026-12-03
+
+### Added
+- **DirectStream TCP `"WE"` 1-RTT AES-128-GCM Encryption (Rust Desktop + Android Kotlin)**:
+  - Parallel 89-byte `"WE"` Hello (P-256 ECDH + SHA-256 Transcript + HKDF-SHA256 + 4-digit SAS binding both peers' `initial_caps` and ephemeral public keys to defeat MITM capability stripping).
+  - `32 KiB` chunked encrypted records (`MORE_FRAGMENTS`, `<= 32 MiB` reassembly cap, max 1 active fragmented frame) allowing `"WK"` Control and 5 ms `"WA"` Audio to preempt mid-frame.
+  - Strict **Fail-Closed** default with explicit opt-in legacy plaintext compatibility toggle and persistent amber `UNENCRYPTED` warning badge; hardened listeners with 3 s unauth timeout, `<= 4` concurrent unauth handshakes, and 3-fail → 30 s per-IP cooldown; updated [SECURITY.md](SECURITY.md).
+- **Dynamic Capabilities, Asymmetric Codecs & Wire Protocol Extensions (`w2w-proto` + Android)**:
+  - Replaced hardcoded `LOCAL_CAPABILITIES` with dynamic hardware-probed `local_capabilities()` (`bits 0..=22`, permanently banning `bit 31`; Android switched to `optLong` unsigned parsing).
+  - Extended `DisplayCapabilities` with backward-compatible asymmetric `enc_codecs`/`dec_codecs`, `hdr10_display`, `supports_gdr_enc/dec`, and `gamepad_backend`; added `DisplayList`/`SelectDisplay`/`DisplaySwitchResult`, `VideoColorMetadata`, `W2` flags (`0x10`/`0x20`/`0x40`), `W2U 0x08..0x0C` (`RsFecParity`, `GamepadRumble`, `MicAudioData`, `MediaSliceData`, `FrameTelemetry`), and `W2I 0x04` `pad_idx`/`flags`, verified byte-for-byte with 7 cross-language golden hex vectors.
+- **Esports Netcode & 5 ms Zero-Dependency Audio**:
+  - Pure-Rust `#![forbid(unsafe_code)]` interleaved Cauchy RS-FEC (`W2U 0x08`, `GF(2^8)` `0x11D`, **`~29 µs/frame`** release encode, 100% recovery on 6-burst + 1-random loss, 0% loss bypass).
+  - Upgraded both Rust and Android Gaming UDP anti-replay windows from 64 to **256 packets** (`[u64; 4]` / `LongArray(4)`), unified congestion control ceiling to **80 Mbps**, and offloaded Rust Host UDP sharding/FEC/pacing to an independent async `w2w-host-udp-tx` thread (zero synchronous encode-thread sleep).
+  - Added 5 ms self-sync IMA-ADPCM (`240 samples/ch = 247 B`, `295 B` UDP) + 30-line linear fade-out PLC across Rust & Android while keeping `w2w-core` 100% pure Rust (0 C `libopus` deps, 4 JNI symbols unchanged).
+- **Windows 360 Hz Esports Core**:
+  - Upgraded `D3d11Presenter` to 3-buffer Flip-Discard + unified `MsgWaitForMultipleObjects` + DPB-safe Decode-All / Present-Latest + `avrt.dll` MMCSS `"Games"` (strictly zero `timeBeginPeriod(1)`).
+  - Added single-draw-call `12.4 KiB` VRAM zero-DWM embedded telemetry HUD (`Ctrl+Alt+Shift+O`) showing `Cap | Enc | Net | Dec | Pres | E2E`, 1000 Hz+ `MouseRelCoalescer` with zero-latency flush barriers, real MFT smoke-activation probing, optional GDR, and live capture resolution alignment.
+- **Android Mobile Esports Core**:
+  - Elevated USB-C tethering/Ethernet (`rndis*`/`usb*`/`ncm*`/`eth*`) to **Rank 0** (`ChannelKind.WIRED_USB`, `⚡ USB` badge) with role-preserving reverse-dial firewall escape (enforcing Host 4-digit SAS), 1000 Hz `MotionEvent.historySize` touch/mouse coalescing, and `W2U 0x0C` stage telemetry HUD.
+- **Unified `gpu/mod.rs` Static Dispatch + Linux & macOS First-Wave HW Accel + CI Binary Gates**:
+  - Introduced compile-time monomorphized `NativeHwPipeline` (`gpu/mod.rs`, 0 ns overhead on Windows).
+  - **Linux**: X11 `MIT-SHM` + `XDamage` + real XRandR Hz + multi-display + X11 `MouseRel`; zero-async sync D-Bus Wayland ScreenCast Portal (`restore_token` + anti-loop fuse) + PipeWire `MemFd`; runtime `dlopen` VA-API/NVENC & 5 ms PipeWire audio (with `parec`/`pacat` fallback); `release.yml` migrated to `container: ubuntu:22.04` (`GLIBC_2.35`) with `readelf -d` / `objdump -T` CI gates.
+  - **macOS**: 388-line ARC `gpu_macos/bridge.m` compiled per `CARGO_CFG_TARGET_ARCH` (`-mmacosx-version-min=12.3`, `-Wl,-weak_framework,ScreenCaptureKit`), replacing removed `CGDisplayCreateImage` with ScreenCaptureKit + 120 Hz ProMotion metrics, CoreAudio `AudioUnit` 5 ms playback + macOS 13+ SCStream audio capture, `CGEvent` `MouseRel`, `NSAudioCaptureUsageDescription` in `Info.plist`/`check-hygiene.py`, and `file`/`vtool`/`otool` CI gates.
+
+### Fixed
+- **PC Controller Silent Audio When Connected to Android Host**:
+  - Fixed `ControllerAudioSink::shutdown()` in Rust mutating the global `shared.audio_enabled` flag to `false` on disconnect (which permanently muted all subsequent sessions in the process).
+  - Fixed Android Host never prompting for `RECORD_AUDIO` before `MediaProjection` when audio sharing was enabled by default, fixed `HostStatusSnapshot.audioStreaming` reporting false positives instead of live `HostAudioCapture.isCapturing`, fixed `AudioRecord.read <= 0` spin handling, added `USAGE_ASSISTANT`, added Rust mono→stereo upmix, and added automatic Windows WASAPI output recovery on `AUDCLNT_E_DEVICE_INVALIDATED`.
+- **Android `OverlayScanner` Ethernet Prefix Collision**: Fixed `"eth0"` falsely matching the EasyTier `"et"` overlay prefix before being classified as wired Ethernet/USB.
+
+---
+
 ## [1.3.2] - 2026-12-03
 
 ### Fixed

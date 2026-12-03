@@ -68,6 +68,8 @@ jobs:
           - ubuntu-latest
           - macos-15
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -115,6 +117,60 @@ jobs:
 
       - name: Build workspace targets
         run: cargo build --workspace
+
+      - name: Audit Linux binary ELF DT_NEEDED (zero hard-linked GPU/PipeWire/D-Bus .so)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/debug/w2w-desktop"
+          if [[ ! -f "${BIN}" ]]; then
+            echo "[ERROR] Missing ${BIN}" >&2
+            exit 1
+          fi
+          NEEDED="$(readelf -d "${BIN}" | grep '(NEEDED)' || true)"
+          echo "${NEEDED}"
+          if echo "${NEEDED}" | grep -Eq 'libva|libpipewire|libvulkan|libnvidia-encode|libcuda|libdbus'; then
+            echo "[ERROR] Forbidden hard-linked GPU/PipeWire/D-Bus shared library detected in DT_NEEDED!" >&2
+            exit 1
+          fi
+          echo "[OK] Linux binary passed zero-hardlink GPU/PipeWire/D-Bus DT_NEEDED audit."
+
+      - name: Audit macOS Mach-O arch, minos 12.3, and weak-linked ScreenCaptureKit
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/debug/w2w-desktop"
+          if [[ ! -f "${BIN}" ]]; then
+            echo "[ERROR] Missing ${BIN}" >&2
+            exit 1
+          fi
+          file "${BIN}"
+          VTOOL_OUT="$(vtool -show-build "${BIN}")"
+          echo "${VTOOL_OUT}"
+          if ! echo "${VTOOL_OUT}" | grep -Eq 'minos[[:space:]]+12\.3(\.0)?([[:space:]]|$)'; then
+            echo "[ERROR] Expected macOS LC_BUILD_VERSION minos 12.3 in ${BIN}" >&2
+            exit 1
+          fi
+          python3 - "${BIN}" <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(["otool", "-l", sys.argv[1]], text=True)
+          cmd = None
+          sck_cmds = []
+          for line in out.splitlines():
+              s = line.strip()
+              if s.startswith("cmd "):
+                  cmd = s.split()[1]
+              elif s.startswith("name ") and "ScreenCaptureKit" in s:
+                  sck_cmds.append((cmd, s))
+          print("ScreenCaptureKit load commands:", sck_cmds)
+          if any(c == "LC_LOAD_DYLIB" for c, _ in sck_cmds):
+              sys.exit("[ERROR] ScreenCaptureKit is hard-linked (LC_LOAD_DYLIB); must be weak-linked!")
+          if not any(c == "LC_LOAD_WEAK_DYLIB" for c, _ in sck_cmds):
+              sys.exit("[ERROR] ScreenCaptureKit LC_LOAD_WEAK_DYLIB not found!")
+          print("[OK] ScreenCaptureKit is properly weak-linked (LC_LOAD_WEAK_DYLIB).")
+          PY
 
   android-ci:
     name: Android NDK JNI + Gradle Test, Lint & APK Build

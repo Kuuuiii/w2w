@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v1.3.2)"
+        description: "Release version tag (e.g. v1.4.0)"
         required: true
-        default: "v1.3.2"
+        default: "v1.4.0"
 
 permissions:
   contents: write
@@ -126,17 +126,27 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    name: Build Linux (x86_64)
+    name: Build Linux (x86_64, Ubuntu 22.04 GLIBC 2.35)
     needs: preflight
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Install Linux desktop build dependencies
+      - name: Install Linux desktop build dependencies and rustup
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            python3 \
+            build-essential \
             pkg-config \
             cmake \
             nasm \
@@ -152,6 +162,11 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libgtk-3-dev
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -161,6 +176,42 @@ jobs:
 
       - name: Build Linux release binaries
         run: cargo build --release -p w2w-desktop -p w2w-netcheck
+
+      - name: Audit Linux release binary (zero hard-linked GPU/PipeWire/D-Bus .so & GLIBC <= 2.35)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/w2w-desktop"
+          if [[ ! -f "${BIN}" ]]; then
+            echo "[ERROR] Missing ${BIN}" >&2
+            exit 1
+          fi
+          NEEDED="$(readelf -d "${BIN}" | grep '(NEEDED)' || true)"
+          echo "${NEEDED}"
+          if echo "${NEEDED}" | grep -Eq 'libva|libpipewire|libvulkan|libnvidia-encode|libcuda|libdbus'; then
+            echo "[ERROR] Forbidden hard-linked GPU/PipeWire/D-Bus shared library detected in DT_NEEDED!" >&2
+            exit 1
+          fi
+          echo "[OK] Linux release binary passed zero-hardlink GPU/PipeWire/D-Bus DT_NEEDED audit."
+
+          python3 - "${BIN}" <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["objdump", "-T", sys.argv[1]], text=True)
+          versions = set()
+          for m in re.finditer(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?", out):
+              major, minor = int(m.group(1)), int(m.group(2))
+              patch = int(m.group(3)) if m.group(3) else 0
+              versions.add((major, minor, patch))
+          if not versions:
+              sys.exit("[ERROR] No GLIBC symbol versions found in objdump -T output!")
+          max_ver = max(versions)
+          ver_str = f"GLIBC_{max_ver[0]}.{max_ver[1]}" + (f".{max_ver[2]}" if max_ver[2] else "")
+          print(f"[INFO] Max GLIBC symbol version in {sys.argv[1]}: {ver_str}")
+          too_new = sorted(v for v in versions if (v[0], v[1]) > (2, 35))
+          if too_new:
+              sys.exit(f"[ERROR] Binary requires GLIBC > 2.35: {too_new}")
+          print("[OK] All GLIBC symbol versions are <= GLIBC_2.35.")
+          PY
 
       - name: Package w2w-${{ needs.preflight.outputs.tag }}-linux-x86_64.tar.gz
         shell: bash
@@ -205,6 +256,8 @@ jobs:
             target: x86_64-apple-darwin
             arch: x86_64
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -219,6 +272,48 @@ jobs:
 
       - name: Build macOS release binaries
         run: cargo build --release --target ${{ matrix.target }} -p w2w-desktop -p w2w-netcheck
+
+      - name: Audit macOS Mach-O arch, minos 12.3, and weak-linked ScreenCaptureKit
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/w2w-desktop"
+          if [[ ! -f "${BIN}" ]]; then
+            echo "[ERROR] Missing ${BIN}" >&2
+            exit 1
+          fi
+          FILE_OUT="$(file "${BIN}")"
+          echo "${FILE_OUT}"
+          if ! echo "${FILE_OUT}" | grep -q "${EXPECTED_ARCH}"; then
+            echo "[ERROR] Expected Mach-O arch ${EXPECTED_ARCH} in ${BIN}" >&2
+            exit 1
+          fi
+          VTOOL_OUT="$(vtool -show-build "${BIN}")"
+          echo "${VTOOL_OUT}"
+          if ! echo "${VTOOL_OUT}" | grep -Eq 'minos[[:space:]]+12\.3(\.0)?([[:space:]]|$)'; then
+            echo "[ERROR] Expected macOS LC_BUILD_VERSION minos 12.3 in ${BIN}" >&2
+            exit 1
+          fi
+          python3 - "${BIN}" <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(["otool", "-l", sys.argv[1]], text=True)
+          cmd = None
+          sck_cmds = []
+          for line in out.splitlines():
+              s = line.strip()
+              if s.startswith("cmd "):
+                  cmd = s.split()[1]
+              elif s.startswith("name ") and "ScreenCaptureKit" in s:
+                  sck_cmds.append((cmd, s))
+          print("ScreenCaptureKit load commands:", sck_cmds)
+          if any(c == "LC_LOAD_DYLIB" for c, _ in sck_cmds):
+              sys.exit("[ERROR] ScreenCaptureKit is hard-linked (LC_LOAD_DYLIB); must be weak-linked!")
+          if not any(c == "LC_LOAD_WEAK_DYLIB" for c, _ in sck_cmds):
+              sys.exit("[ERROR] ScreenCaptureKit LC_LOAD_WEAK_DYLIB not found!")
+          print("[OK] ScreenCaptureKit is properly weak-linked (LC_LOAD_WEAK_DYLIB).")
+          PY
 
       - name: Assemble w2w.app, .tar.gz, and .dmg
         shell: bash
