@@ -244,6 +244,15 @@ fun NetworkSummaryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                val usbIp = profile.wiredUsbIps.firstOrNull()
+                if (usbIp != null) {
+                    val shownUsb = if (privacyMaskEnabled) PrivacyMaskUtils.maskIp(usbIp) else usbIp
+                    CompactStatusBadge(
+                        text = context.getString(R.string.net_badge_usb_ok, shownUsb),
+                        accent = Color(0xFF06B6D4)
+                    )
+                }
+
                 val lanIp = profile.lanIps.firstOrNull()
                 val shownLan = lanIp?.let { if (privacyMaskEnabled) PrivacyMaskUtils.maskIp(it) else it }
                 CompactStatusBadge(
@@ -383,6 +392,7 @@ fun DiagnosticCard(
 fun ChannelBadge(kind: ChannelKind) {
     val context = LocalContext.current
     val bg = when (kind) {
+        ChannelKind.WIRED_USB -> Color(0xFF06B6D4)
         ChannelKind.OVERLAY -> W2wSafeGreen
         ChannelKind.LAN -> Color(0xFF2563EB)
         ChannelKind.IPV6 -> Color(0xFF7C3AED)

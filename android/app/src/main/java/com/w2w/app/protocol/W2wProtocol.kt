@@ -1,5 +1,7 @@
 package com.w2w.app.protocol
 
+import android.os.Build
+import com.w2w.app.media.HardwareCodecCatalog
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -33,6 +35,7 @@ object W2wProtocol {
     val MEDIA_CHUNK_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), 'C'.code.toByte())
     val CONTROL_STREAM_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), 'K'.code.toByte())
     val AUDIO_FRAME_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), 'A'.code.toByte())
+    val DIRECT_AEAD_MAGIC: ByteArray = byteArrayOf('W'.code.toByte(), 'E'.code.toByte())
 
     const val MEDIA_HEADER_SIZE: Int = 24
     const val MEDIA_CHUNK_HEADER_SIZE: Int = 12
@@ -48,12 +51,24 @@ object W2wProtocol {
     const val CODEC_HEVC: Int = 4
     const val CODEC_AV1: Int = 5
 
+    // Codec bitmask used in DisplayCapabilities.encCodecs / decCodecs (aligned with Rust w2w-proto)
+    const val CODEC_BIT_H264: Int = 1 shl 0
+    const val CODEC_BIT_HEVC: Int = 1 shl 1
+    const val CODEC_BIT_AV1: Int = 1 shl 2
+    const val CODEC_BIT_H264_444: Int = 1 shl 3
+    const val CODEC_BIT_HEVC_444: Int = 1 shl 4
+
     const val FLAG_KEYFRAME: Int = 0x01
     const val FLAG_ROTATION_SHIFT: Int = 1
     const val FLAG_ROTATION_MASK: Int = 0x06
     const val FRAME_FLAG_GAMING_MODE: Int = 0x08
+    const val FRAME_FLAG_INTRA_REFRESH: Int = 0x10
+    const val FRAME_FLAG_HDR10_PQ: Int = 0x20
+    const val FRAME_FLAG_CHROMA_444: Int = 0x40
 
-    // Capability bitmask aligned with crates/w2w-proto/src/control.rs
+    // Capability bitmask aligned byte-for-byte with crates/w2w-proto/src/control.rs
+    // NOTE: Bit 31 (0x8000_0000) is PERMANENTLY BANNED so signed 32-bit JSON parsers never overflow.
+    const val CAP_VALID_MASK: Int = 0x7FFF_FFFF
     const val CAP_KEYFRAME_REQUEST: Int = 1 shl 0
     const val CAP_DISPLAY_INFO: Int = 1 shl 1
     const val CAP_LOW_LATENCY: Int = 1 shl 2
@@ -65,7 +80,20 @@ object W2wProtocol {
     const val CAP_INTRA_REFRESH: Int = 1 shl 8
     const val CAP_HDR10: Int = 1 shl 9
     const val CAP_AUDIO: Int = 1 shl 10
+    const val CAP_CODEC_AV1: Int = 1 shl 11
+    const val CAP_CHROMA_444: Int = 1 shl 12
+    const val CAP_FEC_RS: Int = 1 shl 13
+    const val CAP_AUDIO_OPUS: Int = 1 shl 14
+    const val CAP_BIDIR_MIC: Int = 1 shl 15
+    const val CAP_GAMEPAD: Int = 1 shl 16
+    const val CAP_GAMEPAD_RUMBLE: Int = 1 shl 17
+    const val CAP_MULTI_MONITOR: Int = 1 shl 18
+    const val CAP_TCP_AEAD: Int = 1 shl 19
+    const val CAP_STAGE_TELEMETRY: Int = 1 shl 20
+    const val CAP_COLOR_METADATA: Int = 1 shl 21
+    const val CAP_SUBFRAME_SLICE: Int = 1 shl 22
 
+    // Legacy static constant preserved for v1.3.x test compatibility; runtime sessions call localCapabilities().
     const val LOCAL_CAPABILITIES: Int =
         CAP_KEYFRAME_REQUEST or
             CAP_DISPLAY_INFO or
@@ -76,6 +104,45 @@ object W2wProtocol {
             CAP_GAMING_240HZ or
             CAP_CODEC_HEVC or
             CAP_AUDIO
+
+    /**
+     * Dynamically probes actual device hardware codec & ABI capabilities for v1.4.0 negotiation.
+     * Never advertises CAP_HDR10, CAP_INTRA_REFRESH, CAP_SUBFRAME_SLICE, or bit 31.
+     */
+    fun localCapabilities(): Int {
+        val hevcSupported = runCatching {
+            HardwareCodecCatalog.isHardwareHevcDecodeSupported() ||
+                HardwareCodecCatalog.isHardwareHevcEncodeSupported()
+        }.getOrDefault(false)
+        val is64Bit = runCatching {
+            Build.SUPPORTED_64_BIT_ABIS?.isNotEmpty() == true
+        }.getOrDefault(false)
+        return computeLocalCapabilities(hevcSupported = hevcSupported, is64BitAbi = is64Bit)
+    }
+
+    internal fun computeLocalCapabilities(
+        hevcSupported: Boolean,
+        is64BitAbi: Boolean
+    ): Int {
+        var caps = CAP_KEYFRAME_REQUEST or
+            CAP_DISPLAY_INFO or
+            CAP_LOW_LATENCY or
+            CAP_UDP_MEDIA or
+            CAP_BINARY_INPUT or
+            CAP_FEC or
+            CAP_GAMING_240HZ or
+            CAP_AUDIO or
+            CAP_TCP_AEAD or
+            CAP_STAGE_TELEMETRY or
+            CAP_COLOR_METADATA
+        if (hevcSupported) {
+            caps = caps or CAP_CODEC_HEVC
+        }
+        if (is64BitAbi) {
+            caps = caps or CAP_FEC_RS
+        }
+        return caps and CAP_VALID_MASK
+    }
 
     const val PLATFORM_ANDROID: String = "android"
     const val PLATFORM_IOS: String = "ios"

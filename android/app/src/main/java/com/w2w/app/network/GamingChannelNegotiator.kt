@@ -136,6 +136,7 @@ object GamingChannelNegotiator {
         onRttUpdatedMs: ((Long) -> Unit)? = null,
         onKeyframeRequested: (() -> Unit)? = null,
         onBitrateRecommendationBps: ((Int) -> Unit)? = null,
+        onFrameTelemetry: ((GamingUdpProtocol.FrameTelemetryPacket) -> Unit)? = null,
         onProbeFinished: (reachable: Boolean) -> Unit
     ): Job {
         udp.startLoops(
@@ -145,7 +146,8 @@ object GamingChannelNegotiator {
             onBinaryInput = onBinaryInput,
             onRttUpdatedMs = onRttUpdatedMs,
             onKeyframeRequested = onKeyframeRequested,
-            onBitrateRecommendationBps = onBitrateRecommendationBps
+            onBitrateRecommendationBps = onBitrateRecommendationBps,
+            onFrameTelemetry = onFrameTelemetry
         )
         return scope.launch(Dispatchers.IO) {
             if (beforeProbe != null && !beforeProbe()) {

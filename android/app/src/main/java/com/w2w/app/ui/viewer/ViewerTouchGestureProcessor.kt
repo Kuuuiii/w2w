@@ -280,6 +280,24 @@ fun handleViewerTouch(
 
             if (mode == ControlInputMode.DIRECT_TOUCH) {
                 if (!state.directDownActive) return
+                val historyCount = event.historySize
+                for (h in 0 until historyCount) {
+                    val hx = event.getHistoricalX(h)
+                    val hy = event.getHistoricalY(h)
+                    val mapped = ViewportTransform.screenToRemote(
+                        viewport = viewport,
+                        xPx = hx,
+                        yPx = hy,
+                        isDragActive = true
+                    ) ?: continue
+                    val nx = mapped.first.coerceIn(0f, 1f)
+                    val ny = mapped.second.coerceIn(0f, 1f)
+                    if (abs(nx - cursorState.xNorm) > 0.0002f || abs(ny - cursorState.yNorm) > 0.0002f) {
+                        cursorState.xNorm = nx
+                        cursorState.yNorm = ny
+                        onPointer(PointerAction.MOVE, nx, ny, W2wProtocol.BUTTON_LEFT, 0f)
+                    }
+                }
                 val mapped = ViewportTransform.screenToRemote(
                     viewport = viewport,
                     xPx = event.x,
@@ -290,14 +308,29 @@ fun handleViewerTouch(
                 cursorState.yNorm = mapped.second.coerceIn(0f, 1f)
                 onPointer(PointerAction.MOVE, mapped.first, mapped.second, W2wProtocol.BUTTON_LEFT, 0f)
             } else {
-                val dx = event.x - state.lastX
-                val dy = event.y - state.lastY
+                // Drain 240-1000Hz batched historical samples so zero intermediate touchpad motion is dropped
+                var totalDx = 0f
+                var totalDy = 0f
+                val historyCount = event.historySize
+                for (h in 0 until historyCount) {
+                    val hx = event.getHistoricalX(h)
+                    val hy = event.getHistoricalY(h)
+                    totalDx += hx - state.lastX
+                    totalDy += hy - state.lastY
+                    state.lastX = hx
+                    state.lastY = hy
+                    if (!state.moved && hypot((hx - state.downX).toDouble(), (hy - state.downY).toDouble()) > TOUCH_TAP_SLOP_PX) {
+                        state.moved = true
+                    }
+                }
+                totalDx += event.x - state.lastX
+                totalDy += event.y - state.lastY
                 state.lastX = event.x
                 state.lastY = event.y
-                if (hypot((event.x - state.downX).toDouble(), (event.y - state.downY).toDouble()) > TOUCH_TAP_SLOP_PX) {
+                if (!state.moved && hypot((event.x - state.downX).toDouble(), (event.y - state.downY).toDouble()) > TOUCH_TAP_SLOP_PX) {
                     state.moved = true
                 }
-                val (dNormX, dNormY) = ViewportTransform.touchpadDeltaToNorm(viewport, dx, dy, gain = 1.4f)
+                val (dNormX, dNormY) = ViewportTransform.touchpadDeltaToNorm(viewport, totalDx, totalDy, gain = 1.4f)
                 val nx = (cursorState.xNorm + dNormX).coerceIn(0f, 1f)
                 val ny = (cursorState.yNorm + dNormY).coerceIn(0f, 1f)
                 cursorState.xNorm = nx

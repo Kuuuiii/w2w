@@ -1,7 +1,21 @@
 package com.w2w.app.protocol
 
 import com.w2w.app.log.AppLogger
+import org.json.JSONArray
 import org.json.JSONObject
+
+/**
+ * Single monitor/display descriptor used by [ControlMessage.DisplayList].
+ */
+data class DisplayEntry(
+    val id: Int,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val refreshHz: Int,
+    val isPrimary: Boolean = false,
+    val isHdr: Boolean = false
+)
 
 /**
  * Pointer / touch action kind aligned with `crates/w2w-proto/src/control.rs`.
@@ -51,7 +65,7 @@ sealed class ControlMessage {
             put("controller_name", controllerName)
             put("controller_platform", controllerPlatform)
             put("sas_code", sasCode)
-            put("caps", caps)
+            put("caps", caps.toLong() and W2wProtocol.CAP_VALID_MASK.toLong())
         }.toString()
     }
 
@@ -64,7 +78,7 @@ sealed class ControlMessage {
             put("type", "auth_decision")
             put("accepted", accepted)
             if (reason != null) put("reason", reason)
-            put("caps", caps)
+            put("caps", caps.toLong() and W2wProtocol.CAP_VALID_MASK.toLong())
         }.toString()
     }
 
@@ -181,7 +195,13 @@ sealed class ControlMessage {
         val maxHeight: Int,
         val maxRefreshHz: Int,
         val supportsHevc: Boolean,
-        val supportsHdr10: Boolean = false
+        val supportsHdr10: Boolean = false,
+        val encCodecs: Int = 0,
+        val decCodecs: Int = 0,
+        val hdr10Display: Boolean = false,
+        val supportsGdrEnc: Boolean = false,
+        val supportsGdrDec: Boolean = false,
+        val gamepadBackend: String = "none"
     ) : ControlMessage() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", "display_capabilities")
@@ -190,6 +210,80 @@ sealed class ControlMessage {
             put("max_refresh_hz", maxRefreshHz)
             put("supports_hevc", supportsHevc)
             put("supports_hdr10", supportsHdr10)
+            put("enc_codecs", encCodecs)
+            put("dec_codecs", decCodecs)
+            put("hdr10_display", hdr10Display)
+            put("supports_gdr_enc", supportsGdrEnc)
+            put("supports_gdr_dec", supportsGdrDec)
+            put("gamepad_backend", gamepadBackend)
+        }.toString()
+    }
+
+    data class DisplayList(
+        val displays: List<DisplayEntry>,
+        val activeDisplayId: Int = 0
+    ) : ControlMessage() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", "display_list")
+            put("active_display_id", activeDisplayId)
+            val arr = JSONArray()
+            displays.forEach { d ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", d.id)
+                        put("name", d.name)
+                        put("width", d.width)
+                        put("height", d.height)
+                        put("refresh_hz", d.refreshHz)
+                        put("is_primary", d.isPrimary)
+                        put("is_hdr", d.isHdr)
+                    }
+                )
+            }
+            put("displays", arr)
+        }.toString()
+    }
+
+    data class SelectDisplay(
+        val displayId: Int
+    ) : ControlMessage() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", "select_display")
+            put("display_id", displayId)
+        }.toString()
+    }
+
+    data class DisplaySwitchResult(
+        val displayId: Int,
+        val success: Boolean,
+        val reason: String? = null
+    ) : ControlMessage() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", "display_switch_result")
+            put("display_id", displayId)
+            put("success", success)
+            if (reason != null) put("reason", reason)
+        }.toString()
+    }
+
+    data class VideoColorMetadata(
+        val colorPrimaries: Int = 1,
+        val transferCharacteristics: Int = 1,
+        val matrixCoefficients: Int = 1,
+        val fullRange: Boolean = false,
+        val bitDepth: Int = 8,
+        val maxCll: Int = 0,
+        val maxFall: Int = 0
+    ) : ControlMessage() {
+        override fun toJsonString(): String = JSONObject().apply {
+            put("type", "video_color_metadata")
+            put("color_primaries", colorPrimaries)
+            put("transfer_characteristics", transferCharacteristics)
+            put("matrix_coefficients", matrixCoefficients)
+            put("full_range", fullRange)
+            put("bit_depth", bitDepth)
+            put("max_cll", maxCll)
+            put("max_fall", maxFall)
         }.toString()
     }
 
@@ -249,7 +343,8 @@ sealed class ControlMessage {
         val sampleRateHz: Int = 48_000,
         val channels: Int = 2,
         val codec: AudioCodec = AudioCodec.ADPCM,
-        val frameDurationMs: Int = 10
+        val frameDurationMs: Int = 10,
+        val frameDurationUs: Int? = null
     ) : ControlMessage() {
         override fun toJsonString(): String = JSONObject().apply {
             put("type", "audio_config")
@@ -258,6 +353,9 @@ sealed class ControlMessage {
             put("channels", channels)
             put("codec", codec.wireName)
             put("frame_duration_ms", frameDurationMs)
+            if (frameDurationUs != null) {
+                put("frame_duration_us", frameDurationUs)
+            }
         }.toString()
     }
 
@@ -269,7 +367,7 @@ sealed class ControlMessage {
                     controllerName = obj.optString("controller_name", "Unknown Controller"),
                     controllerPlatform = obj.optString("controller_platform", "unknown"),
                     sasCode = obj.optString("sas_code", "0000"),
-                    caps = obj.optInt("caps", 0)
+                    caps = (obj.optLong("caps", 0L) and W2wProtocol.CAP_VALID_MASK.toLong()).toInt()
                 )
 
                 "auth_decision" -> {
@@ -281,7 +379,7 @@ sealed class ControlMessage {
                     AuthDecision(
                         accepted = obj.optBoolean("accepted", false),
                         reason = reasonVal,
-                        caps = obj.optInt("caps", 0)
+                        caps = (obj.optLong("caps", 0L) and W2wProtocol.CAP_VALID_MASK.toLong()).toInt()
                     )
                 }
 
@@ -343,7 +441,66 @@ sealed class ControlMessage {
                     maxHeight = obj.optInt("max_height", 1080),
                     maxRefreshHz = obj.optInt("max_refresh_hz", 60),
                     supportsHevc = obj.optBoolean("supports_hevc", false),
-                    supportsHdr10 = obj.optBoolean("supports_hdr10", false)
+                    supportsHdr10 = obj.optBoolean("supports_hdr10", false),
+                    encCodecs = (obj.optLong("enc_codecs", 0L) and W2wProtocol.CAP_VALID_MASK.toLong()).toInt(),
+                    decCodecs = (obj.optLong("dec_codecs", 0L) and W2wProtocol.CAP_VALID_MASK.toLong()).toInt(),
+                    hdr10Display = obj.optBoolean("hdr10_display", false),
+                    supportsGdrEnc = obj.optBoolean("supports_gdr_enc", false),
+                    supportsGdrDec = obj.optBoolean("supports_gdr_dec", false),
+                    gamepadBackend = obj.optString("gamepad_backend", "none")
+                )
+
+                "display_list" -> {
+                    val arr = obj.optJSONArray("displays")
+                    val list = buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val item = arr.optJSONObject(i) ?: continue
+                                add(
+                                    DisplayEntry(
+                                        id = item.optInt("id", i),
+                                        name = item.optString("name", "Display ${i + 1}"),
+                                        width = item.optInt("width", 1920),
+                                        height = item.optInt("height", 1080),
+                                        refreshHz = item.optInt("refresh_hz", 60),
+                                        isPrimary = item.optBoolean("is_primary", i == 0),
+                                        isHdr = item.optBoolean("is_hdr", false)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    DisplayList(
+                        displays = list,
+                        activeDisplayId = obj.optInt("active_display_id", 0)
+                    )
+                }
+
+                "select_display" -> SelectDisplay(
+                    displayId = obj.optInt("display_id", 0)
+                )
+
+                "display_switch_result" -> {
+                    val reasonVal = if (obj.has("reason") && !obj.isNull("reason")) {
+                        obj.optString("reason")
+                    } else {
+                        null
+                    }
+                    DisplaySwitchResult(
+                        displayId = obj.optInt("display_id", 0),
+                        success = obj.optBoolean("success", false),
+                        reason = reasonVal
+                    )
+                }
+
+                "video_color_metadata" -> VideoColorMetadata(
+                    colorPrimaries = obj.optInt("color_primaries", 1),
+                    transferCharacteristics = obj.optInt("transfer_characteristics", 1),
+                    matrixCoefficients = obj.optInt("matrix_coefficients", 1),
+                    fullRange = obj.optBoolean("full_range", false),
+                    bitDepth = obj.optInt("bit_depth", 8),
+                    maxCll = obj.optInt("max_cll", 0),
+                    maxFall = obj.optInt("max_fall", 0)
                 )
 
                 "gaming_channel_offer" -> GamingChannelOffer(
@@ -370,13 +527,21 @@ sealed class ControlMessage {
                     preferredCodec = VideoCodec.fromWireName(obj.optString("preferred_codec", "H264"))
                 )
 
-                "audio_config" -> AudioConfig(
-                    enabled = obj.optBoolean("enabled", false),
-                    sampleRateHz = obj.optInt("sample_rate_hz", 48_000),
-                    channels = obj.optInt("channels", 2).coerceIn(1, 2),
-                    codec = AudioCodec.fromWireName(obj.optString("codec", "Adpcm")),
-                    frameDurationMs = obj.optInt("frame_duration_ms", 10).coerceIn(5, 60)
-                )
+                "audio_config" -> {
+                    val durUs = if (obj.has("frame_duration_us") && !obj.isNull("frame_duration_us")) {
+                        obj.optInt("frame_duration_us").coerceIn(2_500, 60_000)
+                    } else {
+                        null
+                    }
+                    AudioConfig(
+                        enabled = obj.optBoolean("enabled", false),
+                        sampleRateHz = obj.optInt("sample_rate_hz", 48_000),
+                        channels = obj.optInt("channels", 2).coerceIn(1, 2),
+                        codec = AudioCodec.fromWireName(obj.optString("codec", "Adpcm")),
+                        frameDurationMs = obj.optInt("frame_duration_ms", 10).coerceIn(5, 60),
+                        frameDurationUs = durUs
+                    )
+                }
 
                 else -> {
                     AppLogger.w("W2wProtocol", "Ignoring unknown ControlMessage type: '$type'")

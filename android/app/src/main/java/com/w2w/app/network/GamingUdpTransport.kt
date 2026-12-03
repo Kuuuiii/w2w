@@ -125,6 +125,7 @@ class GamingUdpTransport(
         private set
 
     private val pendingIdrFlag = AtomicBoolean(false)
+    private val lastUnknownPktLogMs = AtomicLong(0L)
 
     @Volatile
     private var pendingProbeNonce: Long = 0L
@@ -178,7 +179,8 @@ class GamingUdpTransport(
         onBinaryInput: ((GamingUdpProtocol.BinaryInputEvent) -> Unit)? = null,
         onRttUpdatedMs: ((Long) -> Unit)? = null,
         onKeyframeRequested: (() -> Unit)? = null,
-        onBitrateRecommendationBps: ((Int) -> Unit)? = null
+        onBitrateRecommendationBps: ((Int) -> Unit)? = null,
+        onFrameTelemetry: ((GamingUdpProtocol.FrameTelemetryPacket) -> Unit)? = null
     ) {
         stopRxThread()
         feedbackJob?.cancel()
@@ -194,7 +196,8 @@ class GamingUdpTransport(
                     onBinaryInput = onBinaryInput,
                     onRttUpdatedMs = onRttUpdatedMs,
                     onKeyframeRequested = onKeyframeRequested,
-                    onBitrateRecommendationBps = onBitrateRecommendationBps
+                    onBitrateRecommendationBps = onBitrateRecommendationBps,
+                    onFrameTelemetry = onFrameTelemetry
                 )
             }, "w2w-udp-rx").apply {
                 isDaemon = true
@@ -263,7 +266,8 @@ class GamingUdpTransport(
         onBinaryInput: ((GamingUdpProtocol.BinaryInputEvent) -> Unit)?,
         onRttUpdatedMs: ((Long) -> Unit)?,
         onKeyframeRequested: (() -> Unit)?,
-        onBitrateRecommendationBps: ((Int) -> Unit)?
+        onBitrateRecommendationBps: ((Int) -> Unit)?,
+        onFrameTelemetry: ((GamingUdpProtocol.FrameTelemetryPacket) -> Unit)?
     ) {
         val rxWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
         val rxPlain = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
@@ -371,6 +375,31 @@ class GamingUdpTransport(
                                 onBitrateRecommendationBps?.invoke(recommended)
                             }
                         }
+                    }
+                }
+
+                GamingUdpProtocol.PKT_FRAME_TELEMETRY -> {
+                    if (onFrameTelemetry != null) {
+                        GamingUdpProtocol.decodeFrameTelemetry(rxPlain, opened.plaintextLen)?.let { tel ->
+                            onFrameTelemetry.invoke(tel)
+                        }
+                    }
+                }
+
+                else -> {
+                    // Silently drop unknown or unnegotiated W2U packet types (rate-limited warning, NEVER disconnect)
+                    val nowMs = System.currentTimeMillis()
+                    val prevMs = lastUnknownPktLogMs.get()
+                    if (nowMs - prevMs >= UNKNOWN_PKT_LOG_INTERVAL_MS &&
+                        lastUnknownPktLogMs.compareAndSet(prevMs, nowMs)
+                    ) {
+                        AppLogger.w(
+                            "GamingUdp",
+                            "Dropping unnegotiated/unknown W2U packet type 0x%02X (len=%d)".format(
+                                opened.packetType.toInt() and 0xFF,
+                                opened.plaintextLen
+                            )
+                        )
                     }
                 }
             }
@@ -620,6 +649,19 @@ class GamingUdpTransport(
         }
     }
 
+    fun sendFrameTelemetry(telemetry: GamingUdpProtocol.FrameTelemetryPacket): Boolean {
+        if (!isActiveAndVerified) return false
+        synchronized(txLock) {
+            val len = GamingUdpProtocol.encodeFrameTelemetry(txPlaintextBuf, telemetry)
+            return sendEncryptedLocked(
+                GamingUdpProtocol.MAGIC_MEDIA,
+                GamingUdpProtocol.PKT_FRAME_TELEMETRY,
+                txPlaintextBuf,
+                len
+            )
+        }
+    }
+
     fun updateTargetBitrateKbps(bitrateKbps: Int) {
         congestion.setTargetBitrateKbps(bitrateKbps)
     }
@@ -699,5 +741,6 @@ class GamingUdpTransport(
         private const val PACING_SHARD_THRESHOLD = 12
         private const val PACING_BURST_PACKETS = 6
         private const val PACING_PAUSE_NS = 150_000L
+        private const val UNKNOWN_PKT_LOG_INTERVAL_MS = 5_000L
     }
 }

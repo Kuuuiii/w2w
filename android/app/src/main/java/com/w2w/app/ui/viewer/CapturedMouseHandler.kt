@@ -9,6 +9,18 @@ import kotlin.math.roundToInt
 
 class CapturedMouseState {
     var lastButtonsMask: Int = 0
+    var residualX: Float = 0f
+    var residualY: Float = 0f
+
+    fun coalesceRelativeDelta(rawDx: Float, rawDy: Float): Pair<Int, Int> {
+        val accX = residualX + rawDx
+        val accY = residualY + rawDy
+        val intDx = accX.toInt()
+        val intDy = accY.toInt()
+        residualX = accX - intDx
+        residualY = accY - intDy
+        return intDx to intDy
+    }
 }
 
 fun hasExternalHardwareMouse(): Boolean = runCatching {
@@ -48,8 +60,17 @@ fun handleCapturedMouseEvent(
     when (event.actionMasked) {
         MotionEvent.ACTION_MOVE,
         MotionEvent.ACTION_HOVER_MOVE -> {
-            val dx = event.x.roundToInt()
-            val dy = event.y.roundToInt()
+            // Drain all batched 240-1000Hz MotionEvent historical samples for jitter-free relative deltas
+            var sumX = 0f
+            var sumY = 0f
+            val historyCount = event.historySize
+            for (h in 0 until historyCount) {
+                sumX += event.getHistoricalX(h)
+                sumY += event.getHistoricalY(h)
+            }
+            sumX += event.x
+            sumY += event.y
+            val (dx, dy) = state.coalesceRelativeDelta(sumX, sumY)
             if (dx != 0 || dy != 0 || changedMask != 0) {
                 controllerManager.sendGamingMouseRel(
                     dx = dx,

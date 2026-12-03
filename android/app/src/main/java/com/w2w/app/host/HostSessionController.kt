@@ -1,13 +1,18 @@
 package com.w2w.app.host
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.annotation.StringRes
+import androidx.core.content.ContextCompat
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.log.AppLogger
 import com.w2w.app.media.DisplayCapabilitiesProvider
 import com.w2w.app.media.HardwareCodecCatalog
+import com.w2w.app.media.HostAudioCapture
 import com.w2w.app.network.GamingChannelNegotiator
 import com.w2w.app.network.GamingUdpProtocol
 import com.w2w.app.network.GamingUdpTransport
@@ -82,6 +87,12 @@ object HostSessionController {
     private var remoteAudioEnabled: Boolean = true
 
     @Volatile
+    private var audioFrameDurationUs: Int = HostAudioCapture.DEFAULT_FRAME_DURATION_US
+
+    @Volatile
+    private var audioPermDeclinedThisSession: Boolean = false
+
+    @Volatile
     private var activeSession: P2pSession? = null
 
     @Volatile
@@ -100,6 +111,9 @@ object HostSessionController {
     private var onNeedMediaProjectionPermission: (() -> Unit)? = null
 
     @Volatile
+    private var onNeedAudioPermission: ((onComplete: () -> Unit) -> Unit)? = null
+
+    @Volatile
     private var appContext: Context? = null
 
     @Volatile
@@ -116,6 +130,13 @@ object HostSessionController {
             }
         }
     }
+
+    fun setAllowLegacyPlaintext(allow: Boolean) {
+        tcpAcceptor.allowLegacyPlaintext = allow
+    }
+
+    fun connectUsbReverseDial(targetHost: String, targetPort: Int): Boolean =
+        tcpAcceptor.connectReverseDial(targetHost, targetPort)
 
     private fun s(@StringRes resId: Int, vararg args: Any): String =
         LocaleHelper.getString(appContext, resId, *args)
@@ -153,6 +174,34 @@ object HostSessionController {
         onNeedMediaProjectionPermission = null
     }
 
+    fun registerAudioPermissionRequester(requester: (onComplete: () -> Unit) -> Unit) {
+        onNeedAudioPermission = requester
+    }
+
+    fun unregisterAudioPermissionRequester() {
+        onNeedAudioPermission = null
+    }
+
+    fun onRecordAudioPermissionResult(granted: Boolean) {
+        if (granted) {
+            audioPermDeclinedThisSession = false
+            // If a sharing session is already active, start audio capture live without reconnecting
+            if (isRemoteInputAuthorized()) {
+                updateAudioCaptureState()
+                ScreenCaptureService.applyAudioToggleNow()
+            }
+        } else {
+            audioPermDeclinedThisSession = true
+        }
+    }
+
+    fun onAudioCaptureRunningChanged(isRunning: Boolean) {
+        if (_status.value.audioStreaming != isRunning) {
+            _status.value = _status.value.copy(audioStreaming = isRunning)
+            AppLogger.i("HostSession", "Host audio streaming state -> $isRunning")
+        }
+    }
+
     fun setLocalAudioCaptureEnabled(enabled: Boolean) {
         localAudioEnabled = enabled
         updateAudioCaptureState()
@@ -161,11 +210,27 @@ object HostSessionController {
     fun isAudioNegotiated(): Boolean =
         localAudioEnabled && remoteAudioEnabled && ((negotiatedCaps and W2wProtocol.CAP_AUDIO) != 0)
 
+    private fun hasRecordAudioPermission(): Boolean {
+        val ctx = appContext ?: return false
+        return ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun shouldPromptRecordAudioBeforeProjection(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        if (!localAudioEnabled) return false
+        if (audioPermDeclinedThisSession) return false
+        return !hasRecordAudioPermission()
+    }
+
     private fun updateAudioCaptureState() {
         val shouldStream = isAudioNegotiated() && isRemoteInputAuthorized()
+        ScreenCaptureService.setAudioFrameDurationUs(audioFrameDurationUs)
         ScreenCaptureService.setAudioCaptureEnabled(shouldStream)
-        if (_status.value.audioStreaming != shouldStream) {
-            _status.value = _status.value.copy(audioStreaming = shouldStream)
+        if (!shouldStream && _status.value.audioStreaming) {
+            _status.value = _status.value.copy(audioStreaming = false)
         }
     }
 
@@ -191,6 +256,11 @@ object HostSessionController {
         remoteInputAuthorized.set(false)
         negotiatedCaps = 0
         remoteAudioEnabled = true
+        audioFrameDurationUs = if (session.isEncrypted) {
+            HostAudioCapture.FRAME_DURATION_5MS_US
+        } else {
+            HostAudioCapture.FRAME_DURATION_10MS_US
+        }
         lastSentDisplayInfo = null
         framesSentCounter.set(0L)
         lastFramesUiUpdateMs.set(0L)
@@ -217,7 +287,32 @@ object HostSessionController {
             is ControlMessage.AuthRequest -> {
                 remoteInputAuthorized.set(false)
                 RemoteInputAccessibilityService.cancelActiveGesture()
-                negotiatedCaps = message.caps and W2wProtocol.LOCAL_CAPABILITIES
+                val localCaps = W2wProtocol.localCapabilities()
+                val baseNegotiated = message.caps and localCaps
+                negotiatedCaps = if (session.isEncrypted && session.negotiatedTransportCaps != 0) {
+                    baseNegotiated and session.negotiatedTransportCaps
+                } else {
+                    baseNegotiated
+                }
+
+                // For WE AEAD sessions, the Transcript-derived 4-digit SAS is authoritative
+                // and cryptographically binds both peers' capabilities and P-256 public keys.
+                val transportSas = session.transportSasCode
+                if (session.isEncrypted && !transportSas.isNullOrBlank() && message.sasCode != transportSas) {
+                    AppLogger.e(
+                        "HostSession",
+                        "Rejecting AuthRequest: SAS mismatch (AuthRequest=${message.sasCode}, WE transcript=$transportSas)"
+                    )
+                    rejectPendingRequest("sas_transcript_mismatch")
+                    return
+                }
+                val authoritativeSas = transportSas ?: message.sasCode
+
+                audioFrameDurationUs = if ((negotiatedCaps and W2wProtocol.CAP_TCP_AEAD) != 0) {
+                    HostAudioCapture.FRAME_DURATION_5MS_US
+                } else {
+                    HostAudioCapture.FRAME_DURATION_10MS_US
+                }
 
                 scope.launch(Dispatchers.IO) {
                     session.sendControl(ControlMessage.Ping(seq = 0L, sentMs = System.currentTimeMillis()))
@@ -225,13 +320,15 @@ object HostSessionController {
 
                 AppLogger.i(
                     "HostSession",
-                    "Incoming SAS auth request from '${message.controllerName}' (${message.controllerPlatform}) @ ${session.remoteAddress} SAS=${message.sasCode} caps=${message.caps} (negotiated=$negotiatedCaps)"
+                    "Incoming SAS auth request from '${message.controllerName}' (${message.controllerPlatform}) @ ${session.remoteAddress} " +
+                        "SAS=$authoritativeSas encrypted=${session.isEncrypted} caps=0x${message.caps.toString(16)} " +
+                        "(negotiated=0x${negotiatedCaps.toString(16)}, audioFrameUs=$audioFrameDurationUs)"
                 )
                 val pending = PendingAuthRequest(
                     controllerName = message.controllerName,
                     controllerPlatform = message.controllerPlatform,
                     remoteAddress = session.remoteAddress,
-                    sasCode = message.sasCode
+                    sasCode = authoritativeSas
                 )
                 _status.value = _status.value.copy(
                     state = HostState.AWAITING_CONFIRM,
@@ -289,9 +386,12 @@ object HostSessionController {
             is ControlMessage.AudioConfig -> {
                 if (isRemoteInputAuthorized()) {
                     remoteAudioEnabled = message.enabled
+                    val requestedUs = message.frameDurationUs ?: (message.frameDurationMs * 1000)
+                    audioFrameDurationUs = HostAudioCapture.normalizeFrameDurationUs(requestedUs)
                     AppLogger.i(
                         "HostSession",
-                        "Peer AudioConfig: enabled=${message.enabled}, codec=${message.codec.wireName}, rate=${message.sampleRateHz}Hz ch=${message.channels}"
+                        "Peer AudioConfig: enabled=${message.enabled}, codec=${message.codec.wireName}, " +
+                            "rate=${message.sampleRateHz}Hz ch=${message.channels} frameUs=$audioFrameDurationUs"
                     )
                     updateAudioCaptureState()
                 }
@@ -430,7 +530,7 @@ object HostSessionController {
     fun approvePendingRequest() {
         val pending = _status.value.pendingRequest ?: return
         val session = activeSession ?: return
-        AppLogger.i("HostSession", "User tapped Allow for '${pending.controllerName}' SAS=${pending.sasCode}; requesting MediaProjection")
+        AppLogger.i("HostSession", "User tapped Allow for '${pending.controllerName}' SAS=${pending.sasCode}; preparing capture permissions")
         pendingMediaProjectionCallback = { granted ->
             if (granted && activeSession === session && !session.isClosed) {
                 remoteInputAuthorized.set(true)
@@ -446,7 +546,8 @@ object HostSessionController {
                     framesSent = 0L,
                     udpActive = false,
                     gamingMode = false,
-                    audioStreaming = isAudioNegotiated(),
+                    // Reflect real capture state once HostAudioCapture.start() succeeds
+                    audioStreaming = false,
                     statusMessage = s(R.string.host_status_sharing, pending.controllerName, pending.sasCode)
                 )
                 updateAudioCaptureState()
@@ -454,7 +555,7 @@ object HostSessionController {
                     val sent = session.sendControl(
                         ControlMessage.AuthDecision(
                             accepted = true,
-                            caps = W2wProtocol.LOCAL_CAPABILITIES
+                            caps = W2wProtocol.localCapabilities()
                         )
                     )
                     if (!sent && activeSession === session) {
@@ -471,12 +572,30 @@ object HostSessionController {
                 rejectPendingRequest(s(R.string.host_status_projection_cancelled))
             }
         }
-        val requester = onNeedMediaProjectionPermission
-        if (requester != null) {
-            requester.invoke()
+
+        val launchMediaProjection = {
+            val requester = onNeedMediaProjectionPermission
+            if (requester != null) {
+                requester.invoke()
+            } else {
+                AppLogger.e("HostSession", "MediaProjection requester callback is not registered")
+                rejectPendingRequest(s(R.string.host_status_projection_unavailable))
+            }
+        }
+
+        val audioRequester = onNeedAudioPermission
+        if (shouldPromptRecordAudioBeforeProjection() && audioRequester != null) {
+            AppLogger.i(
+                "HostSession",
+                "RECORD_AUDIO not granted yet on API ${Build.VERSION.SDK_INT}; requesting before MediaProjection"
+            )
+            audioRequester.invoke {
+                if (activeSession === session && !session.isClosed && pendingMediaProjectionCallback != null) {
+                    launchMediaProjection()
+                }
+            }
         } else {
-            AppLogger.e("HostSession", "MediaProjection requester callback is not registered")
-            rejectPendingRequest(s(R.string.host_status_projection_unavailable))
+            launchMediaProjection()
         }
     }
 
@@ -514,7 +633,7 @@ object HostSessionController {
                     ControlMessage.AuthDecision(
                         accepted = false,
                         reason = effectiveReason,
-                        caps = W2wProtocol.LOCAL_CAPABILITIES
+                        caps = W2wProtocol.localCapabilities()
                     )
                 )
                 sessionToReject.close()

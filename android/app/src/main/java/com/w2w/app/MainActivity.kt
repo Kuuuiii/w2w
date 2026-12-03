@@ -4,11 +4,13 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -92,16 +94,22 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshEnvironment()
     }
 
+    private var pendingAfterAudioPermission: (() -> Unit)? = null
+
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         AppLogger.i("MainActivity", "RECORD_AUDIO permission result: granted=$granted")
+        val continuation = pendingAfterAudioPermission
+        pendingAfterAudioPermission = null
         viewModel.refreshEnvironment()
+        HostSessionController.onRecordAudioPermissionResult(granted)
         if (granted) {
             HostSessionController.setLocalAudioCaptureEnabled(viewModel.audioEnabled.value)
         } else {
             viewModel.showToast(LocaleHelper.getString(this, R.string.msg_audio_perm_denied))
         }
+        continuation?.invoke()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,6 +118,21 @@ class MainActivity : ComponentActivity() {
         AppLogger.i("MainActivity", "onCreate (SDK=${Build.VERSION.SDK_INT}, device=${Build.MANUFACTURER} ${Build.MODEL})")
 
         HostSessionController.attachContext(this)
+        HostSessionController.registerAudioPermissionRequester { onComplete ->
+            runOnUiThread {
+                val alreadyGranted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (alreadyGranted || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    onComplete()
+                } else {
+                    AppLogger.i("MainActivity", "Auto-requesting RECORD_AUDIO before MediaProjection consent")
+                    pendingAfterAudioPermission = onComplete
+                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        }
         HostSessionController.registerMediaProjectionRequester {
             runOnUiThread {
                 AppLogger.i("MainActivity", "Launching system MediaProjection consent dialog")
@@ -153,6 +176,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        pendingAfterAudioPermission = null
+        HostSessionController.unregisterAudioPermissionRequester()
         HostSessionController.unregisterMediaProjectionRequester()
         super.onDestroy()
     }

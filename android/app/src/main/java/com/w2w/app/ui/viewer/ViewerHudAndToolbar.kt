@@ -104,6 +104,7 @@ import com.w2w.app.ui.components.ChannelBadge
 import com.w2w.app.ui.components.PrivacyMaskUtils
 import com.w2w.app.ui.theme.W2wDangerRed
 import com.w2w.app.ui.theme.W2wSafeGreen
+import com.w2w.app.ui.theme.W2wWarningAmber
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -209,6 +210,20 @@ fun ViewerTopHud(
                     modifier = Modifier.widthIn(max = 120.dp)
                 )
                 ChannelBadge(snapshot.channelKind)
+                if (!snapshot.isTcpEncrypted && snapshot.state == ControllerConnState.CONNECTED) {
+                    Surface(
+                        color = W2wWarningAmber.copy(alpha = 0.25f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = context.getString(R.string.viewer_badge_unencrypted),
+                            color = W2wWarningAmber,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
 
                 if (snapshot.state == ControllerConnState.CONNECTED) {
                     HudPillButton(
@@ -347,6 +362,21 @@ fun ViewerTopHud(
                 } else {
                     ""
                 }
+                val telemetrySuffix = buildString {
+                    if (snapshot.captureUs > 0 || snapshot.encodeUs > 0) {
+                        append(
+                            String.format(
+                                Locale.US,
+                                " · C%.1f/E%.1fms",
+                                snapshot.captureUs / 1000f,
+                                snapshot.encodeUs / 1000f
+                            )
+                        )
+                    }
+                    if (snapshot.encBitrateKbps > 0L) {
+                        append(String.format(Locale.US, " · %.1fMbps", snapshot.encBitrateKbps / 1000f))
+                    }
+                }
                 Surface(
                     color = if (snapshot.udpActive) {
                         W2wSafeGreen.copy(alpha = 0.25f)
@@ -362,7 +392,7 @@ fun ViewerTopHud(
                             codecLabel,
                             snapshot.fps,
                             rttText
-                        ) + resSuffix,
+                        ) + resSuffix + telemetrySuffix,
                         color = Color.White,
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.labelSmall,

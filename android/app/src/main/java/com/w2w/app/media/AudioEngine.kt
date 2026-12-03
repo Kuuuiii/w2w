@@ -26,8 +26,8 @@ import java.util.concurrent.atomic.AtomicLong
  * Host-side real-time internal playback audio capture (Android 10+ / API 29+).
  *
  * Uses `AudioPlaybackCaptureConfiguration.Builder(mediaProjection)` to capture `USAGE_MEDIA`,
- * `USAGE_GAME`, and `USAGE_UNKNOWN` at 48 kHz stereo (10 ms = 480 samples/ch), encodes with
- * zero-alloc IMA-ADPCM (`487 B` per frame), and delivers [AudioFrame]s.
+ * `USAGE_GAME`, `USAGE_UNKNOWN`, and `USAGE_ASSISTANT` at 48 kHz stereo with dynamic 5 ms
+ * (`240 samples/ch = 247 B` stereo ADPCM) or 10 ms (`480 samples/ch = 487 B` stereo ADPCM) frames.
  * Gracefully no-ops on API < 29 or when `RECORD_AUDIO` permission is not granted (never crashes).
  */
 class HostAudioCapture {
@@ -38,6 +38,10 @@ class HostAudioCapture {
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
 
+    @Volatile
+    var activeFrameDurationUs: Int = DEFAULT_FRAME_DURATION_US
+        private set
+
     val isCapturing: Boolean
         get() = running.get()
 
@@ -45,6 +49,8 @@ class HostAudioCapture {
     fun start(
         context: Context,
         mediaProjection: MediaProjection,
+        frameDurationUs: Int = DEFAULT_FRAME_DURATION_US,
+        onCaptureStopped: (() -> Unit)? = null,
         onAudioFrame: (AudioFrame) -> Unit
     ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -56,9 +62,17 @@ class HostAudioCapture {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
-            AppLogger.i("AudioCapture", "RECORD_AUDIO permission not granted; continuing video-only sharing")
+            AppLogger.w(
+                "AudioCapture",
+                "Missing RECORD_AUDIO permission; cannot start AudioPlaybackCapture (video-only sharing)"
+            )
             return false
         }
+
+        val normalizedDurationUs = normalizeFrameDurationUs(frameDurationUs)
+        val samplesPerChannel = samplesPerChannelForDurationUs(normalizedDurationUs)
+        val frameBytes = samplesPerChannel * CHANNELS * 2
+        val expectedAdpcmBytes = AudioCodecAdpcm.encodedSizeBytes(samplesPerChannel, CHANNELS)
 
         synchronized(lock) {
             stopLocked()
@@ -67,6 +81,7 @@ class HostAudioCapture {
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .addMatchingUsage(AudioAttributes.USAGE_ASSISTANT)
                     .build()
 
                 val audioFormat = AudioFormat.Builder()
@@ -79,8 +94,11 @@ class HostAudioCapture {
                     SAMPLE_RATE_HZ,
                     AudioFormat.CHANNEL_IN_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(FRAME_BYTES * 2)
-                val targetBuf = maxOf(minBuf, FRAME_BYTES * 4)
+                )
+                if (minBuf <= 0) {
+                    throw IllegalStateException("AudioRecord.getMinBufferSize failed ($minBuf)")
+                }
+                val targetBuf = maxOf(minBuf, frameBytes * 4)
 
                 AudioRecord.Builder()
                     .setAudioFormat(audioFormat)
@@ -88,72 +106,137 @@ class HostAudioCapture {
                     .setAudioPlaybackCaptureConfig(captureConfig)
                     .build()
             }.onFailure { err ->
-                AppLogger.w("AudioCapture", "AudioRecord init failed (${err.message}); continuing video-only")
+                AppLogger.e(
+                    "AudioCapture",
+                    "AudioRecord init failed (${err::class.java.simpleName}: ${err.message}); continuing video-only"
+                )
             }.getOrNull() ?: return false
 
             if (record.state != AudioRecord.STATE_INITIALIZED) {
-                AppLogger.w("AudioCapture", "AudioRecord not initialized; continuing video-only")
+                AppLogger.e(
+                    "AudioCapture",
+                    "AudioRecord not initialized (state=${record.state}); continuing video-only"
+                )
                 runCatching { record.release() }
                 return false
             }
 
             val started = runCatching {
                 record.startRecording()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw IllegalStateException("recordingState=${record.recordingState} after startRecording()")
+                }
                 true
             }.onFailure { err ->
-                AppLogger.w("AudioCapture", "AudioRecord.startRecording failed: ${err.message}")
+                AppLogger.e(
+                    "AudioCapture",
+                    "AudioRecord.startRecording failed (${err::class.java.simpleName}: ${err.message})"
+                )
                 runCatching { record.release() }
             }.getOrDefault(false)
             if (!started) return false
 
             audioRecord = record
+            activeFrameDurationUs = normalizedDurationUs
             running.set(true)
             captureThread = Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                captureLoop(record, onAudioFrame)
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                captureLoop(
+                    record = record,
+                    samplesPerChannel = samplesPerChannel,
+                    durationUs = normalizedDurationUs,
+                    onCaptureStopped = onCaptureStopped,
+                    onAudioFrame = onAudioFrame
+                )
             }, "w2w-audio-capture").apply { start() }
-            AppLogger.i("AudioCapture", "Started 48kHz stereo ADPCM playback capture (10ms frames, 487B/pkt)")
+            AppLogger.i(
+                "AudioCapture",
+                "Started 48kHz stereo ADPCM playback capture (${normalizedDurationUs / 1000}ms frames, " +
+                    "${samplesPerChannel} samples/ch, ${expectedAdpcmBytes}B/pkt)"
+            )
             return true
         }
     }
 
-    private fun captureLoop(record: AudioRecord, onAudioFrame: (AudioFrame) -> Unit) {
-        val pcmBuf = ShortArray(SAMPLES_PER_CHANNEL * CHANNELS)
-        val encodedScratch = ByteArray(AudioCodecAdpcm.encodedSizeBytes(SAMPLES_PER_CHANNEL, CHANNELS))
+    private fun captureLoop(
+        record: AudioRecord,
+        samplesPerChannel: Int,
+        durationUs: Int,
+        onCaptureStopped: (() -> Unit)?,
+        onAudioFrame: (AudioFrame) -> Unit
+    ) {
+        val pcmBuf = ShortArray(samplesPerChannel * CHANNELS)
+        val encodedScratch = ByteArray(AudioCodecAdpcm.encodedSizeBytes(samplesPerChannel, CHANNELS))
         val encoder = AudioCodecAdpcm()
+        var loggedFirstFrame = false
 
-        while (running.get()) {
-            var filled = 0
-            while (filled < pcmBuf.size && running.get()) {
-                val read = runCatching {
-                    record.read(pcmBuf, filled, pcmBuf.size - filled, AudioRecord.READ_BLOCKING)
-                }.getOrElse { -1 }
-                if (read <= 0) {
-                    if (!running.get()) return
-                    break
+        try {
+            while (running.get()) {
+                var filled = 0
+                while (filled < pcmBuf.size && running.get()) {
+                    val read = runCatching {
+                        record.read(pcmBuf, filled, pcmBuf.size - filled, AudioRecord.READ_BLOCKING)
+                    }.getOrElse { AudioRecord.ERROR_INVALID_OPERATION }
+
+                    if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_DEAD_OBJECT) {
+                        AppLogger.w("AudioCapture", "AudioRecord fatal read error ($read); exiting capture loop")
+                        running.set(false)
+                        return
+                    }
+                    if (read == 0) {
+                        if (!running.get()) return
+                        try {
+                            Thread.sleep(2L)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                        continue
+                    }
+                    if (read < 0) {
+                        AppLogger.w("AudioCapture", "AudioRecord transient read error ($read)")
+                        if (!running.get()) return
+                        try {
+                            Thread.sleep(2L)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                        break
+                    }
+                    filled += read
                 }
-                filled += read
-            }
-            if (!running.get() || filled < pcmBuf.size) continue
+                if (!running.get() || filled < pcmBuf.size) continue
 
-            val encodedLen = encoder.encodeInto(
-                pcm = pcmBuf,
-                samplesPerChannel = SAMPLES_PER_CHANNEL,
-                channels = CHANNELS,
-                out = encodedScratch,
-                outOffset = 0
-            )
-            val payload = encodedScratch.copyOf(encodedLen)
-            val header = AudioFrameHeader(
-                codec = AudioCodec.ADPCM.code,
-                channels = CHANNELS,
-                sampleRateHz = SAMPLE_RATE_HZ,
-                samplesPerChannel = SAMPLES_PER_CHANNEL,
-                seq = seqCounter.getAndIncrement(),
-                timestampMsLow = System.currentTimeMillis() and 0xFFFFFFFFL,
-                payloadLen = encodedLen
-            )
-            onAudioFrame(AudioFrame(header, payload))
+                val encodedLen = encoder.encodeInto(
+                    pcm = pcmBuf,
+                    samplesPerChannel = samplesPerChannel,
+                    channels = CHANNELS,
+                    out = encodedScratch,
+                    outOffset = 0
+                )
+                val payload = encodedScratch.copyOf(encodedLen)
+                val seq = seqCounter.getAndIncrement()
+                val header = AudioFrameHeader(
+                    codec = AudioCodec.ADPCM.code,
+                    channels = CHANNELS,
+                    sampleRateHz = SAMPLE_RATE_HZ,
+                    samplesPerChannel = samplesPerChannel,
+                    seq = seq,
+                    timestampMsLow = System.currentTimeMillis() and 0xFFFFFFFFL,
+                    payloadLen = encodedLen
+                )
+                if (!loggedFirstFrame) {
+                    loggedFirstFrame = true
+                    AppLogger.i(
+                        "AudioCapture",
+                        "First audio frame sent (seq=$seq, ${durationUs / 1000}ms, ${samplesPerChannel} samples/ch, ${encodedLen}B ADPCM)"
+                    )
+                }
+                onAudioFrame(AudioFrame(header, payload))
+            }
+        } finally {
+            if (!running.get()) {
+                onCaptureStopped?.invoke()
+            }
         }
     }
 
@@ -187,8 +270,92 @@ class HostAudioCapture {
     companion object {
         const val SAMPLE_RATE_HZ: Int = 48_000
         const val CHANNELS: Int = 2
-        const val SAMPLES_PER_CHANNEL: Int = 480 // 10 ms @ 48 kHz
-        private const val FRAME_BYTES: Int = SAMPLES_PER_CHANNEL * CHANNELS * 2
+        const val FRAME_DURATION_5MS_US: Int = 5_000
+        const val FRAME_DURATION_10MS_US: Int = 10_000
+        const val DEFAULT_FRAME_DURATION_US: Int = FRAME_DURATION_10MS_US
+        const val SAMPLES_PER_CHANNEL_5MS: Int = 240 // 5 ms @ 48 kHz -> 247 B stereo ADPCM
+        const val SAMPLES_PER_CHANNEL_10MS: Int = 480 // 10 ms @ 48 kHz -> 487 B stereo ADPCM
+        const val SAMPLES_PER_CHANNEL: Int = SAMPLES_PER_CHANNEL_10MS
+
+        fun normalizeFrameDurationUs(durationUs: Int): Int =
+            if (durationUs <= FRAME_DURATION_5MS_US) FRAME_DURATION_5MS_US else FRAME_DURATION_10MS_US
+
+        fun samplesPerChannelForDurationUs(durationUs: Int): Int =
+            if (durationUs <= FRAME_DURATION_5MS_US) SAMPLES_PER_CHANNEL_5MS else SAMPLES_PER_CHANNEL_10MS
+    }
+}
+
+/**
+ * Lightweight linear fade-out Packet Loss Concealment (PLC) synthesizer.
+ * When `incomingSeq > lastSeq + 1`, generates up to 3 smooth fade-out concealment blocks
+ * (`0.75 -> 0.50 -> 0.25`) from the last valid decoded PCM frame before playing the fresh frame.
+ */
+internal class AudioPlcConcealer {
+    private var lastSeq: Long = -1L
+    private var lastSamples: Int = 0
+    private var lastChannels: Int = 0
+    private var lastSampleRate: Int = 0
+    private var lastBlock = ShortArray(480 * 2)
+    private var plcScratch = ShortArray(480 * 2)
+
+    fun reset() {
+        lastSeq = -1L
+        lastSamples = 0
+        lastChannels = 0
+        lastSampleRate = 0
+    }
+
+    /**
+     * Checks whether packets were lost before [incomingSeq] and emits up to [MAX_CONCEAL_PACKETS]
+     * linear fade-out PCM frames (`0.75`, `0.50`, `0.25`) to [onConcealFrame].
+     * Returns the number of concealment frames synthesized.
+     */
+    fun concealGapIfNeeded(
+        incomingSeq: Long,
+        sampleRateHz: Int,
+        channels: Int,
+        onConcealFrame: (pcm: ShortArray, sampleCount: Int) -> Unit
+    ): Int {
+        if (lastSeq < 0L ||
+            incomingSeq <= lastSeq + 1L ||
+            lastSamples <= 0 ||
+            lastChannels != channels ||
+            lastSampleRate != sampleRateHz
+        ) {
+            return 0
+        }
+        val missing = (incomingSeq - lastSeq - 1L).coerceAtMost(MAX_CONCEAL_PACKETS.toLong()).toInt()
+        if (plcScratch.size < lastSamples) {
+            plcScratch = ShortArray(lastSamples)
+        }
+        val denom = (lastSamples - 1).coerceAtLeast(1).toFloat()
+        for (pktIdx in 0 until missing) {
+            val startGain = 1.0f - (pktIdx * 0.25f) // 1.00, 0.75, 0.50
+            val endGain = 0.75f - (pktIdx * 0.25f) // 0.75, 0.50, 0.25
+            val gainDelta = endGain - startGain
+            for (i in 0 until lastSamples) {
+                val gain = startGain + (gainDelta * (i / denom))
+                plcScratch[i] = (lastBlock[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+            }
+            onConcealFrame(plcScratch, lastSamples)
+        }
+        return missing
+    }
+
+    fun recordDecodedFrame(seq: Long, sampleRateHz: Int, channels: Int, pcm: ShortArray, sampleCount: Int) {
+        if (sampleCount <= 0) return
+        if (lastBlock.size < sampleCount) {
+            lastBlock = ShortArray(sampleCount)
+        }
+        System.arraycopy(pcm, 0, lastBlock, 0, sampleCount)
+        lastSamples = sampleCount
+        lastChannels = channels
+        lastSampleRate = sampleRateHz
+        lastSeq = seq
+    }
+
+    companion object {
+        const val MAX_CONCEAL_PACKETS = 3
     }
 }
 
@@ -200,11 +367,11 @@ internal enum class AudioWatermarkAction {
 
 /**
  * Tracks `AudioTrack` total written PCM frames against 32-bit unsigned `playbackHeadPosition`
- * (with wrap-around handling) to keep end-to-end playback queueing bounded to ~20–40 ms.
+ * (with wrap-around handling) to keep end-to-end playback queueing bounded to ~15–40 ms.
  */
 internal class AudioWatermarkTracker(
-    private val dropThresholdMs: Long = 60L,
-    private val flushThresholdMs: Long = 120L
+    private val dropThresholdMs: Long = 40L,
+    private val flushThresholdMs: Long = 80L
 ) {
     var totalFramesWritten: Long = 0L
         private set
@@ -248,10 +415,10 @@ internal class AudioWatermarkTracker(
 /**
  * Controller-side low-latency real-time audio playback engine (API 26+).
  *
- * - Decouples network RX from `AudioTrack.write` via a bounded 4-frame queue (drop-oldest on burst)
+ * - Decouples network RX from `AudioTrack.write` via a bounded 6-frame queue (drop-oldest on burst)
  *   and a dedicated `THREAD_PRIORITY_URGENT_AUDIO` playback thread so TCP/UDP read loops never stall.
- * - Continuously tracks `totalFramesWritten` vs 32-bit `AudioTrack.playbackHeadPosition` to drop
- *   stale frames above 60 ms and flush above 120 ms, clamping audio latency to ~20–40 ms.
+ * - Tuned for 5 ms & 10 ms frames: 20 ms jitter buffer, 40 ms drop watermark, 80 ms flush watermark.
+ * - Synthesizes up to 3 linear fade-out PLC frames (`0.75 -> 0.50 -> 0.25`) on packet sequence gaps.
  */
 class ControllerAudioPlayer {
     private val trackLock = Any()
@@ -261,6 +428,7 @@ class ControllerAudioPlayer {
         dropThresholdMs = DROP_WATERMARK_MS,
         flushThresholdMs = FLUSH_WATERMARK_MS
     )
+    private val plc = AudioPlcConcealer()
 
     private val running = AtomicBoolean(false)
 
@@ -282,6 +450,9 @@ class ControllerAudioPlayer {
             frameQueue.clear()
         }
         synchronized(trackLock) {
+            if (mute) {
+                plc.reset()
+            }
             val track = audioTrack ?: return
             if (mute) {
                 runCatching { track.pause(); track.flush() }
@@ -358,8 +529,14 @@ class ControllerAudioPlayer {
                         track.play()
                     }
                     watermark.reset()
+                    plc.reset()
                 }
                 AudioWatermarkAction.WRITE -> Unit
+            }
+
+            // Smooth linear fade-out PLC for up to 3 missing packets before writing the newly arrived frame
+            plc.concealGapIfNeeded(hdr.seq, sampleRate, channels) { concealPcm, concealSamples ->
+                writePcmLocked(track, concealPcm, concealSamples, channels)
             }
 
             if (pcmScratch.size < totalSamples) {
@@ -396,6 +573,7 @@ class ControllerAudioPlayer {
             val alignedSamples = (decodedSamples / channels) * channels
             if (alignedSamples > 0) {
                 writePcmLocked(track, pcmScratch, alignedSamples, channels)
+                plc.recordDecodedFrame(hdr.seq, sampleRate, channels, pcmScratch, alignedSamples)
             }
         }
     }
@@ -453,8 +631,8 @@ class ControllerAudioPlayer {
             channelOut,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(1024)
-        // ~30 ms low-latency jitter buffer
-        val jitterBufBytes = (sampleRateHz * channels * 2 * 30) / 1000
+        // ~20 ms low-latency jitter buffer (tuned for 5ms & 10ms frames)
+        val jitterBufBytes = (sampleRateHz * channels * 2 * JITTER_BUFFER_MS) / 1000
         val bufferBytes = maxOf(minBuf, jitterBufBytes)
 
         val track = runCatching {
@@ -484,6 +662,7 @@ class ControllerAudioPlayer {
         }
 
         watermark.reset()
+        plc.reset()
         runCatching { track.play() }
         audioTrack = track
         configuredSampleRate = sampleRateHz
@@ -519,6 +698,7 @@ class ControllerAudioPlayer {
         configuredSampleRate = 0
         configuredChannels = 0
         watermark.reset()
+        plc.reset()
         if (track != null) {
             runCatching { track.pause() }
             runCatching { track.flush() }
@@ -528,9 +708,10 @@ class ControllerAudioPlayer {
     }
 
     companion object {
-        private const val MAX_QUEUED_FRAMES = 4
-        private const val DROP_WATERMARK_MS = 60L
-        private const val FLUSH_WATERMARK_MS = 120L
+        private const val MAX_QUEUED_FRAMES = 6
+        private const val JITTER_BUFFER_MS = 20
+        private const val DROP_WATERMARK_MS = 40L
+        private const val FLUSH_WATERMARK_MS = 80L
         private const val MAX_PARTIAL_WRITE_RETRIES = 2
     }
 }

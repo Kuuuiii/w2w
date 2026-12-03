@@ -116,8 +116,13 @@ object DisplayCapabilitiesProvider {
         val maxW = mode?.physicalWidth?.takeIf { it > 0 } ?: 1080
         val maxH = mode?.physicalHeight?.takeIf { it > 0 } ?: 1920
         val maxHz = queryDisplayMaxRefreshHz(display)
-        val supportsHevc = HardwareCodecCatalog.isHardwareHevcDecodeSupported() ||
-            HardwareCodecCatalog.isHardwareHevcEncodeSupported()
+        val hevcDec = HardwareCodecCatalog.isHardwareHevcDecodeSupported()
+        val hevcEnc = HardwareCodecCatalog.isHardwareHevcEncodeSupported()
+        val supportsHevc = hevcDec || hevcEnc
+        val encCodecs = com.w2w.app.protocol.W2wProtocol.CODEC_BIT_H264 or
+            (if (hevcEnc) com.w2w.app.protocol.W2wProtocol.CODEC_BIT_HEVC else 0)
+        val decCodecs = com.w2w.app.protocol.W2wProtocol.CODEC_BIT_H264 or
+            (if (hevcDec) com.w2w.app.protocol.W2wProtocol.CODEC_BIT_HEVC else 0)
         val supportsHdr10 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && display != null) {
             runCatching {
                 val hdrTypes = display.mode.supportedHdrTypes
@@ -137,7 +142,13 @@ object DisplayCapabilitiesProvider {
             maxHeight = maxH,
             maxRefreshHz = maxHz,
             supportsHevc = supportsHevc,
-            supportsHdr10 = supportsHdr10
+            supportsHdr10 = supportsHdr10,
+            encCodecs = encCodecs,
+            decCodecs = decCodecs,
+            hdr10Display = supportsHdr10,
+            supportsGdrEnc = false,
+            supportsGdrDec = false,
+            gamepadBackend = "android_input"
         )
     }
 }

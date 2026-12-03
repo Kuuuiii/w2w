@@ -67,10 +67,19 @@ class LanDiscoveryManager(
     @Volatile
     private var currentOverlayIps: List<String> = emptyList()
 
-    fun updateLocalHostState(signalPort: Int, hostReady: Boolean, overlayIps: List<String>) {
+    @Volatile
+    private var currentWiredUsbIps: List<String> = emptyList()
+
+    fun updateLocalHostState(
+        signalPort: Int,
+        hostReady: Boolean,
+        overlayIps: List<String>,
+        wiredUsbIps: List<String> = emptyList()
+    ) {
         currentSignalPort = signalPort
         currentHostReady = hostReady
         currentOverlayIps = overlayIps
+        currentWiredUsbIps = wiredUsbIps
     }
 
     fun start(scope: CoroutineScope) {
@@ -93,12 +102,12 @@ class LanDiscoveryManager(
                         if (beacon != null && beacon.deviceId != localDeviceId) {
                             val senderIp = packet.address?.hostAddress?.substringBefore('%') ?: continue
                             val preferredOverlay = beacon.overlayIps.firstOrNull()
-                            val channel = if (preferredOverlay != null && currentOverlayIps.isNotEmpty()) {
-                                ChannelKind.OVERLAY
-                            } else if (senderIp.contains(':')) {
-                                ChannelKind.IPV6
-                            } else {
-                                ChannelKind.LAN
+                            val isSameUsbSubnet = isSameSlash24Subnet(senderIp, currentWiredUsbIps)
+                            val channel = when {
+                                isSameUsbSubnet -> ChannelKind.WIRED_USB
+                                preferredOverlay != null && currentOverlayIps.isNotEmpty() -> ChannelKind.OVERLAY
+                                senderIp.contains(':') -> ChannelKind.IPV6
+                                else -> ChannelKind.LAN
                             }
                             val targetIp = if (channel == ChannelKind.OVERLAY && preferredOverlay != null) {
                                 preferredOverlay
@@ -244,10 +253,14 @@ class LanDiscoveryManager(
                 val hasIpv4 = iface.interfaceAddresses.any { it.address is Inet4Address }
                 if (!hasIpv4) continue
                 val lower = iface.name.lowercase()
-                if (lower.startsWith("wlan") || lower.startsWith("eth")) {
+                if (OverlayScanner.isWiredUsbInterface(lower)) {
                     return iface
                 }
-                if (fallback == null) fallback = iface
+                if (lower.startsWith("wlan")) {
+                    fallback = iface
+                } else if (fallback == null) {
+                    fallback = iface
+                }
             }
             fallback
         }.getOrNull()
@@ -317,6 +330,15 @@ class LanDiscoveryManager(
             if (multicastLock?.isHeld == false) {
                 multicastLock?.acquire()
             }
+        }
+    }
+
+    private fun isSameSlash24Subnet(senderIp: String, localUsbIps: List<String>): Boolean {
+        if (localUsbIps.isEmpty() || senderIp.contains(':')) return false
+        val senderPrefix = senderIp.substringBeforeLast('.', missingDelimiterValue = "")
+        if (senderPrefix.isEmpty()) return false
+        return localUsbIps.any { usbIp ->
+            !usbIp.contains(':') && usbIp.substringBeforeLast('.', missingDelimiterValue = "") == senderPrefix
         }
     }
 

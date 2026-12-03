@@ -80,7 +80,7 @@ internal class PayloadBufferPool(
  */
 internal object HostEncoderFactory {
     const val MIN_BITRATE_BPS = 1_500_000
-    const val MAX_BITRATE_BPS = 35_000_000
+    const val MAX_BITRATE_BPS = 80_000_000
 
     fun resolveEffectiveCodec(preferred: VideoCodec): VideoCodec {
         if (preferred == VideoCodec.HEVC && HardwareCodecCatalog.isHardwareHevcEncodeSupported()) {

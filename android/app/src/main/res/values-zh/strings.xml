@@ -272,4 +272,13 @@
     <string name="host_audio_desc_unsupported">内部音频采集需要 Android 10 (API 29) 及以上系统。</string>
     <string name="host_audio_grant_btn">授予音频权限</string>
     <string name="msg_audio_perm_denied">未授予音频权限，将继续仅共享画面</string>
+
+    <!-- v1.4.0 USB 有线直连、WE 加密握手与诊断 -->
+    <string name="channel_usb">⚡ USB 有线</string>
+    <string name="net_summary_usb">USB 有线直连 (%1$s)</string>
+    <string name="net_badge_usb_ok">⚡ USB: %1$s</string>
+    <string name="viewer_badge_unencrypted">未加密</string>
+    <string name="p2p_aead_rejected_reason">对端未完成 WE 加密握手（已安全拒连）：%1$s</string>
+    <string name="p2p_aead_rejected_action">请将对端 w2w 升级至 v1.4.0+；如需兼容旧版被控端，请显式开启旧版明文兼容模式。</string>
+    <string name="p2p_usb_firewall_action">USB 有线直连与反向拨号均超时。Windows 端请将 USB 共享网络切换为「专用网络」或在防火墙放行 TCP 47821 端口。</string>
 </resources>

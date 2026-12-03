@@ -60,6 +60,9 @@ data class MediaFrameHeader(
     val isKeyframe: Boolean get() = (flags and W2wProtocol.FLAG_KEYFRAME) != 0
     val rotationDeg: Int get() = W2wProtocol.rotationDegFromFlags(flags)
     val isGamingMode: Boolean get() = (flags and W2wProtocol.FRAME_FLAG_GAMING_MODE) != 0
+    val isIntraRefresh: Boolean get() = (flags and W2wProtocol.FRAME_FLAG_INTRA_REFRESH) != 0
+    val isHdr10Pq: Boolean get() = (flags and W2wProtocol.FRAME_FLAG_HDR10_PQ) != 0
+    val isChroma444: Boolean get() = (flags and W2wProtocol.FRAME_FLAG_CHROMA_444) != 0
     val videoCodec: VideoCodec? get() = VideoCodec.fromCode(codec)
 
     fun encodeInto(out: ByteArray, offset: Int = 0, overridePayloadLen: Int = payloadLen) {

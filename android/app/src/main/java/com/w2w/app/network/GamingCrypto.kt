@@ -121,7 +121,7 @@ object GamingCrypto {
         )
     }
 
-    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+    internal fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(key, "HmacSHA256"))
         return mac.doFinal(data)
@@ -136,7 +136,7 @@ object GamingCrypto {
         System.arraycopy(raw, srcStart, out, dstStart, copyLen)
     }
 
-    private fun normalizeTo32Bytes(raw: ByteArray): ByteArray {
+    internal fun normalizeTo32Bytes(raw: ByteArray): ByteArray {
         if (raw.size == 32) return raw
         val out = ByteArray(32)
         val srcStart = if (raw.size > 32) raw.size - 32 else 0
@@ -147,7 +147,7 @@ object GamingCrypto {
 }
 
 /**
- * Reusable zero-GC AES-128-GCM envelope codec with 64-packet sliding anti-replay window.
+ * Reusable zero-GC AES-128-GCM envelope codec with 256-packet sliding anti-replay window.
  */
 class GamingEnvelopeCipher(
     txKeyBytes: ByteArray,
@@ -158,9 +158,10 @@ class GamingEnvelopeCipher(
     private val txKeySpec = SecretKeySpec(txKeyBytes, "AES")
     private val rxKeySpec = SecretKeySpec(rxKeyBytes, "AES")
 
-    // Anti-replay sliding window (64 packets)
+    // Anti-replay sliding window (256 packets = 4 x 64-bit words)
+    // Bit k (0..255) corresponds to packet sequence (maxRxSeq - k).
     private var maxRxSeq: Long = -1L
-    private var rxWindowMask: Long = 0L
+    private val rxWindow = LongArray(4)
 
     data class OpenedHeader(
         val isInput: Boolean,
@@ -255,27 +256,52 @@ class GamingEnvelopeCipher(
         if (maxRxSeq < 0L) return true
         if (seq > maxRxSeq) return true
         val diff = maxRxSeq - seq
-        if (diff >= 64L) return false
-        return (rxWindowMask and (1L shl diff.toInt())) == 0L
+        if (diff >= REPLAY_WINDOW_SIZE) return false
+        val wordIdx = (diff ushr 6).toInt()
+        val bitIdx = (diff and 63L).toInt()
+        return (rxWindow[wordIdx] and (1L shl bitIdx)) == 0L
     }
 
     private fun commitReplaySeq(seq: Long) {
         if (maxRxSeq < 0L) {
             maxRxSeq = seq
-            rxWindowMask = 1L
+            rxWindow[0] = 1L
+            rxWindow[1] = 0L
+            rxWindow[2] = 0L
+            rxWindow[3] = 0L
         } else if (seq > maxRxSeq) {
             val shift = seq - maxRxSeq
-            rxWindowMask = if (shift >= 64L) 1L else (rxWindowMask shl shift.toInt()) or 1L
+            if (shift >= REPLAY_WINDOW_SIZE) {
+                rxWindow[0] = 1L
+                rxWindow[1] = 0L
+                rxWindow[2] = 0L
+                rxWindow[3] = 0L
+            } else {
+                val wordShift = (shift ushr 6).toInt()
+                val bitShift = (shift and 63L).toInt()
+                for (w in 3 downTo 0) {
+                    val srcWord = w - wordShift
+                    var v = if (srcWord >= 0) rxWindow[srcWord] shl bitShift else 0L
+                    if (bitShift != 0 && srcWord - 1 >= 0) {
+                        v = v or (rxWindow[srcWord - 1] ushr (64 - bitShift))
+                    }
+                    rxWindow[w] = v
+                }
+                rxWindow[0] = rxWindow[0] or 1L
+            }
             maxRxSeq = seq
         } else {
-            val diff = (maxRxSeq - seq).toInt()
-            if (diff in 0..63) {
-                rxWindowMask = rxWindowMask or (1L shl diff)
+            val diff = maxRxSeq - seq
+            if (diff in 0L until REPLAY_WINDOW_SIZE) {
+                val wordIdx = (diff ushr 6).toInt()
+                val bitIdx = (diff and 63L).toInt()
+                rxWindow[wordIdx] = rxWindow[wordIdx] or (1L shl bitIdx)
             }
         }
     }
 
     companion object {
+        const val REPLAY_WINDOW_SIZE: Long = 256L
         private val threadLocalCipher = ThreadLocal.withInitial {
             Cipher.getInstance("AES/GCM/NoPadding")
         }

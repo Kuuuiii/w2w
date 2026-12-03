@@ -88,6 +88,9 @@ fun HostScreen(
 
     val reachableAddresses = remember(networkProfile, activePort) {
         buildList {
+            networkProfile.wiredUsbIps.forEach { ip ->
+                add(ChannelKind.WIRED_USB to P2pTransport.formatEndpoint(ip, activePort))
+            }
             networkProfile.overlayIps.forEach { ip ->
                 add(ChannelKind.OVERLAY to P2pTransport.formatEndpoint(ip, activePort))
             }

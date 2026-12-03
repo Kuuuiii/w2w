@@ -21,6 +21,11 @@ object GamingUdpProtocol {
     const val MEDIA_DATA_HEADER_SIZE: Int = 26
     const val MAX_SHARD_PAYLOAD: Int = 1146 // 1200 - 12 - 16 - 26
     const val FEC_PARITY_HEADER_SIZE: Int = 14
+    const val RS_FEC_PARITY_HEADER_SIZE: Int = 18
+    const val GAMEPAD_RUMBLE_SIZE: Int = 12
+    const val MAX_RUMBLE_DURATION_MS: Int = 2000
+    const val MEDIA_SLICE_HEADER_SIZE: Int = 30
+    const val FRAME_TELEMETRY_SIZE: Int = 14
     const val FEEDBACK_PLAINTEXT_SIZE: Int = 24
     const val PROBE_PLAINTEXT_SIZE: Int = 16
     const val INPUT_PLAINTEXT_SIZE: Int = 24
@@ -35,6 +40,11 @@ object GamingUdpProtocol {
     const val PKT_PROBE_PONG: Byte = 0x06
     const val PKT_AUDIO_DATA: Byte = 0x07
     const val PACKET_AUDIO_DATA: Byte = PKT_AUDIO_DATA
+    const val PKT_RS_FEC_PARITY: Byte = 0x08
+    const val PKT_GAMEPAD_RUMBLE: Byte = 0x09
+    const val PKT_MIC_AUDIO_DATA: Byte = 0x0A
+    const val PKT_MEDIA_SLICE_DATA: Byte = 0x0B
+    const val PKT_FRAME_TELEMETRY: Byte = 0x0C
 
     // W2I binary input packet types
     const val INPUT_MOUSE_REL: Byte = 0x01
@@ -42,6 +52,7 @@ object GamingUdpProtocol {
     const val INPUT_KEY_SCAN: Byte = 0x03
     const val INPUT_GAMEPAD_STATE: Byte = 0x04
 
+    const val GAMEPAD_FLAG_CONNECTED: Int = 0x01
     const val FEEDBACK_FLAG_REQUEST_IDR: Int = 0x0001
     const val UDP_NACK_MAX_MISSING: Int = 32
 
@@ -224,6 +235,174 @@ object GamingUdpProtocol {
         return PROBE_PLAINTEXT_SIZE
     }
 
+    // ---- v1.4.0 W2U Extensions (0x08 RS-FEC, 0x09 Rumble, 0x0B Slice, 0x0C Telemetry) ----
+
+    data class RsFecParityHeader(
+        val frameSeq: Long,
+        val groupIdx: Int,
+        val totalGroups: Int,
+        val kGroup: Int,
+        val pGroup: Int,
+        val parityIdx: Int,
+        val rsProfile: Int = 0,
+        val dataShardsTotal: Int,
+        val parityLen: Int,
+        val lastShardLen: Int,
+        val strideLen: Int
+    )
+
+    fun encodeRsFecParityHeader(out: ByteArray, hdr: RsFecParityHeader): Int {
+        putU32(out, 0, hdr.frameSeq.toInt())
+        out[4] = (hdr.groupIdx and 0xFF).toByte()
+        out[5] = (hdr.totalGroups and 0xFF).toByte()
+        out[6] = (hdr.kGroup and 0xFF).toByte()
+        out[7] = (hdr.pGroup and 0xFF).toByte()
+        out[8] = (hdr.parityIdx and 0xFF).toByte()
+        out[9] = (hdr.rsProfile and 0xFF).toByte()
+        putU16(out, 10, hdr.dataShardsTotal)
+        putU16(out, 12, hdr.parityLen)
+        putU16(out, 14, hdr.lastShardLen)
+        putU16(out, 16, hdr.strideLen)
+        return RS_FEC_PARITY_HEADER_SIZE
+    }
+
+    fun decodeRsFecParityHeader(buf: ByteArray, len: Int): RsFecParityHeader? {
+        if (len < RS_FEC_PARITY_HEADER_SIZE) return null
+        return RsFecParityHeader(
+            frameSeq = getU32Long(buf, 0),
+            groupIdx = buf[4].toInt() and 0xFF,
+            totalGroups = buf[5].toInt() and 0xFF,
+            kGroup = buf[6].toInt() and 0xFF,
+            pGroup = buf[7].toInt() and 0xFF,
+            parityIdx = buf[8].toInt() and 0xFF,
+            rsProfile = buf[9].toInt() and 0xFF,
+            dataShardsTotal = getU16(buf, 10),
+            parityLen = getU16(buf, 12),
+            lastShardLen = getU16(buf, 14),
+            strideLen = getU16(buf, 16)
+        )
+    }
+
+    data class GamepadRumblePacket(
+        val padIdx: Int,
+        val flags: Int = 0,
+        val lowMotor: Int,
+        val highMotor: Int,
+        val ltMotor: Int = 0,
+        val rtMotor: Int = 0,
+        val durationMs: Int
+    )
+
+    fun encodeGamepadRumble(out: ByteArray, pkt: GamepadRumblePacket): Int {
+        out[0] = (pkt.padIdx.coerceIn(0, 3) and 0xFF).toByte()
+        out[1] = (pkt.flags and 0xFF).toByte()
+        putU16(out, 2, pkt.lowMotor.coerceIn(0, 0xFFFF))
+        putU16(out, 4, pkt.highMotor.coerceIn(0, 0xFFFF))
+        putU16(out, 6, pkt.ltMotor.coerceIn(0, 0xFFFF))
+        putU16(out, 8, pkt.rtMotor.coerceIn(0, 0xFFFF))
+        putU16(out, 10, pkt.durationMs.coerceIn(0, MAX_RUMBLE_DURATION_MS))
+        return GAMEPAD_RUMBLE_SIZE
+    }
+
+    fun decodeGamepadRumble(buf: ByteArray, len: Int): GamepadRumblePacket? {
+        if (len < GAMEPAD_RUMBLE_SIZE) return null
+        return GamepadRumblePacket(
+            padIdx = (buf[0].toInt() and 0xFF).coerceIn(0, 3),
+            flags = buf[1].toInt() and 0xFF,
+            lowMotor = getU16(buf, 2),
+            highMotor = getU16(buf, 4),
+            ltMotor = getU16(buf, 6),
+            rtMotor = getU16(buf, 8),
+            durationMs = getU16(buf, 10).coerceAtMost(MAX_RUMBLE_DURATION_MS)
+        )
+    }
+
+    data class MediaSliceDataHeader(
+        val frameSeq: Long,
+        val shardIdx: Int,
+        val dataShards: Int,
+        val parityShards: Int,
+        val codec: Int,
+        val flags: Int,
+        val width: Int,
+        val height: Int,
+        val timestampUs: Long,
+        val shardLen: Int,
+        val sliceIdx: Int,
+        val totalSlices: Int,
+        val sliceFlags: Int = 0,
+        val reserved: Int = 0
+    )
+
+    fun encodeMediaSliceHeader(out: ByteArray, hdr: MediaSliceDataHeader): Int {
+        encodeMediaDataHeader(
+            out = out,
+            frameSeq = hdr.frameSeq,
+            shardIdx = hdr.shardIdx,
+            dataShards = hdr.dataShards,
+            parityShards = hdr.parityShards,
+            codec = hdr.codec,
+            flags = hdr.flags,
+            width = hdr.width,
+            height = hdr.height,
+            timestampUs = hdr.timestampUs,
+            shardLen = hdr.shardLen
+        )
+        out[26] = (hdr.sliceIdx and 0xFF).toByte()
+        out[27] = (hdr.totalSlices and 0xFF).toByte()
+        out[28] = (hdr.sliceFlags and 0xFF).toByte()
+        out[29] = (hdr.reserved and 0xFF).toByte()
+        return MEDIA_SLICE_HEADER_SIZE
+    }
+
+    fun decodeMediaSliceHeader(buf: ByteArray, len: Int): MediaSliceDataHeader? {
+        if (len < MEDIA_SLICE_HEADER_SIZE) return null
+        return MediaSliceDataHeader(
+            frameSeq = getU32Long(buf, 0),
+            shardIdx = getU16(buf, 4),
+            dataShards = getU16(buf, 6),
+            parityShards = getU16(buf, 8),
+            codec = buf[10].toInt() and 0xFF,
+            flags = buf[11].toInt() and 0xFF,
+            width = getU16(buf, 12),
+            height = getU16(buf, 14),
+            timestampUs = getU64(buf, 16),
+            shardLen = getU16(buf, 24),
+            sliceIdx = buf[26].toInt() and 0xFF,
+            totalSlices = buf[27].toInt() and 0xFF,
+            sliceFlags = buf[28].toInt() and 0xFF,
+            reserved = buf[29].toInt() and 0xFF
+        )
+    }
+
+    data class FrameTelemetryPacket(
+        val frameSeq: Long,
+        val captureUs: Int,
+        val encodeUs: Int,
+        val hostQueueUs: Int,
+        val encBitrateKbps: Long
+    )
+
+    fun encodeFrameTelemetry(out: ByteArray, pkt: FrameTelemetryPacket): Int {
+        putU32(out, 0, pkt.frameSeq.toInt())
+        putU16(out, 4, pkt.captureUs.coerceIn(0, 0xFFFF))
+        putU16(out, 6, pkt.encodeUs.coerceIn(0, 0xFFFF))
+        putU16(out, 8, pkt.hostQueueUs.coerceIn(0, 0xFFFF))
+        putU32(out, 10, pkt.encBitrateKbps.toInt())
+        return FRAME_TELEMETRY_SIZE
+    }
+
+    fun decodeFrameTelemetry(buf: ByteArray, len: Int): FrameTelemetryPacket? {
+        if (len < FRAME_TELEMETRY_SIZE) return null
+        return FrameTelemetryPacket(
+            frameSeq = getU32Long(buf, 0),
+            captureUs = getU16(buf, 4),
+            encodeUs = getU16(buf, 6),
+            hostQueueUs = getU16(buf, 8),
+            encBitrateKbps = getU32Long(buf, 10)
+        )
+    }
+
     // ---- W2I Binary Gaming Input (fixed 24B BE, exact match to Rust `GamingInputPacket`) ----
 
     sealed class BinaryInputEvent {
@@ -290,7 +469,9 @@ object GamingUdpProtocol {
             val lx: Short,
             val ly: Short,
             val rx: Short,
-            val ry: Short
+            val ry: Short,
+            val padIdx: Int = 0,
+            val flags: Int = 0
         ) : BinaryInputEvent()
     }
 
@@ -390,6 +571,10 @@ object GamingUdpProtocol {
                 putU16(out, 14, event.ly.toInt())
                 putU16(out, 16, event.rx.toInt())
                 putU16(out, 18, event.ry.toInt())
+                out[20] = (event.padIdx.coerceIn(0, 3) and 0xFF).toByte()
+                out[21] = (event.flags and 0xFF).toByte()
+                out[22] = 0
+                out[23] = 0
                 INPUT_GAMEPAD_STATE
             }
         }
@@ -444,7 +629,9 @@ object GamingUdpProtocol {
                 lx = getI16(buf, 12),
                 ly = getI16(buf, 14),
                 rx = getI16(buf, 16),
-                ry = getI16(buf, 18)
+                ry = getI16(buf, 18),
+                padIdx = (buf[20].toInt() and 0xFF).coerceIn(0, 3),
+                flags = buf[21].toInt() and 0xFF
             )
 
             else -> null

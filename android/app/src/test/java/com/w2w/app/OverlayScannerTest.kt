@@ -146,9 +146,10 @@ class OverlayScannerTest {
         assertFalse(profile.hasOverlay)
         assertTrue(profile.overlayIps.isEmpty())
         assertEquals(ChannelKind.LAN, profile.preferredChannel)
-        assertEquals(listOf("192.168.5.22", "192.168.2.15", "192.168.42.10"), profile.lanIps)
-        // Wi-Fi IPv6 is prioritized ahead of eth0, and cellular IPv6 is excluded while on Wi-Fi
-        assertEquals(listOf("240e:390:1111::1", "240e:390:2222::2"), profile.globalIpv6s)
+        // v1.4.0: Wired/USB interfaces (usb0, eth0) rank at Rank 0 ahead of wlan0 (Rank 1)
+        assertEquals(listOf("192.168.42.10", "192.168.2.15", "192.168.5.22"), profile.lanIps)
+        // Wired eth0 IPv6 ranks ahead of wlan0, and cellular IPv6 is excluded while on Wi-Fi/Wired
+        assertEquals(listOf("240e:390:2222::2", "240e:390:1111::1"), profile.globalIpv6s)
         assertNull(profile.yellowCardWarning)
     }
 

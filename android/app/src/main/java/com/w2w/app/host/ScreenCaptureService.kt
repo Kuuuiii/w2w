@@ -171,16 +171,41 @@ class ScreenCaptureService : Service() {
     }
 
     private fun syncAudioCaptureState() {
-        val projection = mediaProjection ?: return
-        if (!videoEncoder.isRunning) return
+        val projection = mediaProjection ?: run {
+            HostSessionController.onAudioCaptureRunningChanged(false)
+            return
+        }
+        if (!videoEncoder.isRunning) {
+            HostSessionController.onAudioCaptureRunningChanged(false)
+            return
+        }
+        val targetDurationUs = HostAudioCapture.normalizeFrameDurationUs(desiredAudioFrameDurationUs)
         if (audioCaptureEnabled && HostSessionController.isAudioNegotiated()) {
-            if (!audioCapture.isCapturing) {
-                audioCapture.start(this, projection) { audioFrame ->
-                    HostSessionController.publishAudioFrame(audioFrame)
-                }
+            val needRestart = audioCapture.isCapturing && audioCapture.activeFrameDurationUs != targetDurationUs
+            if (needRestart) {
+                audioCapture.stop()
             }
-        } else if (audioCapture.isCapturing) {
-            audioCapture.stop()
+            if (!audioCapture.isCapturing) {
+                val started = audioCapture.start(
+                    context = this,
+                    mediaProjection = projection,
+                    frameDurationUs = targetDurationUs,
+                    onCaptureStopped = {
+                        HostSessionController.onAudioCaptureRunningChanged(false)
+                    },
+                    onAudioFrame = { audioFrame ->
+                        HostSessionController.publishAudioFrame(audioFrame)
+                    }
+                )
+                HostSessionController.onAudioCaptureRunningChanged(started && audioCapture.isCapturing)
+            } else {
+                HostSessionController.onAudioCaptureRunningChanged(true)
+            }
+        } else {
+            if (audioCapture.isCapturing) {
+                audioCapture.stop()
+            }
+            HostSessionController.onAudioCaptureRunningChanged(false)
         }
     }
 
@@ -274,6 +299,7 @@ class ScreenCaptureService : Service() {
         pendingReconfigureRunnable = null
 
         audioCapture.stop()
+        HostSessionController.onAudioCaptureRunningChanged(false)
         videoEncoder.stop()
 
         runCatching { mediaProjection?.stop() }
@@ -335,6 +361,9 @@ class ScreenCaptureService : Service() {
         @Volatile
         private var audioCaptureEnabled: Boolean = true
 
+        @Volatile
+        private var desiredAudioFrameDurationUs: Int = HostAudioCapture.DEFAULT_FRAME_DURATION_US
+
         private fun peerMaxLongEdge(): Int = maxOf(peerMaxWidth, peerMaxHeight)
 
         private fun effectivePreferredCodec(): VideoCodec =
@@ -349,10 +378,20 @@ class ScreenCaptureService : Service() {
             peerMaxWidth = 0
             peerMaxHeight = 0
             peerSupportsHevc = true
+            desiredAudioFrameDurationUs = HostAudioCapture.DEFAULT_FRAME_DURATION_US
         }
 
         fun setAudioCaptureEnabled(enabled: Boolean) {
             audioCaptureEnabled = enabled
+            activeInstance?.applyAudioToggle()
+        }
+
+        fun setAudioFrameDurationUs(durationUs: Int) {
+            desiredAudioFrameDurationUs = HostAudioCapture.normalizeFrameDurationUs(durationUs)
+            activeInstance?.applyAudioToggle()
+        }
+
+        fun applyAudioToggleNow() {
             activeInstance?.applyAudioToggle()
         }
 

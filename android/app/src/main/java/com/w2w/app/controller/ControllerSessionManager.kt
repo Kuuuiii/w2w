@@ -70,7 +70,12 @@ data class ControllerSessionSnapshot(
     val displayInfo: ControlMessage.DisplayInfo? = null,
     val peerDisplayCapabilities: ControlMessage.DisplayCapabilities? = null,
     val statusText: String = "",
-    val lastDiagnostic: DiagnosticTriplet? = null
+    val lastDiagnostic: DiagnosticTriplet? = null,
+    val isTcpEncrypted: Boolean = true,
+    val captureUs: Int = 0,
+    val encodeUs: Int = 0,
+    val hostQueueUs: Int = 0,
+    val encBitrateKbps: Long = 0L
 )
 
 class ControllerSessionManager(
@@ -110,6 +115,9 @@ class ControllerSessionManager(
     @Volatile
     private var decoderConfirmedVideoSize: Boolean = false
 
+    @Volatile
+    var allowLegacyPlaintext: Boolean = false
+
     private val inputDispatcher = ControllerInputDispatcher(
         scope = scope,
         sessionProvider = { activeSession },
@@ -117,6 +125,7 @@ class ControllerSessionManager(
     )
 
     private val lastKeyframeReqMs = AtomicLong(0L)
+    private val lastTelemetryUiUpdateMs = AtomicLong(0L)
     private var frameCountWindow = 0
     private var windowStartMs = System.currentTimeMillis()
 
@@ -188,13 +197,15 @@ class ControllerSessionManager(
         if (_snapshot.value.state == ControllerConnState.CONNECTED &&
             (effectiveCaps and W2wProtocol.CAP_AUDIO) != 0
         ) {
+            val use5ms = (effectiveCaps and W2wProtocol.CAP_TCP_AEAD) != 0
             inputDispatcher.enqueueControl(
                 ControlMessage.AudioConfig(
                     enabled = enabled,
                     sampleRateHz = 48_000,
                     channels = 2,
                     codec = AudioCodec.ADPCM,
-                    frameDurationMs = 10
+                    frameDurationMs = if (use5ms) 5 else 10,
+                    frameDurationUs = if (use5ms) 5_000 else null
                 )
             )
         }
@@ -356,7 +367,14 @@ class ControllerSessionManager(
         )
 
         scope.launch {
-            val result = P2pTransport.connectToTarget(candidates, localProfile, context = appContext)
+            val localCaps = W2wProtocol.localCapabilities()
+            val result = P2pTransport.connectToTarget(
+                candidates = candidates,
+                localProfile = localProfile,
+                context = appContext,
+                allowLegacyPlaintext = allowLegacyPlaintext,
+                localCaps = localCaps
+            )
             result.onFailure { err ->
                 AppLogger.e("Controller", "Connection to '$remoteName' failed: ${err.message}")
                 val diag = (err as? P2pDiagnosticException)?.diagnostic ?: DiagnosticTriplet(
@@ -376,16 +394,24 @@ class ControllerSessionManager(
                 )
             }.onSuccess { session ->
                 activeSession = session
-                AppLogger.i("Controller", "TCP connected to ${session.remoteAddress} [${session.channelKind.wireName}]; awaiting host approval (SAS=$sasCode)")
+                // For WE AEAD sessions, use the Transcript-derived 4-digit SAS so both peers
+                // cryptographically bind capabilities & P-256 public keys against MITM stripping.
+                val effectiveSas = session.transportSasCode ?: sasCode
+                AppLogger.i(
+                    "Controller",
+                    "TCP connected to ${session.remoteAddress} [${session.channelKind.wireName}] " +
+                        "encrypted=${session.isEncrypted}; awaiting host approval (SAS=$effectiveSas)"
+                )
                 _snapshot.value = ControllerSessionSnapshot(
                     state = ControllerConnState.AWAITING_HOST_APPROVAL,
                     remoteName = remoteName,
                     remotePlatform = remotePlatform,
                     remoteAddress = session.remoteAddress,
                     channelKind = session.channelKind,
-                    sasCode = sasCode,
+                    sasCode = effectiveSas,
                     audioEnabled = keepAudioEnabled,
-                    statusText = s(R.string.ctrl_status_awaiting, remoteName, sasCode)
+                    isTcpEncrypted = session.isEncrypted,
+                    statusText = s(R.string.ctrl_status_awaiting, remoteName, effectiveSas)
                 )
 
                 sessionJobs = session.startLoops(
@@ -419,7 +445,11 @@ class ControllerSessionManager(
                                 effectiveCaps = 0,
                                 gamingModeEnabled = false,
                                 udpActive = false,
-                                pointerCaptured = false
+                                pointerCaptured = false,
+                                captureUs = 0,
+                                encodeUs = 0,
+                                hostQueueUs = 0,
+                                encBitrateKbps = 0L
                             )
                             activeSession = null
                         }
@@ -430,8 +460,8 @@ class ControllerSessionManager(
                     ControlMessage.AuthRequest(
                         controllerName = localDeviceName,
                         controllerPlatform = W2wProtocol.PLATFORM_ANDROID,
-                        sasCode = sasCode,
-                        caps = W2wProtocol.LOCAL_CAPABILITIES
+                        sasCode = effectiveSas,
+                        caps = localCaps
                     )
                 )
             }
@@ -442,10 +472,20 @@ class ControllerSessionManager(
         when (message) {
             is ControlMessage.AuthDecision -> {
                 if (message.accepted) {
-                    val negotiated = message.caps and W2wProtocol.LOCAL_CAPABILITIES
+                    val localCapsBits = W2wProtocol.localCapabilities()
+                    val baseNegotiated = message.caps and localCapsBits
+                    val sessionTransportCaps = activeSession?.takeIf { it.isEncrypted }?.negotiatedTransportCaps ?: 0
+                    val negotiated = if (sessionTransportCaps != 0) {
+                        baseNegotiated and sessionTransportCaps
+                    } else {
+                        baseNegotiated
+                    }
                     effectiveCaps = negotiated
                     audioPlayer.setMuted(!_snapshot.value.audioEnabled)
-                    AppLogger.i("Controller", "Host approved session (SAS=${_snapshot.value.sasCode}, caps=$negotiated)")
+                    AppLogger.i(
+                        "Controller",
+                        "Host approved session (SAS=${_snapshot.value.sasCode}, caps=0x${negotiated.toString(16)})"
+                    )
                     _snapshot.value = _snapshot.value.copy(
                         state = ControllerConnState.CONNECTED,
                         effectiveCaps = negotiated,
@@ -457,13 +497,15 @@ class ControllerSessionManager(
                     inputDispatcher.enqueueControl(localCaps)
 
                     if ((negotiated and W2wProtocol.CAP_AUDIO) != 0) {
+                        val use5ms = (negotiated and W2wProtocol.CAP_TCP_AEAD) != 0
                         inputDispatcher.enqueueControl(
                             ControlMessage.AudioConfig(
                                 enabled = _snapshot.value.audioEnabled,
                                 sampleRateHz = 48_000,
                                 channels = 2,
                                 codec = AudioCodec.ADPCM,
-                                frameDurationMs = 10
+                                frameDurationMs = if (use5ms) 5 else 10,
+                                frameDurationUs = if (use5ms) 5_000 else null
                             )
                         )
                     }
@@ -633,6 +675,20 @@ class ControllerSessionManager(
             },
             onRttUpdatedMs = { rttMs -> _snapshot.value = _snapshot.value.copy(rttMs = rttMs) },
             onKeyframeRequested = { requestKeyframeIfNegotiated() },
+            onFrameTelemetry = { tel ->
+                val nowMs = SystemClock.uptimeMillis()
+                val prevMs = lastTelemetryUiUpdateMs.get()
+                if (nowMs - prevMs >= TELEMETRY_UI_INTERVAL_MS &&
+                    lastTelemetryUiUpdateMs.compareAndSet(prevMs, nowMs)
+                ) {
+                    _snapshot.value = _snapshot.value.copy(
+                        captureUs = tel.captureUs,
+                        encodeUs = tel.encodeUs,
+                        hostQueueUs = tel.hostQueueUs,
+                        encBitrateKbps = tel.encBitrateKbps
+                    )
+                }
+            },
             onProbeFinished = { reachable ->
                 if (activeUdp === udp) {
                     if (reachable) {
@@ -839,7 +895,12 @@ class ControllerSessionManager(
                 udpActive = false,
                 pointerCaptured = false,
                 displayInfo = null,
-                peerDisplayCapabilities = null
+                peerDisplayCapabilities = null,
+                isTcpEncrypted = true,
+                captureUs = 0,
+                encodeUs = 0,
+                hostQueueUs = 0,
+                encBitrateKbps = 0L
             )
         }
     }
@@ -858,5 +919,6 @@ class ControllerSessionManager(
 
     companion object {
         private const val KEYFRAME_REQ_COOLDOWN_MS = 500L
+        private const val TELEMETRY_UI_INTERVAL_MS = 250L
     }
 }

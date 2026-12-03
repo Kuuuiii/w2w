@@ -272,4 +272,13 @@
     <string name="host_audio_desc_unsupported">内部音声キャプチャには Android 10 (API 29) 以降が必要です。</string>
     <string name="host_audio_grant_btn">音声権限を許可</string>
     <string name="msg_audio_perm_denied">音声権限が未許可のため、映像のみで共有を続行します</string>
+
+    <!-- v1.4.0 USB 有線直結・WE 暗号化・診断 -->
+    <string name="channel_usb">⚡ USB 有線</string>
+    <string name="net_summary_usb">USB 有線直結 (%1$s)</string>
+    <string name="net_badge_usb_ok">⚡ USB: %1$s</string>
+    <string name="viewer_badge_unencrypted">非暗号化</string>
+    <string name="p2p_aead_rejected_reason">相手側が暗号化 WE ハンドシェイクを完了しませんでした（フェイルクローズ）：%1$s</string>
+    <string name="p2p_aead_rejected_action">相手側の w2w を v1.4.0 以上に更新するか、旧バージョン接続時のみ明示的にレガシー互換を有効にしてください。</string>
+    <string name="p2p_usb_firewall_action">USB 直接接続およびリバースダイヤルがタイムアウトしました。Windows 側で USB RNDIS ネットワークを「プライベート」に設定するか、ファイアウォールで TCP 47821 を許可してください。</string>
 </resources>

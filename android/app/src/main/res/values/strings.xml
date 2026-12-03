@@ -272,4 +272,13 @@
     <string name="host_audio_desc_unsupported">Internal audio capture requires Android 10 (API 29) or higher.</string>
     <string name="host_audio_grant_btn">Grant Audio Permission</string>
     <string name="msg_audio_perm_denied">Audio permission not granted; video sharing will continue without audio</string>
+
+    <!-- v1.4.0 USB Wired, WE AEAD & Diagnostics -->
+    <string name="channel_usb">⚡ USB</string>
+    <string name="net_summary_usb">USB Wired (%1$s)</string>
+    <string name="net_badge_usb_ok">⚡ USB: %1$s</string>
+    <string name="viewer_badge_unencrypted">Unencrypted</string>
+    <string name="p2p_aead_rejected_reason">Peer did not complete encrypted WE handshake (fail-closed): %1$s</string>
+    <string name="p2p_aead_rejected_action">Upgrade the remote w2w app to v1.4.0+, or explicitly enable Legacy Plaintext compatibility when connecting to an older host.</string>
+    <string name="p2p_usb_firewall_action">USB direct connect and reverse-dial timed out. On Windows, switch the USB RNDIS adapter to Private network or allow TCP port 47821 in Windows Firewall.</string>
 </resources>

@@ -131,7 +131,8 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
                 discoveryManager.updateLocalHostState(
                     signalPort = if (status.listenPort > 0) status.listenPort else W2wProtocol.DEFAULT_SIGNAL_PORT,
                     hostReady = ready,
-                    overlayIps = profile.overlayIps
+                    overlayIps = profile.overlayIps,
+                    wiredUsbIps = profile.wiredUsbIps
                 )
                 if (status.state == HostState.IDLE) {
                     _localOfflineCode.value = ""
@@ -241,7 +242,8 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         discoveryManager.updateLocalHostState(
             signalPort = if (hs.listenPort > 0) hs.listenPort else W2wProtocol.DEFAULT_SIGNAL_PORT,
             hostReady = hs.state == HostState.LISTENING,
-            overlayIps = profile.overlayIps
+            overlayIps = profile.overlayIps,
+            wiredUsbIps = profile.wiredUsbIps
         )
     }
 
@@ -250,6 +252,9 @@ class W2wViewModel(application: Application) : AndroidViewModel(application) {
         val port = HostSessionController.startListening()
         val profile = _networkProfile.value
         val candidates = buildList {
+            profile.wiredUsbIps.take(2).forEach { ip ->
+                add(IceCandidateInfo(ip = ip, port = port, kind = "usb"))
+            }
             profile.overlayIps.take(2).forEach { ip ->
                 add(IceCandidateInfo(ip = ip, port = port, kind = "overlay"))
             }

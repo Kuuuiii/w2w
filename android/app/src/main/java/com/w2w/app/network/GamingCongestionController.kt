@@ -109,7 +109,7 @@ class GamingCongestionController(initialBitrateBps: Int = 12_000_000) {
     }
 
     companion object {
-        private const val MIN_BITRATE_BPS = 2_000_000
-        private const val MAX_BITRATE_BPS = 35_000_000
+        const val MIN_BITRATE_BPS = 2_000_000
+        const val MAX_BITRATE_BPS = 80_000_000
     }
 }

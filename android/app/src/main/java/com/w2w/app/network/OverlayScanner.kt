@@ -14,6 +14,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 
 enum class ChannelKind(val displayName: String, val wireName: String, val labelRes: Int) {
+    WIRED_USB("⚡ USB", "usb", R.string.channel_usb),
     OVERLAY("Overlay", "overlay", R.string.channel_overlay),
     LAN("LAN", "lan", R.string.channel_lan),
     IPV6("IPv6 Direct", "ipv6", R.string.channel_ipv6),
@@ -37,11 +38,12 @@ data class LocalNetworkProfile(
     val interfaces: List<ScannedInterface>,
     val preferredChannel: ChannelKind,
     val summaryLabel: String,
-    val yellowCardWarning: DiagnosticTriplet?
+    val yellowCardWarning: DiagnosticTriplet?,
+    val wiredUsbIps: List<String> = emptyList()
 )
 
 /**
- * Local network interface scanner (L1 LAN / L1.5 Overlay / IPv6 / cellular advisory).
+ * Local network interface scanner (L0 USB/Wired / L1 LAN / L1.5 Overlay / IPv6 / cellular advisory).
  * Never declares or uses Android VpnService; reuses existing Tailscale/EasyTier/ZeroTier/WireGuard interfaces.
  */
 object OverlayScanner {
@@ -50,6 +52,9 @@ object OverlayScanner {
     )
     private val cellularIfacePrefixes = listOf(
         "rmnet", "r_rmnet", "v4-rmnet", "v4-r_rmnet", "ccmni", "pdp", "wwan", "clat"
+    )
+    private val wiredUsbIfacePrefixes = listOf(
+        "rndis", "usb", "ncm", "eth"
     )
     private val explicitMeshIfacePrefixes = listOf(
         "tailscale", "zt", "wg", "et", "easytier", "nebula"
@@ -97,14 +102,14 @@ object OverlayScanner {
             scanned = scanned,
             context = context
         )
-        val fp = "${profile.preferredChannel}|lan=${profile.lanIps}|v6=${profile.globalIpv6s}|ov=${profile.overlayIps}|cell=${profile.isCellular}"
+        val fp = "${profile.preferredChannel}|usb=${profile.wiredUsbIps}|lan=${profile.lanIps}|v6=${profile.globalIpv6s}|ov=${profile.overlayIps}|cell=${profile.isCellular}"
         if (fp != lastLoggedFingerprint) {
             lastLoggedFingerprint = fp
             AppLogger.i(
                 "OverlayScanner",
                 "Network state updated: preferred=${profile.preferredChannel.wireName}, " +
-                    "lan=${profile.lanIps}, ipv6=${profile.globalIpv6s}, overlay=${profile.overlayIps}, " +
-                    "wifi=${profile.isWifi}, cellular=${profile.isCellular}"
+                    "usb=${profile.wiredUsbIps}, lan=${profile.lanIps}, ipv6=${profile.globalIpv6s}, " +
+                    "overlay=${profile.overlayIps}, wifi=${profile.isWifi}, cellular=${profile.isCellular}"
             )
         }
         return profile
@@ -133,7 +138,8 @@ object OverlayScanner {
             return ChannelKind.CELLULAR
         }
 
-        val isExplicitMesh = explicitMeshIfacePrefixes.any { lowerIface.startsWith(it) }
+        val isWiredUsb = isWiredUsbInterface(lowerIface)
+        val isExplicitMesh = !isWiredUsb && explicitMeshIfacePrefixes.any { lowerIface.startsWith(it) }
         val isGenericTun = genericTunIfacePrefixes.any { lowerIface.startsWith(it) }
 
         if (addr is Inet4Address) {
@@ -154,7 +160,7 @@ object OverlayScanner {
                 return ChannelKind.OVERLAY
             }
             if (isPrivateIpv4(b0, b1)) {
-                return ChannelKind.LAN
+                return if (isWiredUsbInterface(lowerIface)) ChannelKind.WIRED_USB else ChannelKind.LAN
             }
             return ChannelKind.UNKNOWN
         }
@@ -192,6 +198,12 @@ object OverlayScanner {
         scanned: List<ScannedInterface>,
         context: Context? = null
     ): LocalNetworkProfile {
+        val wiredUsbIps = scanned
+            .filter { it.kind == ChannelKind.WIRED_USB }
+            .sortedBy { primaryIfaceRank(it.interfaceName) }
+            .map { it.ipAddress }
+            .distinct()
+
         val overlayIps = scanned
             .filter { it.kind == ChannelKind.OVERLAY }
             .sortedBy { overlayIfaceRank(it.interfaceName) }
@@ -212,10 +224,11 @@ object OverlayScanner {
 
         // Never let generic proxy VPN (TRANSPORT_VPN + non-mesh tun0) trigger hasOverlay
         val hasOverlay = overlayIps.isNotEmpty()
-        val effectiveWifi = isWifi || lanIps.isNotEmpty()
+        val hasWiredUsb = wiredUsbIps.isNotEmpty()
+        val effectiveWifi = isWifi || lanIps.isNotEmpty() || hasWiredUsb
         val effectiveCellular = isCellular || (!effectiveWifi && scanned.any { it.kind == ChannelKind.CELLULAR })
 
-        // Prioritize Wi-Fi/Ethernet Global IPv6; only include cellular global IPv6 as fallback when not on Wi-Fi
+        // Prioritize Wired/Wi-Fi Global IPv6; only include cellular global IPv6 as fallback when not on Wi-Fi/Wired
         val globalIpv6s = if (wifiAndPrimaryIpv6s.isNotEmpty() || effectiveWifi) {
             wifiAndPrimaryIpv6s
         } else {
@@ -226,6 +239,7 @@ object OverlayScanner {
         }
 
         val preferred = when {
+            hasWiredUsb -> ChannelKind.WIRED_USB
             hasOverlay -> ChannelKind.OVERLAY
             effectiveWifi && lanIps.isNotEmpty() -> ChannelKind.LAN
             globalIpv6s.isNotEmpty() -> ChannelKind.IPV6
@@ -236,6 +250,9 @@ object OverlayScanner {
         val localized = context?.let { LocaleHelper.localizedContext(it) }
         val overlayPrimary = overlayIps.firstOrNull() ?: "tun0"
         val summary = when {
+            hasWiredUsb ->
+                localized?.getString(R.string.net_summary_usb, wiredUsbIps.first())
+                    ?: "USB Wired (${wiredUsbIps.first()})"
             hasOverlay && effectiveWifi ->
                 localized?.getString(R.string.net_summary_wifi_overlay, overlayPrimary)
                     ?: "Wi-Fi + Overlay ($overlayPrimary)"
@@ -259,7 +276,7 @@ object OverlayScanner {
                     ?: "No active LAN or Overlay interface detected"
         }
 
-        val yellowCard = if (effectiveCellular && !hasOverlay) {
+        val yellowCard = if (effectiveCellular && !hasOverlay && !hasWiredUsb) {
             DiagnosticTriplet(
                 localNet = summary,
                 remoteNet = localized?.getString(R.string.net_pending_peer) ?: "Pending remote peer",
@@ -283,8 +300,14 @@ object OverlayScanner {
             interfaces = scanned,
             preferredChannel = preferred,
             summaryLabel = summary,
-            yellowCardWarning = yellowCard
+            yellowCardWarning = yellowCard,
+            wiredUsbIps = wiredUsbIps
         )
+    }
+
+    internal fun isWiredUsbInterface(ifaceName: String): Boolean {
+        val lower = ifaceName.lowercase()
+        return wiredUsbIfacePrefixes.any { lower.startsWith(it) }
     }
 
     internal fun isIgnoredOrCellularInterface(ifaceName: String): Boolean {
@@ -293,11 +316,11 @@ object OverlayScanner {
             cellularIfacePrefixes.any { lower.startsWith(it) }
     }
 
-    private fun primaryIfaceRank(ifaceName: String): Int {
+    internal fun primaryIfaceRank(ifaceName: String): Int {
         val lower = ifaceName.lowercase()
         return when {
-            lower.startsWith("wlan") -> 0
-            lower.startsWith("eth") -> 1
+            wiredUsbIfacePrefixes.any { lower.startsWith(it) } -> 0
+            lower.startsWith("wlan") -> 1
             else -> 2
         }
     }
