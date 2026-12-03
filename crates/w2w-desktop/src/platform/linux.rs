@@ -902,8 +902,10 @@ impl InputInjector for LinuxInputInjector {
             } => {
                 if dx != 0 || dy != 0 {
                     // XTest `detail = 1` selects relative pointer motion (`dx`, `dy`).
+                    let rel_x = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    let rel_y = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                     self.conn
-                        .xtest_fake_input(MOTION_NOTIFY_EVENT, 1, 0, self.root, dx, dy, 0)
+                        .xtest_fake_input(MOTION_NOTIFY_EVENT, 1, 0, self.root, rel_x, rel_y, 0)
                         .map_err(|e| {
                             PlatformError::InputFailed(format!("xtest relative motion failed: {e}"))
                         })?;

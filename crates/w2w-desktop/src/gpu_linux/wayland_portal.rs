@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs;
 use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -464,9 +464,9 @@ impl WaylandScreenCastSession {
         // SAFETY: `resp_msg` is an owned D-Bus message.
         unsafe { (api.msg_unref)(resp_msg) };
         let parsed = parsed?;
-        let node_id = parsed
-            .node_id
-            .ok_or_else(|| "portal Start response returned no PipeWire stream node_id".into())?;
+        let node_id = parsed.node_id.ok_or_else(|| {
+            "portal Start response returned no PipeWire stream node_id".to_string()
+        })?;
         Ok((node_id, parsed.restore_token))
     }
 
@@ -642,21 +642,16 @@ impl WaylandScreenCastSession {
                     match key.as_str() {
                         "session_handle" => out.session_handle = api.read_string(&mut var),
                         "restore_token" => out.restore_token = api.read_string(&mut var),
-                        "streams" => {
-                            if (api.iter_get_arg_type)(&mut var) == DBUS_TYPE_ARRAY {
-                                let mut arr = DBusMessageIterBuf([0u8; 128]);
-                                (api.iter_recurse)(&mut var, &mut arr);
-                                if (api.iter_get_arg_type)(&mut arr) == DBUS_TYPE_STRUCT {
-                                    let mut st = DBusMessageIterBuf([0u8; 128]);
-                                    (api.iter_recurse)(&mut arr, &mut st);
-                                    if (api.iter_get_arg_type)(&mut st) == DBUS_TYPE_UINT32 {
-                                        let mut nid: u32 = 0;
-                                        (api.iter_get_basic)(
-                                            &mut st,
-                                            (&mut nid as *mut u32).cast(),
-                                        );
-                                        out.node_id = Some(nid);
-                                    }
+                        "streams" if (api.iter_get_arg_type)(&mut var) == DBUS_TYPE_ARRAY => {
+                            let mut arr = DBusMessageIterBuf([0u8; 128]);
+                            (api.iter_recurse)(&mut var, &mut arr);
+                            if (api.iter_get_arg_type)(&mut arr) == DBUS_TYPE_STRUCT {
+                                let mut st = DBusMessageIterBuf([0u8; 128]);
+                                (api.iter_recurse)(&mut arr, &mut st);
+                                if (api.iter_get_arg_type)(&mut st) == DBUS_TYPE_UINT32 {
+                                    let mut nid: u32 = 0;
+                                    (api.iter_get_basic)(&mut st, (&mut nid as *mut u32).cast());
+                                    out.node_id = Some(nid);
                                 }
                             }
                         }
