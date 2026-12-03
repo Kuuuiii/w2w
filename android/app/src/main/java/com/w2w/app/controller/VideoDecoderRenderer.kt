@@ -12,6 +12,7 @@ import android.view.Surface
 import com.w2w.app.log.AppLogger
 import com.w2w.app.media.DisplayMode
 import com.w2w.app.media.HardwareCodecCatalog
+import com.w2w.app.media.ViewportTransform
 import com.w2w.app.protocol.MediaFrame
 import com.w2w.app.protocol.VideoCodec
 import com.w2w.app.protocol.W2wProtocol
@@ -20,11 +21,93 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * High-refresh (up to 165/240 Hz) zero-copy hardware H.264 & HEVC decoder + fallback JPEG renderer.
+ * DPB-safe bounded pending video frame queue.
  *
- * - Runs async [MediaCodec.Callback] on a dedicated `HandlerThread("w2w-video-decoder", THREAD_PRIORITY_URGENT_DISPLAY)`.
- * - Zero per-P-frame NAL scans once configured.
- * - Supports clean [shutdown] terminating the `HandlerThread` when the ViewModel clears.
+ * When overflow occurs on a non-keyframe (P-frame), evicts stale queued P-frames, sets
+ * [awaitingRecoveryKeyframe] = `true`, drops incoming P-frames, and requests an IDR keyframe
+ * rather than feeding orphaned P-frames with broken DPB references (which causes artifacts,
+ * decoder resets, and IDR storms on HiSilicon/MediaTek/Qualcomm decoders).
+ */
+internal class VideoFrameDropQueue(
+    private val maxPendingFrames: Int = DEFAULT_MAX_PENDING_FRAMES
+) {
+    data class EnqueueDecision(
+        val shouldDrain: Boolean,
+        val requestKeyframe: Boolean
+    )
+
+    private val queue = ArrayDeque<MediaFrame>(maxPendingFrames + 1)
+
+    @Volatile
+    var awaitingRecoveryKeyframe: Boolean = false
+        private set
+
+    val size: Int get() = queue.size
+
+    fun enqueue(frame: MediaFrame): EnqueueDecision {
+        return if (frame.header.isKeyframe) {
+            if (queue.size >= maxPendingFrames || awaitingRecoveryKeyframe) {
+                queue.clear()
+            }
+            awaitingRecoveryKeyframe = false
+            queue.addLast(frame)
+            EnqueueDecision(shouldDrain = true, requestKeyframe = false)
+        } else if (awaitingRecoveryKeyframe) {
+            EnqueueDecision(shouldDrain = false, requestKeyframe = true)
+        } else if (queue.size >= maxPendingFrames) {
+            val iter = queue.iterator()
+            while (iter.hasNext()) {
+                if (!iter.next().header.isKeyframe) {
+                    iter.remove()
+                }
+            }
+            awaitingRecoveryKeyframe = true
+            EnqueueDecision(shouldDrain = false, requestKeyframe = true)
+        } else {
+            queue.addLast(frame)
+            EnqueueDecision(shouldDrain = true, requestKeyframe = false)
+        }
+    }
+
+    fun peekFirst(): MediaFrame? = queue.firstOrNull()
+
+    fun removeFirstOrNull(): MediaFrame? = if (queue.isNotEmpty()) queue.removeFirst() else null
+
+    fun removeIfFirst(frame: MediaFrame) {
+        if (queue.firstOrNull() === frame) {
+            queue.removeFirst()
+        }
+    }
+
+    fun enterRecoveryMode() {
+        val iter = queue.iterator()
+        while (iter.hasNext()) {
+            if (!iter.next().header.isKeyframe) {
+                iter.remove()
+            }
+        }
+        awaitingRecoveryKeyframe = true
+    }
+
+    fun clear() {
+        queue.clear()
+        awaitingRecoveryKeyframe = false
+    }
+
+    companion object {
+        const val DEFAULT_MAX_PENDING_FRAMES = 6
+    }
+}
+
+/**
+ * High-refresh (up to 165/240 Hz) zero-copy hardware H.264 & HEVC decoder + GLES 2.0
+ * `SurfaceTexture -> EGLSurface` viewport renderer (with automatic direct-SurfaceView
+ * fallback & Canvas JPEG fallback).
+ *
+ * - Runs async [MediaCodec.Callback] and GLES rendering on a single dedicated
+ *   `HandlerThread("w2w-video-decoder", THREAD_PRIORITY_URGENT_DISPLAY)`.
+ * - Includes Kirin/HiSilicon low-latency vendor keys, safe operating rate, 3-tier codec
+ *   configure fallback, and DPB-safe keyframe recovery queueing.
  */
 class VideoDecoderRenderer {
 
@@ -37,6 +120,9 @@ class VideoDecoderRenderer {
     @Volatile
     var onActiveCodecChanged: ((VideoCodec) -> Unit)? = null
 
+    @Volatile
+    var onGlRenderingActiveChanged: ((Boolean) -> Unit)? = null
+
     private val threadLock = Any()
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
@@ -45,7 +131,7 @@ class VideoDecoderRenderer {
     private var isShutDown: Boolean = false
 
     private val queueLock = Any()
-    private val pendingVideoQueue = ArrayDeque<MediaFrame>(MAX_PENDING_FRAMES + 1)
+    private val pendingVideoQueue = VideoFrameDropQueue(MAX_PENDING_FRAMES)
     private var pendingJpegFrame: MediaFrame? = null
     private val lastKeyframeRequestMs = AtomicLong(0L)
 
@@ -53,7 +139,27 @@ class VideoDecoderRenderer {
     private var outputSurface: Surface? = null
 
     @Volatile
+    private var surfaceWidth: Int = 0
+
+    @Volatile
+    private var surfaceHeight: Int = 0
+
+    @Volatile
     private var displayMode: DisplayMode = DisplayMode.FIT
+
+    @Volatile
+    private var viewportZoom: Float = 1f
+
+    @Volatile
+    private var viewportPanX: Float = 0f
+
+    @Volatile
+    private var viewportPanY: Float = 0f
+
+    // Owned exclusively by decoderHandler thread
+    private var glRenderer: GlVideoSurfaceRenderer? = null
+    private var decoderTargetSurface: Surface? = null
+    private var glFallbackForCurrentSurface: Boolean = false
 
     private var activeDecoder: MediaCodec? = null
     private var activeCodecType: Int = 0
@@ -87,15 +193,34 @@ class VideoDecoderRenderer {
     }
 
     fun setDisplayMode(mode: DisplayMode) {
-        if (displayMode == mode) return
+        setViewportTransform(mode, viewportZoom, viewportPanX, viewportPanY)
+    }
+
+    fun setViewportTransform(mode: DisplayMode, zoom: Float, panX: Float, panY: Float) {
+        val clampedZoom = zoom.coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
+        val changed = displayMode != mode ||
+            viewportZoom != clampedZoom ||
+            viewportPanX != panX ||
+            viewportPanY != panY
+        if (!changed) return
+
         displayMode = mode
+        viewportZoom = clampedZoom
+        viewportPanX = panX
+        viewportPanY = panY
+
         val handler = synchronized(threadLock) { decoderHandler } ?: return
         handler.post {
-            activeDecoder?.let { applyScalingMode(it, mode) }
+            val gl = glRenderer
+            if (gl != null && gl.isReady) {
+                gl.updateTransform(mode, clampedZoom, panX, panY)
+            } else {
+                activeDecoder?.let { applyScalingMode(it, mode) }
+            }
         }
     }
 
-    fun attachSurface(surface: Surface?) {
+    fun attachSurface(surface: Surface?, width: Int = 0, height: Int = 0) {
         val handler = ensureDecoderHandler() ?: return
         if (surface == null) {
             val latch = CountDownLatch(1)
@@ -103,7 +228,11 @@ class VideoDecoderRenderer {
                 try {
                     clearQueues()
                     releaseDecoderOnHandler()
+                    releaseGlRendererOnHandler()
                     outputSurface = null
+                    surfaceWidth = 0
+                    surfaceHeight = 0
+                    glFallbackForCurrentSurface = false
                 } finally {
                     latch.countDown()
                 }
@@ -115,12 +244,65 @@ class VideoDecoderRenderer {
         }
 
         handler.post {
-            if (outputSurface === surface) return@post
+            if (outputSurface === surface) {
+                if (width > 0 && height > 0) {
+                    surfaceWidth = width
+                    surfaceHeight = height
+                    glRenderer?.updateSurfaceSize(width, height)
+                }
+                return@post
+            }
             clearQueues()
             releaseDecoderOnHandler()
+            releaseGlRendererOnHandler()
             outputSurface = surface
+            surfaceWidth = width
+            surfaceHeight = height
+            glFallbackForCurrentSurface = false
             hasReceivedKeyframe = false
+            ensureGlRendererOnHandler(surface)
         }
+    }
+
+    private fun ensureGlRendererOnHandler(displaySurface: Surface): Surface {
+        val existingGl = glRenderer
+        if (existingGl != null && existingGl.isReady) {
+            decoderTargetSurface?.takeIf { it.isValid }?.let { return it }
+        }
+        if (glFallbackForCurrentSurface) {
+            return displaySurface
+        }
+        val handler = decoderHandler ?: return displaySurface
+        val gl = GlVideoSurfaceRenderer()
+        val inputSurface = gl.initialize(
+            displaySurface = displaySurface,
+            width = surfaceWidth,
+            height = surfaceHeight,
+            callbackHandler = handler
+        )
+        return if (inputSurface != null && inputSurface.isValid) {
+            glRenderer = gl
+            decoderTargetSurface = inputSurface
+            gl.updateTransform(displayMode, viewportZoom, viewportPanX, viewportPanY)
+            if (lastReportedWidth > 0 && lastReportedHeight > 0) {
+                gl.updateVideoSize(lastReportedWidth, lastReportedHeight)
+            }
+            onGlRenderingActiveChanged?.invoke(true)
+            inputSurface
+        } else {
+            gl.release()
+            glRenderer = null
+            decoderTargetSurface = null
+            glFallbackForCurrentSurface = true
+            onGlRenderingActiveChanged?.invoke(false)
+            displaySurface
+        }
+    }
+
+    private fun releaseGlRendererOnHandler() {
+        decoderTargetSurface = null
+        glRenderer?.release()
+        glRenderer = null
     }
 
     fun renderFrame(frame: MediaFrame) {
@@ -130,37 +312,15 @@ class VideoDecoderRenderer {
 
         when (frame.header.codec) {
             W2wProtocol.CODEC_H264, W2wProtocol.CODEC_HEVC -> {
-                var droppedStale = false
-                synchronized(queueLock) {
-                    if (pendingVideoQueue.size >= MAX_PENDING_FRAMES) {
-                        if (frame.header.isKeyframe) {
-                            pendingVideoQueue.clear()
-                            pendingVideoQueue.addLast(frame)
-                        } else {
-                            val iter = pendingVideoQueue.iterator()
-                            var removedAny = false
-                            while (iter.hasNext()) {
-                                val candidate = iter.next()
-                                if (!candidate.header.isKeyframe) {
-                                    iter.remove()
-                                    removedAny = true
-                                    break
-                                }
-                            }
-                            if (!removedAny && pendingVideoQueue.isNotEmpty()) {
-                                pendingVideoQueue.removeFirst()
-                            }
-                            pendingVideoQueue.addLast(frame)
-                            droppedStale = true
-                        }
-                    } else {
-                        pendingVideoQueue.addLast(frame)
-                    }
+                val decision = synchronized(queueLock) {
+                    pendingVideoQueue.enqueue(frame)
                 }
-                if (droppedStale) {
+                if (decision.requestKeyframe) {
                     notifyKeyframeNeededRateLimited()
                 }
-                handler.post { drainPendingVideoOnHandler() }
+                if (decision.shouldDrain) {
+                    handler.post { drainPendingVideoOnHandler() }
+                }
             }
 
             W2wProtocol.CODEC_JPEG -> {
@@ -175,18 +335,19 @@ class VideoDecoderRenderer {
     }
 
     private fun drainPendingVideoOnHandler() {
-        val surface = outputSurface ?: run {
+        val displaySurface = outputSurface ?: run {
             clearQueues()
             return
         }
-        if (!surface.isValid) {
+        if (!displaySurface.isValid) {
             releaseDecoderOnHandler()
+            releaseGlRendererOnHandler()
             clearQueues()
             return
         }
 
         while (true) {
-            val nextFrame = synchronized(queueLock) { pendingVideoQueue.firstOrNull() } ?: return
+            val nextFrame = synchronized(queueLock) { pendingVideoQueue.peekFirst() } ?: return
             val w = nextFrame.header.width.coerceAtLeast(16)
             val h = nextFrame.header.height.coerceAtLeast(16)
             val codecType = nextFrame.header.codec
@@ -215,15 +376,14 @@ class VideoDecoderRenderer {
             if (needCreate) {
                 if (!isKeyOrConfig) {
                     synchronized(queueLock) {
-                        if (pendingVideoQueue.firstOrNull() === nextFrame) {
-                            pendingVideoQueue.removeFirst()
-                        }
+                        pendingVideoQueue.removeIfFirst(nextFrame)
                     }
                     notifyKeyframeNeededRateLimited()
                     continue
                 }
                 releaseDecoderOnHandler()
-                if (!configureAsyncDecoderOnHandler(surface, codecType, w, h)) {
+                val targetSurface = ensureGlRendererOnHandler(displaySurface)
+                if (!configureAsyncDecoderOnHandler(targetSurface, codecType, w, h)) {
                     synchronized(queueLock) { pendingVideoQueue.clear() }
                     return
                 }
@@ -234,9 +394,7 @@ class VideoDecoderRenderer {
             if (!hasReceivedKeyframe) {
                 if (!isKeyOrConfig) {
                     synchronized(queueLock) {
-                        if (pendingVideoQueue.firstOrNull() === nextFrame) {
-                            pendingVideoQueue.removeFirst()
-                        }
+                        pendingVideoQueue.removeIfFirst(nextFrame)
                     }
                     notifyKeyframeNeededRateLimited()
                     continue
@@ -246,7 +404,7 @@ class VideoDecoderRenderer {
 
             val inIndex = availableInputIndices.removeFirstOrNull() ?: return
             val frameToQueue = synchronized(queueLock) {
-                if (pendingVideoQueue.isNotEmpty()) pendingVideoQueue.removeFirst() else null
+                pendingVideoQueue.removeFirstOrNull()
             }
             if (frameToQueue == null) {
                 availableInputIndices.addFirst(inIndex)
@@ -264,9 +422,10 @@ class VideoDecoderRenderer {
                 if (frameToQueue.payload.size > inBuf.capacity()) {
                     AppLogger.w(
                         "VideoDecoder",
-                        "Frame payload (${frameToQueue.payload.size}B) exceeds decoder input buffer (${inBuf.capacity()}B); dropping"
+                        "Frame payload (${frameToQueue.payload.size}B) exceeds decoder input buffer (${inBuf.capacity()}B); dropping and awaiting IDR"
                     )
                     codec.queueInputBuffer(inIndex, 0, 0, 0L, 0)
+                    synchronized(queueLock) { pendingVideoQueue.enterRecoveryMode() }
                     notifyKeyframeNeededRateLimited()
                     return@runCatching
                 }
@@ -282,6 +441,7 @@ class VideoDecoderRenderer {
             }.onFailure { err ->
                 AppLogger.w("VideoDecoder", "queueInputBuffer failed (${err.message}); resetting decoder")
                 releaseDecoderOnHandler()
+                synchronized(queueLock) { pendingVideoQueue.enterRecoveryMode() }
                 notifyKeyframeNeededRateLimited()
                 return
             }
@@ -310,10 +470,16 @@ class VideoDecoderRenderer {
             AppLogger.e("VideoDecoder", "createDecoder($mimeType) failed", err)
         }.getOrNull() ?: return false
 
+        val codecNameLower = codec.name.lowercase()
+        val isHisi = codecNameLower.contains("hisi")
+
         val codecCaps = runCatching {
             codec.codecInfo.getCapabilitiesForType(mimeType)
         }.getOrNull()
         val videoCaps = codecCaps?.videoCapabilities
+
+        // Safe operating rate clamped to [60..240] (avoids Short.MAX_VALUE rejecting OMX.hisi configure())
+        val safeOperatingRate = computeSafeOperatingRate(videoCaps, width, height)
 
         var adaptiveMaxW = 0
         var adaptiveMaxH = 0
@@ -327,23 +493,37 @@ class VideoDecoderRenderer {
             }
         }
 
-        val lowLatencyFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
+        fun buildLowLatencyFormat(includeAdaptive: Boolean): MediaFormat =
+            MediaFormat.createVideoFormat(mimeType, width, height).apply {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, safeOperatingRate)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (isHisi) {
+                    setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+                    setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1)
+                } else {
+                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.low-latency.enable", 1)
+                }
+                if (includeAdaptive && adaptiveMaxW > 0 && adaptiveMaxH > 0) {
+                    setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveMaxW)
+                    setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveMaxH)
+                }
+            }
+
+        val minimalFallbackFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-            setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-            setInteger("vendor.low-latency.enable", 1)
-            if (adaptiveMaxW > 0 && adaptiveMaxH > 0) {
-                setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveMaxW)
-                setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveMaxH)
-            }
         }
 
-        val fallbackFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
+        val configTiers = buildList {
+            if (adaptiveMaxW > 0 && adaptiveMaxH > 0) {
+                add(Triple("tier0(low-latency+adaptive)", buildLowLatencyFormat(includeAdaptive = true), true))
+            }
+            add(Triple("tier1(low-latency)", buildLowLatencyFormat(includeAdaptive = false), false))
+            add(Triple("tier2(minimal-fallback)", minimalFallbackFormat, false))
         }
 
         val callback = object : MediaCodec.Callback() {
@@ -362,6 +542,7 @@ class VideoDecoderRenderer {
                 if (mc !== activeDecoder) return
                 AppLogger.w("VideoDecoder", "Async MediaCodec error (recoverable=${e.isRecoverable}): ${e.diagnosticInfo}")
                 releaseDecoderOnHandler()
+                synchronized(queueLock) { pendingVideoQueue.enterRecoveryMode() }
                 notifyKeyframeNeededRateLimited()
             }
 
@@ -390,30 +571,32 @@ class VideoDecoderRenderer {
         }
 
         var usedAdaptive = false
-        val configured = runCatching {
-            codec.setCallback(callback, handler)
-            codec.configure(lowLatencyFormat, surface, null, 0)
-            usedAdaptive = adaptiveMaxW > 0 && adaptiveMaxH > 0
-            true
-        }.getOrElse { firstErr ->
-            AppLogger.w("VideoDecoder", "Low-latency/adaptive $mimeType config rejected (${firstErr.message}); retrying fallback format")
-            runCatching { codec.reset() }
-            runCatching {
+        var configuredTierLabel: String? = null
+        for ((label, fmt, wantsAdaptive) in configTiers) {
+            val ok = runCatching {
                 codec.setCallback(callback, handler)
-                codec.configure(fallbackFormat, surface, null, 0)
-                usedAdaptive = false
+                codec.configure(fmt, surface, null, 0)
                 true
-            }.onFailure { fallbackErr ->
-                AppLogger.e("VideoDecoder", "Fallback $mimeType decoder configure failed", fallbackErr)
+            }.onFailure { err ->
+                AppLogger.w("VideoDecoder", "$mimeType (${codec.name}) $label rejected: ${err.message}")
+                runCatching { codec.reset() }
             }.getOrDefault(false)
+            if (ok) {
+                usedAdaptive = wantsAdaptive
+                configuredTierLabel = label
+                break
+            }
         }
 
-        if (!configured) {
+        if (configuredTierLabel == null) {
+            AppLogger.e("VideoDecoder", "All configure tiers failed for $mimeType (${codec.name})")
             runCatching { codec.release() }
             return false
         }
 
-        applyScalingMode(codec, displayMode)
+        if (glRenderer == null) {
+            applyScalingMode(codec, displayMode)
+        }
 
         val started = runCatching {
             codec.start()
@@ -435,11 +618,28 @@ class VideoDecoderRenderer {
         availableInputIndices.clear()
         AppLogger.i(
             "VideoDecoder",
-            "Started async $mimeType decoder (${codec.name}) ${width}x${height}, adaptive=$usedAdaptive (${adaptiveMaxWidth}x${adaptiveMaxHeight})"
+            "Started async $mimeType decoder (${codec.name}) ${width}x${height} via $configuredTierLabel, " +
+                "opRate=$safeOperatingRate, hisi=$isHisi, gl=${glRenderer?.isReady == true}, " +
+                "adaptive=$usedAdaptive (${adaptiveMaxWidth}x${adaptiveMaxHeight})"
         )
         notifyVideoSizeIfChanged(width, height)
         notifyCodecIfChanged(codecType)
         return true
+    }
+
+    private fun computeSafeOperatingRate(
+        videoCaps: MediaCodecInfo.VideoCapabilities?,
+        width: Int,
+        height: Int
+    ): Int {
+        val forSize = runCatching {
+            videoCaps?.getSupportedFrameRatesFor(width, height)?.upper?.toInt()
+        }.getOrNull()
+        val overall = runCatching {
+            videoCaps?.supportedFrameRates?.upper?.toInt()
+        }.getOrNull()
+        val candidate = forSize ?: overall ?: DEFAULT_SAFE_OPERATING_RATE
+        return candidate.coerceIn(60, 240)
     }
 
     private fun applyScalingMode(codec: MediaCodec, mode: DisplayMode) {
@@ -460,6 +660,11 @@ class VideoDecoderRenderer {
         if (!surface.isValid) return
 
         releaseDecoderOnHandler()
+        // Detach EGL window surface before Canvas lockCanvas() draws JPEG fallback frames
+        if (glRenderer != null) {
+            releaseGlRendererOnHandler()
+            onGlRenderingActiveChanged?.invoke(false)
+        }
         notifyCodecIfChanged(W2wProtocol.CODEC_JPEG)
         AnnexBNalAndJpegHelper.renderJpegToSurface(frame, surface, displayMode)?.let { (w, h) ->
             notifyVideoSizeIfChanged(w, h)
@@ -468,6 +673,7 @@ class VideoDecoderRenderer {
 
     private fun notifyVideoSizeIfChanged(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
+        glRenderer?.updateVideoSize(width, height)
         if (width != lastReportedWidth || height != lastReportedHeight) {
             lastReportedWidth = width
             lastReportedHeight = height
@@ -541,11 +747,29 @@ class VideoDecoderRenderer {
     }
 
     /**
-     * Permanently tears down the decoder and quits the background `HandlerThread`.
+     * Permanently tears down the decoder, GLES renderer, and quits the background `HandlerThread`.
      */
     fun shutdown() {
         isShutDown = true
-        release()
+        clearQueues()
+        val handler = synchronized(threadLock) { decoderHandler }
+        if (handler != null) {
+            val latch = CountDownLatch(1)
+            val posted = handler.post {
+                try {
+                    releaseDecoderOnHandler()
+                    releaseGlRendererOnHandler()
+                    lastReportedWidth = 0
+                    lastReportedHeight = 0
+                    lastReportedCodec = 0
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (posted) {
+                runCatching { latch.await(350L, TimeUnit.MILLISECONDS) }
+            }
+        }
         synchronized(threadLock) {
             outputSurface = null
             decoderHandler?.removeCallbacksAndMessages(null)
@@ -556,7 +780,8 @@ class VideoDecoderRenderer {
     }
 
     companion object {
-        private const val MAX_PENDING_FRAMES = 3
+        private const val MAX_PENDING_FRAMES = VideoFrameDropQueue.DEFAULT_MAX_PENDING_FRAMES
+        private const val DEFAULT_SAFE_OPERATING_RATE = 120
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 500L
     }
 }

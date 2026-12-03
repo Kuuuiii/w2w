@@ -453,7 +453,10 @@ object GamingUdpProtocol {
 
     fun computeParityCount(dataShards: Int, isKeyframe: Boolean, lossPermille: Int, fecEnabled: Boolean): Int {
         if (!fecEnabled || dataShards <= 0) return 0
+        if (!isKeyframe && lossPermille <= 0) return 0
         val ratio = when {
+            isKeyframe && lossPermille <= 0 -> 0.10
+            isKeyframe && lossPermille < 20 -> 0.15
             isKeyframe -> 0.25
             lossPermille >= 30 -> 0.25
             lossPermille >= 10 -> 0.15

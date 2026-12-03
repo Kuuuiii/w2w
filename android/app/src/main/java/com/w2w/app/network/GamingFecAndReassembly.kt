@@ -150,16 +150,22 @@ class GamingFrameReassembler {
     private var lastNackFrameSeq: Long = -1L
     private var lastNackCount: Int = 0
 
+    @Volatile
     var lastDeliveredSeq: Long = -1L
         private set
+    @Volatile
     var highestSeenSeq: Long = -1L
         private set
+    @Volatile
     var totalFecRecovered: Int = 0
         private set
+    @Volatile
     var totalDroppedFrames: Int = 0
         private set
+    @Volatile
     var totalShardsReceived: Long = 0L
         private set
+    @Volatile
     var totalShardsMissingOnEvict: Long = 0L
         private set
 

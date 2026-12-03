@@ -149,6 +149,7 @@
     <string name="viewer_rotate_portrait">Portrait</string>
     <string name="viewer_cd_display_mode">Toggle fit or fill</string>
     <string name="viewer_cd_rotate_screen">Switch screen orientation</string>
+    <string name="viewer_cd_reset_zoom">Reset zoom and pan</string>
     <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
     <string name="viewer_stats_pill_full">%1$s · %2$s · %3$d FPS · %4$s</string>
     <string name="viewer_gaming_mode">Gaming</string>
@@ -261,6 +262,10 @@
     <string name="viewer_audio_on">Audio ON</string>
     <string name="viewer_audio_muted">Muted</string>
     <string name="viewer_cd_audio_toggle">Toggle remote audio playback</string>
+    <string name="viewer_cd_open_menu">Open viewer menu</string>
+    <string name="viewer_cd_hide_hud">Hide top bar</string>
+    <string name="viewer_cd_close_toolbar">Close quick toolbar</string>
+    <string name="viewer_pill_hint">Tap the side button for menu &amp; disconnect</string>
     <string name="host_audio_title">System Audio Streaming</string>
     <string name="host_audio_desc_ready">Capture internal media &amp; game audio alongside video (Android 10+).</string>
     <string name="host_audio_desc_need_perm">Requires audio capture permission so Android allows internal playback capture. Video works without it.</string>

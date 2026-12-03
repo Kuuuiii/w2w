@@ -30,7 +30,9 @@ data class ActiveContentRect(
 }
 
 /**
- * Computed geometry of the remote video frame inside the local viewer container.
+ * Computed geometry of the remote video frame inside the local viewer container,
+ * including optional pinch-zoom (`1.0x..4.0x`) and pan offset (supported in zoomed FIT
+ * and both zoomed/unzoomed FILL modes whenever content exceeds the container bounds).
  */
 data class ViewportRect(
     val containerWidth: Float,
@@ -42,10 +44,17 @@ data class ViewportRect(
     val contentTop: Float,
     val contentWidth: Float,
     val contentHeight: Float,
-    val activeContentRect: ActiveContentRect = ActiveContentRect()
+    val activeContentRect: ActiveContentRect = ActiveContentRect(),
+    val zoom: Float = 1f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val maxPanX: Float = 0f,
+    val maxPanY: Float = 0f
 ) {
     val contentRight: Float get() = contentLeft + contentWidth
     val contentBottom: Float get() = contentTop + contentHeight
+    val canPan: Boolean get() = maxPanX > 0.5f || maxPanY > 0.5f
+    val isZoomed: Boolean get() = zoom > 1.001f
 }
 
 /**
@@ -64,10 +73,59 @@ data class JpegDrawRects(
 
 /**
  * Pure, framework-independent viewport mapping between local screen pixels and remote normalized
- * coordinates (`0.0..1.0`), supporting [DisplayMode.FIT], [DisplayMode.FILL], black-bar hit testing,
- * active-drag clamping, and optional host `DisplayInfo` active-content sub-rectangles.
+ * coordinates (`0.0..1.0`), supporting [DisplayMode.FIT], [DisplayMode.FILL], pinch-zoom (`1x..4x`),
+ * bounded panning, black-bar hit testing, active-drag clamping, and optional host `DisplayInfo`
+ * active-content sub-rectangles.
  */
 object ViewportTransform {
+
+    const val MIN_ZOOM: Float = 1f
+    const val MAX_ZOOM: Float = 4f
+
+    fun clampedPan(
+        panX: Float,
+        panY: Float,
+        maxPanX: Float,
+        maxPanY: Float
+    ): Pair<Float, Float> {
+        val mx = maxPanX.coerceAtLeast(0f)
+        val my = maxPanY.coerceAtLeast(0f)
+        return panX.coerceIn(-mx, mx) to panY.coerceIn(-my, my)
+    }
+
+    /**
+     * Computes updated `(zoom, panX, panY)` when pinching/panning around focal point `(focalX, focalY)`
+     * with midpoint translation `(dMidX, dMidY)`, keeping the video pixel under the fingers stationary.
+     */
+    fun computePinchPan(
+        current: ViewportRect,
+        targetZoom: Float,
+        focalX: Float,
+        focalY: Float,
+        dMidX: Float,
+        dMidY: Float
+    ): Triple<Float, Float, Float> {
+        val nextZoom = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        val scaleFactor = nextZoom / current.zoom.coerceAtLeast(MIN_ZOOM)
+        val halfW = current.containerWidth * 0.5f
+        val halfH = current.containerHeight * 0.5f
+
+        val rawPanX = current.panX * scaleFactor + (focalX - halfW) * (1f - scaleFactor) + dMidX
+        val rawPanY = current.panY * scaleFactor + (focalY - halfH) * (1f - scaleFactor) + dMidY
+
+        val nextVp = compute(
+            containerWidth = current.containerWidth,
+            containerHeight = current.containerHeight,
+            videoWidth = current.videoWidth,
+            videoHeight = current.videoHeight,
+            mode = current.displayMode,
+            activeRect = current.activeContentRect,
+            zoom = nextZoom,
+            panX = rawPanX,
+            panY = rawPanY
+        )
+        return Triple(nextVp.zoom, nextVp.panX, nextVp.panY)
+    }
 
     fun compute(
         containerWidth: Float,
@@ -75,24 +133,32 @@ object ViewportTransform {
         videoWidth: Float,
         videoHeight: Float,
         mode: DisplayMode,
-        activeRect: ActiveContentRect = ActiveContentRect()
+        activeRect: ActiveContentRect = ActiveContentRect(),
+        zoom: Float = 1f,
+        panX: Float = 0f,
+        panY: Float = 0f
     ): ViewportRect {
         val cw = containerWidth.coerceAtLeast(1f)
         val ch = containerHeight.coerceAtLeast(1f)
         val vw = if (videoWidth > 0f) videoWidth else cw
         val vh = if (videoHeight > 0f) videoHeight else ch
+        val clampedZoom = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
 
         val scaleX = cw / vw
         val scaleY = ch / vh
-        val scale = when (mode) {
+        val baseScale = when (mode) {
             DisplayMode.FIT -> minOf(scaleX, scaleY)
             DisplayMode.FILL -> maxOf(scaleX, scaleY)
         }
 
-        val contentW = (vw * scale).coerceAtLeast(1f)
-        val contentH = (vh * scale).coerceAtLeast(1f)
-        val contentLeft = (cw - contentW) * 0.5f
-        val contentTop = (ch - contentH) * 0.5f
+        val contentW = (vw * baseScale * clampedZoom).coerceAtLeast(1f)
+        val contentH = (vh * baseScale * clampedZoom).coerceAtLeast(1f)
+        val maxPanX = ((contentW - cw) * 0.5f).coerceAtLeast(0f)
+        val maxPanY = ((contentH - ch) * 0.5f).coerceAtLeast(0f)
+        val (clampedX, clampedY) = clampedPan(panX, panY, maxPanX, maxPanY)
+
+        val contentLeft = (cw - contentW) * 0.5f + clampedX
+        val contentTop = (ch - contentH) * 0.5f + clampedY
 
         val sanitizedActive = sanitizeActiveRect(activeRect)
         return ViewportRect(
@@ -105,7 +171,12 @@ object ViewportTransform {
             contentTop = contentTop,
             contentWidth = contentW,
             contentHeight = contentH,
-            activeContentRect = sanitizedActive
+            activeContentRect = sanitizedActive,
+            zoom = clampedZoom,
+            panX = clampedX,
+            panY = clampedY,
+            maxPanX = maxPanX,
+            maxPanY = maxPanY
         )
     }
 
@@ -113,13 +184,15 @@ object ViewportTransform {
         viewport: ViewportRect,
         xPx: Float,
         yPx: Float,
-        isDragActive: Boolean
+        isDragActive: Boolean,
+        edgeSnapPx: Float = 0f
     ): Pair<Float, Float>? {
+        val snap = edgeSnapPx.coerceAtLeast(0f)
         if (!isDragActive && viewport.displayMode == DisplayMode.FIT) {
-            if (xPx < viewport.contentLeft ||
-                xPx > viewport.contentRight ||
-                yPx < viewport.contentTop ||
-                yPx > viewport.contentBottom
+            if (xPx < viewport.contentLeft - snap ||
+                xPx > viewport.contentRight + snap ||
+                yPx < viewport.contentTop - snap ||
+                yPx > viewport.contentBottom + snap
             ) {
                 return null
             }
@@ -130,7 +203,13 @@ object ViewportTransform {
 
         val ar = viewport.activeContentRect
         if (!isDragActive && !ar.isFullFrame) {
-            if (frameX < ar.left || frameX > ar.right || frameY < ar.top || frameY > ar.bottom) {
+            val snapNormX = snap / viewport.contentWidth.coerceAtLeast(1f)
+            val snapNormY = snap / viewport.contentHeight.coerceAtLeast(1f)
+            if (frameX < ar.left - snapNormX ||
+                frameX > ar.right + snapNormX ||
+                frameY < ar.top - snapNormY ||
+                frameY > ar.bottom + snapNormY
+            ) {
                 return null
             }
         }

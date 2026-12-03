@@ -154,9 +154,10 @@ class ScreenCaptureService : Service() {
         val started = videoEncoder.start(
             projection = projection,
             spec = spec,
-            preferredCodec = desiredCodec,
+            preferredCodec = effectivePreferredCodec(),
             requestedBitrateBps = desiredBitrateBps,
             gamingMode = gamingModeEnabled,
+            peerMaxLongEdge = peerMaxLongEdge(),
             callbackHandler = ctrlHandler
         )
         if (!started) {
@@ -210,9 +211,10 @@ class ScreenCaptureService : Service() {
                 spec = queryLiveDisplaySpec(),
                 overrideRawW = overrideRawW,
                 overrideRawH = overrideRawH,
-                preferredCodec = desiredCodec,
+                preferredCodec = effectivePreferredCodec(),
                 requestedBitrateBps = desiredBitrateBps,
                 gamingMode = gamingModeEnabled,
+                peerMaxLongEdge = peerMaxLongEdge(),
                 force = force
             )
         }
@@ -242,8 +244,8 @@ class ScreenCaptureService : Service() {
     fun applyConfigUpdate() {
         if (!videoEncoder.isRunning) return
         val spec = queryLiveDisplaySpec()
-        val targetCodec = HostEncoderFactory.resolveEffectiveCodec(desiredCodec)
-        if (videoEncoder.needsReconfigure(targetCodec, spec.targetFps)) {
+        val targetCodec = HostEncoderFactory.resolveEffectiveCodec(effectivePreferredCodec())
+        if (videoEncoder.needsReconfigure(targetCodec, spec.targetFps, gamingModeEnabled, peerMaxLongEdge())) {
             scheduleDebouncedReconfigure(overrideRawW = null, overrideRawH = null, force = true)
         } else if (desiredBitrateBps > 0) {
             videoEncoder.setDynamicBitrateBps(desiredBitrateBps)
@@ -322,7 +324,21 @@ class ScreenCaptureService : Service() {
         private var peerMaxRefreshHz: Int = 0
 
         @Volatile
+        private var peerMaxWidth: Int = 0
+
+        @Volatile
+        private var peerMaxHeight: Int = 0
+
+        @Volatile
+        private var peerSupportsHevc: Boolean = true
+
+        @Volatile
         private var audioCaptureEnabled: Boolean = true
+
+        private fun peerMaxLongEdge(): Int = maxOf(peerMaxWidth, peerMaxHeight)
+
+        private fun effectivePreferredCodec(): VideoCodec =
+            if (desiredCodec == VideoCodec.HEVC && !peerSupportsHevc) VideoCodec.H264 else desiredCodec
 
         fun resetSessionTuning() {
             gamingModeEnabled = false
@@ -330,6 +346,9 @@ class ScreenCaptureService : Service() {
             desiredTargetFps = 0
             desiredBitrateBps = 0
             peerMaxRefreshHz = 0
+            peerMaxWidth = 0
+            peerMaxHeight = 0
+            peerSupportsHevc = true
         }
 
         fun setAudioCaptureEnabled(enabled: Boolean) {
@@ -342,6 +361,26 @@ class ScreenCaptureService : Service() {
                 peerMaxRefreshHz = maxHz
                 activeInstance?.applyConfigUpdate()
             }
+        }
+
+        fun updatePeerDisplayCapabilities(
+            maxWidth: Int,
+            maxHeight: Int,
+            maxRefreshHz: Int,
+            supportsHevc: Boolean
+        ) {
+            if (maxWidth > 0 && maxHeight > 0) {
+                peerMaxWidth = maxWidth
+                peerMaxHeight = maxHeight
+            }
+            if (maxRefreshHz in 30..360) {
+                peerMaxRefreshHz = maxRefreshHz
+            }
+            peerSupportsHevc = supportsHevc
+            if (!supportsHevc && desiredCodec == VideoCodec.HEVC) {
+                desiredCodec = VideoCodec.H264
+            }
+            activeInstance?.applyConfigUpdate()
         }
 
         fun updateGamingConfig(

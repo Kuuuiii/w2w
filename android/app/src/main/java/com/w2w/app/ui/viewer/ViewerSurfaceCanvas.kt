@@ -80,7 +80,12 @@ fun ViewerSurfaceCanvas(
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         requestSurfaceMaxRefresh(holder.surface, maxDisplayRefreshHz)
-                        controllerManager.attachSurface(holder.surface)
+                        val frame = holder.surfaceFrame
+                        controllerManager.attachSurface(
+                            surface = holder.surface,
+                            width = frame?.width() ?: width,
+                            height = frame?.height() ?: height
+                        )
                     }
 
                     override fun surfaceChanged(
@@ -90,7 +95,11 @@ fun ViewerSurfaceCanvas(
                         height: Int
                     ) {
                         requestSurfaceMaxRefresh(holder.surface, maxDisplayRefreshHz)
-                        controllerManager.attachSurface(holder.surface)
+                        controllerManager.attachSurface(
+                            surface = holder.surface,
+                            width = width,
+                            height = height
+                        )
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {

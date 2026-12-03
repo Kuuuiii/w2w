@@ -66,6 +66,7 @@ data class ControllerSessionSnapshot(
     val activeCodec: VideoCodec = VideoCodec.H264,
     val audioEnabled: Boolean = true,
     val pointerCaptured: Boolean = false,
+    val glRenderingActive: Boolean = true,
     val displayInfo: ControlMessage.DisplayInfo? = null,
     val peerDisplayCapabilities: ControlMessage.DisplayCapabilities? = null,
     val statusText: String = "",
@@ -106,6 +107,9 @@ class ControllerSessionManager(
     @Volatile
     private var effectiveCaps: Int = 0
 
+    @Volatile
+    private var decoderConfirmedVideoSize: Boolean = false
+
     private val inputDispatcher = ControllerInputDispatcher(
         scope = scope,
         sessionProvider = { activeSession },
@@ -118,9 +122,12 @@ class ControllerSessionManager(
 
     init {
         renderer.onVideoSizeChanged = { width, height ->
-            val current = _snapshot.value
-            if (width > 0 && height > 0 && (current.videoWidth != width || current.videoHeight != height)) {
-                _snapshot.value = current.copy(videoWidth = width, videoHeight = height)
+            if (width > 0 && height > 0) {
+                decoderConfirmedVideoSize = true
+                val current = _snapshot.value
+                if (current.videoWidth != width || current.videoHeight != height) {
+                    _snapshot.value = current.copy(videoWidth = width, videoHeight = height)
+                }
             }
         }
         renderer.onActiveCodecChanged = { codec ->
@@ -131,6 +138,12 @@ class ControllerSessionManager(
         }
         renderer.onKeyframeNeeded = {
             requestKeyframeIfNegotiated()
+        }
+        renderer.onGlRenderingActiveChanged = { active ->
+            val current = _snapshot.value
+            if (current.glRenderingActive != active) {
+                _snapshot.value = current.copy(glRenderingActive = active)
+            }
         }
         inputDispatcher.start()
     }
@@ -155,6 +168,10 @@ class ControllerSessionManager(
 
     fun setDisplayMode(mode: DisplayMode) {
         renderer.setDisplayMode(mode)
+    }
+
+    fun setViewportTransform(mode: DisplayMode, zoom: Float, panX: Float, panY: Float) {
+        renderer.setViewportTransform(mode, zoom, panX, panY)
     }
 
     fun setPointerCaptured(captured: Boolean) {
@@ -187,10 +204,11 @@ class ControllerSessionManager(
         setAudioEnabled(!_snapshot.value.audioEnabled)
     }
 
-    fun attachSurface(surface: Surface?) {
+    fun attachSurface(surface: Surface?, width: Int = 0, height: Int = 0) {
+        val isNewSurface = currentSurface !== surface
         currentSurface = surface
-        renderer.attachSurface(surface)
-        if (surface != null && _snapshot.value.state == ControllerConnState.CONNECTED) {
+        renderer.attachSurface(surface, width, height)
+        if (isNewSurface && surface != null && _snapshot.value.state == ControllerConnState.CONNECTED) {
             requestKeyframeIfNegotiated(force = true)
         }
     }
@@ -213,11 +231,14 @@ class ControllerSessionManager(
         val nextEnabled = !current.gamingModeEnabled
         val localCaps = DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(appContext)
         val peerCaps = current.peerDisplayCapabilities
+        val preferH264OnLegacyHisi = HardwareCodecCatalog.shouldPreferH264OnLegacyHisilicon()
         val hevcSupportedBoth = HardwareCodecCatalog.isHardwareHevcDecodeSupported() &&
             ((effectiveCaps and W2wProtocol.CAP_CODEC_HEVC) != 0) &&
             (peerCaps == null || peerCaps.supportsHevc)
         val preferredCodec = if (nextEnabled && hevcSupportedBoth) {
             VideoCodec.HEVC
+        } else if (!nextEnabled && preferH264OnLegacyHisi) {
+            VideoCodec.H264
         } else if (hevcSupportedBoth && current.activeCodec == VideoCodec.HEVC) {
             VideoCodec.HEVC
         } else {
@@ -448,7 +469,9 @@ class ControllerSessionManager(
                     }
 
                     if ((negotiated and W2wProtocol.CAP_UDP_MEDIA) != 0) {
+                        val preferH264OnLegacyHisi = HardwareCodecCatalog.shouldPreferH264OnLegacyHisilicon()
                         val preferHevc = HardwareCodecCatalog.isHardwareHevcDecodeSupported() &&
+                            !preferH264OnLegacyHisi &&
                             ((negotiated and W2wProtocol.CAP_CODEC_HEVC) != 0)
                         initiateGamingChannelOffer(
                             gamingMode = false,
@@ -492,10 +515,15 @@ class ControllerSessionManager(
 
             is ControlMessage.DisplayInfo -> {
                 val current = _snapshot.value
+                // Decoder-reported cropped output size is the authoritative video geometry;
+                // DisplayInfo only pre-fills dimensions before the first decoded frame arrives.
+                val usePreFill = !decoderConfirmedVideoSize &&
+                    (current.videoWidth == 0 || current.videoHeight == 0) &&
+                    message.width > 0 && message.height > 0
                 _snapshot.value = current.copy(
                     displayInfo = message,
-                    videoWidth = if (message.width > 0) message.width else current.videoWidth,
-                    videoHeight = if (message.height > 0) message.height else current.videoHeight
+                    videoWidth = if (usePreFill) message.width else current.videoWidth,
+                    videoHeight = if (usePreFill) message.height else current.videoHeight
                 )
             }
 
@@ -562,13 +590,15 @@ class ControllerSessionManager(
         val session = activeSession ?: return
         val localCaps = DisplayCapabilitiesProvider.queryLocalDisplayCapabilities(appContext)
         closeUdpTransport()
+        val allowHevc = HardwareCodecCatalog.isHardwareHevcDecodeSupported() &&
+            (offer.gamingMode || !HardwareCodecCatalog.shouldPreferH264OnLegacyHisilicon())
         val res = GamingChannelNegotiator.acceptOffer(
             isHost = false,
             peerHost = session.remoteInetAddress,
             offer = offer,
             sasCode = _snapshot.value.sasCode,
             localMaxRefreshHz = localCaps.maxRefreshHz,
-            supportsHevc = HardwareCodecCatalog.isHardwareHevcDecodeSupported(),
+            supportsHevc = allowHevc,
             fecEnabled = offer.gamingMode || ((effectiveCaps and W2wProtocol.CAP_FEC) != 0)
         )
         if (res == null) {
@@ -576,15 +606,24 @@ class ControllerSessionManager(
             return
         }
         activeUdp = res.transport
-        inputDispatcher.enqueueControl(res.acceptMessage)
-        startUdpLoopsAndProbe(res.transport, res.selectedCodec)
+        startUdpLoopsAndProbe(
+            udp = res.transport,
+            selectedCodec = res.selectedCodec,
+            beforeProbe = { session.sendControl(res.acceptMessage) }
+        )
     }
 
-    private fun startUdpLoopsAndProbe(udp: GamingUdpTransport, selectedCodec: VideoCodec) {
+    private fun startUdpLoopsAndProbe(
+        udp: GamingUdpTransport,
+        selectedCodec: VideoCodec,
+        beforeProbe: (suspend () -> Boolean)? = null
+    ) {
         udpProbeJob?.cancel()
         udpProbeJob = GamingChannelNegotiator.startAndProbe(
             scope = scope,
             udp = udp,
+            timeoutMs = GamingChannelNegotiator.DEFAULT_PROBE_TIMEOUT_MS,
+            beforeProbe = beforeProbe,
             onMediaFrame = { frame ->
                 renderer.renderFrame(frame)
                 updateFpsAndResolution(frame.header.width, frame.header.height)
@@ -604,7 +643,10 @@ class ControllerSessionManager(
                         )
                         requestKeyframeIfNegotiated(force = true)
                     } else {
-                        AppLogger.w("Controller", "Gaming UDP probe failed (250ms); falling back to TCP DirectStream")
+                        AppLogger.w(
+                            "Controller",
+                            "Gaming UDP probe failed (${GamingChannelNegotiator.DEFAULT_PROBE_TIMEOUT_MS}ms); falling back to TCP DirectStream"
+                        )
                         closeUdpTransport()
                     }
                 }
@@ -631,14 +673,16 @@ class ControllerSessionManager(
             frameCountWindow = 0
             windowStartMs = now
             val current = _snapshot.value
-            val effectiveW = if (current.videoWidth > 0) current.videoWidth else width
-            val effectiveH = if (current.videoHeight > 0) current.videoHeight else height
+            val useFallback = !decoderConfirmedVideoSize &&
+                (current.videoWidth == 0 || current.videoHeight == 0) &&
+                width > 0 && height > 0
             _snapshot.value = current.copy(
                 fps = fps,
-                videoWidth = if (width > 0) width else effectiveW,
-                videoHeight = if (height > 0) height else effectiveH
+                videoWidth = if (useFallback) width else current.videoWidth,
+                videoHeight = if (useFallback) height else current.videoHeight
             )
-        } else if (width > 0 && height > 0 &&
+        } else if (!decoderConfirmedVideoSize &&
+            width > 0 && height > 0 &&
             (_snapshot.value.videoWidth == 0 || _snapshot.value.videoHeight == 0)
         ) {
             _snapshot.value = _snapshot.value.copy(videoWidth = width, videoHeight = height)
@@ -781,12 +825,15 @@ class ControllerSessionManager(
             }
         }
         renderer.release()
+        decoderConfirmedVideoSize = false
         if (reason != "reconnect") {
             _snapshot.value = _snapshot.value.copy(
                 state = ControllerConnState.DISCONNECTED,
                 statusText = s(R.string.ctrl_status_disconnected),
                 rttMs = -1L,
                 fps = 0,
+                videoWidth = 0,
+                videoHeight = 0,
                 effectiveCaps = 0,
                 gamingModeEnabled = false,
                 udpActive = false,

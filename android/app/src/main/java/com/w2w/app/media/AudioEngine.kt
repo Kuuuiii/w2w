@@ -17,6 +17,8 @@ import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.AudioCodec
 import com.w2w.app.protocol.AudioFrame
 import com.w2w.app.protocol.AudioFrameHeader
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -190,18 +192,82 @@ class HostAudioCapture {
     }
 }
 
+internal enum class AudioWatermarkAction {
+    WRITE,
+    DROP_FRAME,
+    FLUSH_AND_WRITE
+}
+
+/**
+ * Tracks `AudioTrack` total written PCM frames against 32-bit unsigned `playbackHeadPosition`
+ * (with wrap-around handling) to keep end-to-end playback queueing bounded to ~20–40 ms.
+ */
+internal class AudioWatermarkTracker(
+    private val dropThresholdMs: Long = 60L,
+    private val flushThresholdMs: Long = 120L
+) {
+    var totalFramesWritten: Long = 0L
+        private set
+    private var lastRawHead32: Long = 0L
+    private var headWrapCount: Long = 0L
+
+    fun reset() {
+        totalFramesWritten = 0L
+        lastRawHead32 = 0L
+        headWrapCount = 0L
+    }
+
+    fun recordFramesWritten(frames: Long) {
+        if (frames > 0L) {
+            totalFramesWritten += frames
+        }
+    }
+
+    fun computeQueuedMs(rawPlaybackHeadPosition: Int, sampleRateHz: Int): Long {
+        if (sampleRateHz <= 0) return 0L
+        val rawHead = rawPlaybackHeadPosition.toLong() and 0xFFFFFFFFL
+        if (rawHead < lastRawHead32 && (lastRawHead32 - rawHead) > 0x80000000L) {
+            headWrapCount++
+        }
+        lastRawHead32 = rawHead
+        val totalFramesPlayed = (headWrapCount shl 32) + rawHead
+        val queuedFrames = (totalFramesWritten - totalFramesPlayed).coerceAtLeast(0L)
+        return (queuedFrames * 1000L) / sampleRateHz.toLong()
+    }
+
+    fun evaluate(rawPlaybackHeadPosition: Int, sampleRateHz: Int): AudioWatermarkAction {
+        val queuedMs = computeQueuedMs(rawPlaybackHeadPosition, sampleRateHz)
+        return when {
+            queuedMs > flushThresholdMs -> AudioWatermarkAction.FLUSH_AND_WRITE
+            queuedMs > dropThresholdMs -> AudioWatermarkAction.DROP_FRAME
+            else -> AudioWatermarkAction.WRITE
+        }
+    }
+}
+
 /**
  * Controller-side low-latency real-time audio playback engine (API 26+).
  *
- * Uses `AudioTrack.PERFORMANCE_MODE_LOW_LATENCY` with a ~30 ms jitter buffer and pre-allocated
- * PCM decode scratch buffer to decode incoming `ADPCM` or `PCM16` [AudioFrame]s with zero steady-state GC.
+ * - Decouples network RX from `AudioTrack.write` via a bounded 4-frame queue (drop-oldest on burst)
+ *   and a dedicated `THREAD_PRIORITY_URGENT_AUDIO` playback thread so TCP/UDP read loops never stall.
+ * - Continuously tracks `totalFramesWritten` vs 32-bit `AudioTrack.playbackHeadPosition` to drop
+ *   stale frames above 60 ms and flush above 120 ms, clamping audio latency to ~20–40 ms.
  */
 class ControllerAudioPlayer {
-    private val lock = Any()
+    private val trackLock = Any()
+    private val lifecycleLock = Any()
+    private val frameQueue = ArrayBlockingQueue<AudioFrame>(MAX_QUEUED_FRAMES)
+    private val watermark = AudioWatermarkTracker(
+        dropThresholdMs = DROP_WATERMARK_MS,
+        flushThresholdMs = FLUSH_WATERMARK_MS
+    )
+
+    private val running = AtomicBoolean(false)
 
     @Volatile
     private var muted: Boolean = false
 
+    private var playThread: Thread? = null
     private var audioTrack: AudioTrack? = null
     private var configuredSampleRate: Int = 0
     private var configuredChannels: Int = 0
@@ -212,10 +278,14 @@ class ControllerAudioPlayer {
 
     fun setMuted(mute: Boolean) {
         muted = mute
-        synchronized(lock) {
+        if (mute) {
+            frameQueue.clear()
+        }
+        synchronized(trackLock) {
             val track = audioTrack ?: return
             if (mute) {
                 runCatching { track.pause(); track.flush() }
+                watermark.reset()
             } else {
                 runCatching { track.play() }
             }
@@ -225,15 +295,73 @@ class ControllerAudioPlayer {
     fun playFrame(frame: AudioFrame) {
         if (muted) return
         val hdr = frame.header
+        if (hdr.channels !in 1..2 || hdr.sampleRateHz !in 8_000..96_000 || hdr.samplesPerChannel <= 0) {
+            return
+        }
+        ensurePlaybackThreadRunning()
+        // Non-blocking enqueue: drop oldest buffered frame if burst arrives so RX thread never blocks
+        if (!frameQueue.offer(frame)) {
+            frameQueue.poll()
+            frameQueue.offer(frame)
+        }
+    }
+
+    private fun ensurePlaybackThreadRunning() {
+        if (running.get() && playThread?.isAlive == true) return
+        synchronized(lifecycleLock) {
+            if (running.get() && playThread?.isAlive == true) return
+            running.set(true)
+            playThread = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                playbackLoop()
+            }, "w2w-audio-player").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun playbackLoop() {
+        while (running.get()) {
+            val frame = try {
+                frameQueue.poll(50L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                if (!running.get()) break
+                continue
+            } ?: continue
+
+            if (muted) {
+                frameQueue.clear()
+                continue
+            }
+            renderFrameOnPlaybackThread(frame)
+        }
+    }
+
+    private fun renderFrameOnPlaybackThread(frame: AudioFrame) {
+        val hdr = frame.header
         val channels = hdr.channels
         val sampleRate = hdr.sampleRateHz
         val samplesPerChannel = hdr.samplesPerChannel
-        if (channels !in 1..2 || sampleRate !in 8_000..96_000 || samplesPerChannel <= 0) return
-
         val totalSamples = samplesPerChannel * channels
-        synchronized(lock) {
-            if (muted) return
+
+        synchronized(trackLock) {
+            if (muted || !running.get()) return
             val track = ensureTrackLocked(sampleRate, channels) ?: return
+
+            when (watermark.evaluate(track.playbackHeadPosition, sampleRate)) {
+                AudioWatermarkAction.DROP_FRAME -> return
+                AudioWatermarkAction.FLUSH_AND_WRITE -> {
+                    runCatching {
+                        track.pause()
+                        track.flush()
+                        track.play()
+                    }
+                    watermark.reset()
+                }
+                AudioWatermarkAction.WRITE -> Unit
+            }
+
             if (pcmScratch.size < totalSamples) {
                 pcmScratch = ShortArray(maxOf(totalSamples, pcmScratch.size * 2))
             }
@@ -264,10 +392,42 @@ class ControllerAudioPlayer {
                 else -> 0
             }
 
-            if (decodedSamples > 0) {
-                runCatching {
-                    track.write(pcmScratch, 0, decodedSamples, AudioTrack.WRITE_NON_BLOCKING)
+            // Keep sample count aligned to channel frame boundaries
+            val alignedSamples = (decodedSamples / channels) * channels
+            if (alignedSamples > 0) {
+                writePcmLocked(track, pcmScratch, alignedSamples, channels)
+            }
+        }
+    }
+
+    private fun writePcmLocked(track: AudioTrack, pcm: ShortArray, sampleCount: Int, channels: Int) {
+        var offset = 0
+        var retries = 0
+        while (offset < sampleCount && running.get() && !muted) {
+            val remaining = sampleCount - offset
+            val written = runCatching {
+                track.write(pcm, offset, remaining, AudioTrack.WRITE_NON_BLOCKING)
+            }.getOrElse { -1 }
+
+            if (written > 0) {
+                offset += written
+                val framesWritten = written / channels
+                watermark.recordFramesWritten(framesWritten.toLong())
+            } else if (written == 0) {
+                if (retries >= MAX_PARTIAL_WRITE_RETRIES) {
+                    break
                 }
+                retries++
+                try {
+                    Thread.sleep(2L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            } else {
+                // Dead audio server or invalid state: release so next frame recreates cleanly
+                AppLogger.w("AudioPlayer", "AudioTrack.write error ($written); resetting track")
+                releaseTrackLocked()
+                break
             }
         }
     }
@@ -323,6 +483,7 @@ class ControllerAudioPlayer {
             return null
         }
 
+        watermark.reset()
         runCatching { track.play() }
         audioTrack = track
         configuredSampleRate = sampleRateHz
@@ -332,7 +493,18 @@ class ControllerAudioPlayer {
     }
 
     fun stop() {
-        synchronized(lock) {
+        val threadToJoin: Thread?
+        synchronized(lifecycleLock) {
+            running.set(false)
+            threadToJoin = playThread
+            playThread = null
+        }
+        frameQueue.clear()
+        threadToJoin?.interrupt()
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            runCatching { threadToJoin.join(250L) }
+        }
+        synchronized(trackLock) {
             releaseTrackLocked()
         }
     }
@@ -346,11 +518,19 @@ class ControllerAudioPlayer {
         audioTrack = null
         configuredSampleRate = 0
         configuredChannels = 0
+        watermark.reset()
         if (track != null) {
             runCatching { track.pause() }
             runCatching { track.flush() }
             runCatching { track.stop() }
             runCatching { track.release() }
         }
+    }
+
+    companion object {
+        private const val MAX_QUEUED_FRAMES = 4
+        private const val DROP_WATERMARK_MS = 60L
+        private const val FLUSH_WATERMARK_MS = 120L
+        private const val MAX_PARTIAL_WRITE_RETRIES = 2
     }
 }

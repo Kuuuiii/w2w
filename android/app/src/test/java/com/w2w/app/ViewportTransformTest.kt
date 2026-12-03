@@ -4,6 +4,7 @@ import com.w2w.app.media.ActiveContentRect
 import com.w2w.app.media.DisplayMode
 import com.w2w.app.media.ViewportTransform
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -174,5 +175,182 @@ class ViewportTransformTest {
         assertEquals(1080, fillRects.dstRight)
         assertEquals(2400, fillRects.dstBottom)
         assertTrue(fillRects.srcLeft > 0 && fillRects.srcRight < 1920)
+    }
+
+    @Test
+    fun edgeSnapClampsNearBlackBarTapsAndIgnoresDeepBlackBarTaps() {
+        // Landscape 20:9 phone (2400x1080) viewing 16:9 Windows (1920x1080) in FIT mode:
+        // video spans x = 240..2160, y = 0..1080.
+        val vp = ViewportTransform.compute(
+            containerWidth = 2400f,
+            containerHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+            mode = DisplayMode.FIT
+        )
+        assertEquals(240f, vp.contentLeft, 0.01f)
+        assertEquals(2160f, vp.contentRight, 0.01f)
+
+        val snapPx = 36f // e.g. 12dp @ 3x density
+        // Tap 20px outside left edge (within 36px snap tolerance) snaps to x = 0.0
+        val nearLeft = ViewportTransform.screenToRemote(
+            viewport = vp,
+            xPx = 220f,
+            yPx = 1080f,
+            isDragActive = false,
+            edgeSnapPx = snapPx
+        )
+        assertNotNull(nearLeft)
+        assertEquals(0.0f, nearLeft!!.first, 0.001f)
+        assertEquals(1.0f, nearLeft.second, 0.001f)
+
+        // Tap 20px outside right edge snaps to x = 1.0
+        val nearRight = ViewportTransform.screenToRemote(
+            viewport = vp,
+            xPx = 2180f,
+            yPx = 0f,
+            isDragActive = false,
+            edgeSnapPx = snapPx
+        )
+        assertNotNull(nearRight)
+        assertEquals(1.0f, nearRight!!.first, 0.001f)
+        assertEquals(0.0f, nearRight.second, 0.001f)
+
+        // Tap deep in left black bar (x = 80, > 36px outside) is still ignored
+        assertNull(
+            ViewportTransform.screenToRemote(
+                viewport = vp,
+                xPx = 80f,
+                yPx = 540f,
+                isDragActive = false,
+                edgeSnapPx = snapPx
+            )
+        )
+    }
+
+    @Test
+    fun zoomAndPan_clampedBoundsAndExactInverseRoundTrip() {
+        // Landscape 16:9 container (1920x1080) viewing 16:9 remote (1920x1080) in FIT mode
+        val unzoomed = ViewportTransform.compute(
+            containerWidth = 1920f,
+            containerHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+            mode = DisplayMode.FIT
+        )
+        assertFalse(unzoomed.canPan)
+        assertEquals(0f, unzoomed.maxPanX, 0.01f)
+        assertEquals(0f, unzoomed.maxPanY, 0.01f)
+
+        // Zoom 2x -> content is 3840x2160, maxPanX = 960, maxPanY = 540
+        val zoomed = ViewportTransform.compute(
+            containerWidth = 1920f,
+            containerHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+            mode = DisplayMode.FIT,
+            zoom = 2.0f,
+            panX = 2000f, // deliberately over-range -> must clamp to +960
+            panY = -1000f // deliberately over-range -> must clamp to -540
+        )
+        assertTrue(zoomed.canPan)
+        assertTrue(zoomed.isZoomed)
+        assertEquals(2.0f, zoomed.zoom, 0.001f)
+        assertEquals(960f, zoomed.maxPanX, 0.01f)
+        assertEquals(540f, zoomed.maxPanY, 0.01f)
+        assertEquals(960f, zoomed.panX, 0.01f)
+        assertEquals(-540f, zoomed.panY, 0.01f)
+        // With panX=+960 (shifted fully right), left edge of video sits at x=0
+        assertEquals(0f, zoomed.contentLeft, 0.01f)
+        // With panY=-540 (shifted fully up), bottom edge of video sits at y=1080
+        assertEquals(1080f, zoomed.contentBottom, 0.01f)
+
+        // Top-left corner of screen (0, 0) maps to remote (0.0, 0.5)
+        val topLeftRemote = ViewportTransform.screenToRemote(zoomed, 0f, 0f, isDragActive = false)
+        assertNotNull(topLeftRemote)
+        assertEquals(0.0f, topLeftRemote!!.first, 0.001f)
+        assertEquals(0.5f, topLeftRemote.second, 0.001f)
+
+        // Round-trip screenToRemote -> remoteToScreen inside zoomed viewport
+        val sampleRemote = ViewportTransform.screenToRemote(zoomed, 960f, 540f, isDragActive = false)
+        assertNotNull(sampleRemote)
+        assertEquals(0.25f, sampleRemote!!.first, 0.001f)
+        assertEquals(0.75f, sampleRemote.second, 0.001f)
+        val (backX, backY) = ViewportTransform.remoteToScreen(zoomed, sampleRemote.first, sampleRemote.second)
+        assertEquals(960f, backX, 0.05f)
+        assertEquals(540f, backY, 0.05f)
+
+        // Pinch around focal point (1440, 270) from 1x -> 2x keeps that remote pixel anchored
+        val focalBefore = ViewportTransform.screenToRemote(unzoomed, 1440f, 270f, isDragActive = false)!!
+        val (pz, px, py) = ViewportTransform.computePinchPan(
+            current = unzoomed,
+            targetZoom = 2.0f,
+            focalX = 1440f,
+            focalY = 270f,
+            dMidX = 0f,
+            dMidY = 0f
+        )
+        val afterPinch = ViewportTransform.compute(
+            containerWidth = 1920f,
+            containerHeight = 1080f,
+            videoWidth = 1920f,
+            videoHeight = 1080f,
+            mode = DisplayMode.FIT,
+            zoom = pz,
+            panX = px,
+            panY = py
+        )
+        val focalAfter = ViewportTransform.screenToRemote(afterPinch, 1440f, 270f, isDragActive = false)!!
+        assertEquals(focalBefore.first, focalAfter.first, 0.001f)
+        assertEquals(focalBefore.second, focalAfter.second, 0.001f)
+
+        // Zoom above MAX_ZOOM clamps to 4.0f
+        val overZoom = ViewportTransform.compute(1920f, 1080f, 1920f, 1080f, DisplayMode.FIT, zoom = 8f)
+        assertEquals(ViewportTransform.MAX_ZOOM, overZoom.zoom, 0.001f)
+    }
+
+    @Test
+    fun fillModeAtZoomOne_enablesCanPanAndRevealsCroppedEdges() {
+        // Landscape tablet (2560x1600) viewing portrait phone (1080x2400) in FILL mode at 1x zoom
+        val fillCentered = ViewportTransform.compute(
+            containerWidth = 2560f,
+            containerHeight = 1600f,
+            videoWidth = 1080f,
+            videoHeight = 2400f,
+            mode = DisplayMode.FILL
+        )
+        assertTrue("FILL mode with cropped vertical overflow must allow panning even at 1x zoom", fillCentered.canPan)
+        assertEquals(0f, fillCentered.maxPanX, 0.01f)
+        assertTrue(fillCentered.maxPanY > 1000f)
+
+        // Pan all the way down (+maxPanY) so the top of the portrait phone (yNorm = 0.0) is visible at y = 0
+        val fillTop = ViewportTransform.compute(
+            containerWidth = 2560f,
+            containerHeight = 1600f,
+            videoWidth = 1080f,
+            videoHeight = 2400f,
+            mode = DisplayMode.FILL,
+            panY = fillCentered.maxPanY
+        )
+        assertEquals(0f, fillTop.contentTop, 0.01f)
+        val topTouch = ViewportTransform.screenToRemote(fillTop, 1280f, 0f, isDragActive = false)
+        assertNotNull(topTouch)
+        assertEquals(0.5f, topTouch!!.first, 0.001f)
+        assertEquals(0.0f, topTouch.second, 0.001f)
+
+        // Pan all the way up (-maxPanY) so the bottom of the portrait phone (yNorm = 1.0) is visible at y = 1600
+        val fillBottom = ViewportTransform.compute(
+            containerWidth = 2560f,
+            containerHeight = 1600f,
+            videoWidth = 1080f,
+            videoHeight = 2400f,
+            mode = DisplayMode.FILL,
+            panY = -fillCentered.maxPanY
+        )
+        assertEquals(1600f, fillBottom.contentBottom, 0.01f)
+        val bottomTouch = ViewportTransform.screenToRemote(fillBottom, 1280f, 1600f, isDragActive = false)
+        assertNotNull(bottomTouch)
+        assertEquals(0.5f, bottomTouch!!.first, 0.001f)
+        assertEquals(1.0f, bottomTouch.second, 0.001f)
     }
 }

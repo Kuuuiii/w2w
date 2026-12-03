@@ -149,6 +149,7 @@
     <string name="viewer_rotate_portrait">縦画面</string>
     <string name="viewer_cd_display_mode">フィットと全画面を切替</string>
     <string name="viewer_cd_rotate_screen">画面の向きを切替</string>
+    <string name="viewer_cd_reset_zoom">ズームとパンをリセット</string>
     <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
     <string name="viewer_stats_pill_full">%1$s · %2$s · %3$d FPS · %4$s</string>
     <string name="viewer_gaming_mode">ゲームモード</string>
@@ -261,6 +262,10 @@
     <string name="viewer_audio_on">音声 ON</string>
     <string name="viewer_audio_muted">ミュート</string>
     <string name="viewer_cd_audio_toggle">リモート音声再生を切替</string>
+    <string name="viewer_cd_open_menu">メニューを開く</string>
+    <string name="viewer_cd_hide_hud">上部バーを隠す</string>
+    <string name="viewer_cd_close_toolbar">ツールバーを閉じる</string>
+    <string name="viewer_pill_hint">横のボタンからメニュー表示・切断</string>
     <string name="host_audio_title">システム音声ストリーミング</string>
     <string name="host_audio_desc_ready">画面共有と同時に端末内のメディア・ゲーム音声を送信します（Android 10 以降）。</string>
     <string name="host_audio_desc_need_perm">内部音声キャプチャには音声権限が必要です。権限なしでも映像共有は利用できます。</string>

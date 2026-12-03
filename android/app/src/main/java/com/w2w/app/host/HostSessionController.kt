@@ -102,6 +102,9 @@ object HostSessionController {
     @Volatile
     private var appContext: Context? = null
 
+    @Volatile
+    private var lastSentDisplayInfo: ControlMessage.DisplayInfo? = null
+
     private val tcpAcceptor = HostTcpAcceptor(scope) { session ->
         synchronized(sessionAttachLock) {
             val existing = activeSession
@@ -188,6 +191,7 @@ object HostSessionController {
         remoteInputAuthorized.set(false)
         negotiatedCaps = 0
         remoteAudioEnabled = true
+        lastSentDisplayInfo = null
         framesSentCounter.set(0L)
         lastFramesUiUpdateMs.set(0L)
         sessionJobs = session.startLoops(
@@ -242,7 +246,12 @@ object HostSessionController {
                         "HostSession",
                         "Peer DisplayCapabilities: ${message.maxWidth}x${message.maxHeight}@${message.maxRefreshHz}Hz hevc=${message.supportsHevc}"
                     )
-                    ScreenCaptureService.updatePeerMaxRefreshHz(message.maxRefreshHz)
+                    ScreenCaptureService.updatePeerDisplayCapabilities(
+                        maxWidth = message.maxWidth,
+                        maxHeight = message.maxHeight,
+                        maxRefreshHz = message.maxRefreshHz,
+                        supportsHevc = message.supportsHevc
+                    )
                 }
             }
 
@@ -309,6 +318,7 @@ object HostSessionController {
             is ControlMessage.RequestKeyframe -> {
                 if (isRemoteInputAuthorized()) {
                     ScreenCaptureService.requestKeyFrameNow(appContext)
+                    resendCachedDisplayInfo(session)
                 }
             }
 
@@ -355,9 +365,18 @@ object HostSessionController {
         udpProbeJob = GamingChannelNegotiator.startAndProbe(
             scope = scope,
             udp = udp,
+            timeoutMs = GamingChannelNegotiator.DEFAULT_PROBE_TIMEOUT_MS,
+            beforeProbe = {
+                // Synchronously flush GamingChannelAccept BEFORE starting the UDP probe timer
+                // to eliminate the probe-before-accept race condition on Wi-Fi links.
+                session.sendControl(result.acceptMessage)
+            },
             onBinaryInput = { evt -> handleIncomingBinaryInput(evt) },
             onRttUpdatedMs = { rttMs -> _status.value = _status.value.copy(rttMs = rttMs) },
-            onKeyframeRequested = { ScreenCaptureService.requestKeyFrameNow(appContext) },
+            onKeyframeRequested = {
+                ScreenCaptureService.requestKeyFrameNow(appContext)
+                resendCachedDisplayInfo(session)
+            },
             onBitrateRecommendationBps = { bps -> ScreenCaptureService.updateLiveBitrateBps(bps) },
             onProbeFinished = { reachable ->
                 if (activeUdp === udp) {
@@ -366,16 +385,15 @@ object HostSessionController {
                         _status.value = _status.value.copy(udpActive = true)
                         ScreenCaptureService.requestKeyFrameNow(appContext)
                     } else {
-                        AppLogger.w("HostSession", "Gaming UDP probe timed out (250ms); staying on TCP DirectStream")
+                        AppLogger.w(
+                            "HostSession",
+                            "Gaming UDP probe timed out (${GamingChannelNegotiator.DEFAULT_PROBE_TIMEOUT_MS}ms); staying on TCP DirectStream"
+                        )
                         closeUdpTransport()
                     }
                 }
             }
         )
-
-        scope.launch(Dispatchers.IO) {
-            session.sendControl(result.acceptMessage)
-        }
     }
 
     private fun handleIncomingBinaryInput(evt: GamingUdpProtocol.BinaryInputEvent) {
@@ -505,17 +523,26 @@ object HostSessionController {
     }
 
     fun sendDisplayInfo(width: Int, height: Int, rotationDeg: Int) {
+        if (width <= 0 || height <= 0) return
+        val info = ControlMessage.DisplayInfo(
+            width = width,
+            height = height,
+            rotationDeg = rotationDeg
+        )
+        lastSentDisplayInfo = info
         if (!isRemoteInputAuthorized()) return
         if ((negotiatedCaps and W2wProtocol.CAP_DISPLAY_INFO) == 0) return
         val session = activeSession ?: return
         scope.launch(Dispatchers.IO) {
-            session.sendControl(
-                ControlMessage.DisplayInfo(
-                    width = width,
-                    height = height,
-                    rotationDeg = rotationDeg
-                )
-            )
+            session.sendControl(info)
+        }
+    }
+
+    private fun resendCachedDisplayInfo(session: P2pSession) {
+        if ((negotiatedCaps and W2wProtocol.CAP_DISPLAY_INFO) == 0) return
+        val info = lastSentDisplayInfo ?: return
+        scope.launch(Dispatchers.IO) {
+            session.sendControl(info)
         }
     }
 
@@ -574,6 +601,7 @@ object HostSessionController {
         remoteInputAuthorized.set(false)
         RemoteInputAccessibilityService.cancelActiveGesture()
         negotiatedCaps = 0
+        lastSentDisplayInfo = null
         closeUdpTransport()
         appContext?.let { ScreenCaptureService.stopSharing(it) }
         val sessionToClose = synchronized(sessionAttachLock) {
@@ -600,6 +628,7 @@ object HostSessionController {
         remoteInputAuthorized.set(false)
         RemoteInputAccessibilityService.cancelActiveGesture()
         negotiatedCaps = 0
+        lastSentDisplayInfo = null
         closeUdpTransport()
         appContext?.let { ScreenCaptureService.stopSharing(it) }
         val sessionToClose = synchronized(sessionAttachLock) {

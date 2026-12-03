@@ -149,6 +149,7 @@
     <string name="viewer_rotate_portrait">竖屏</string>
     <string name="viewer_cd_display_mode">切换适应或铺满画面</string>
     <string name="viewer_cd_rotate_screen">切换屏幕方向</string>
+    <string name="viewer_cd_reset_zoom">重置缩放与平移</string>
     <string name="viewer_stats_pill">%1$d FPS · %2$s</string>
     <string name="viewer_stats_pill_full">%1$s · %2$s · %3$d FPS · %4$s</string>
     <string name="viewer_gaming_mode">游戏模式</string>
@@ -261,6 +262,10 @@
     <string name="viewer_audio_on">声音 开</string>
     <string name="viewer_audio_muted">已静音</string>
     <string name="viewer_cd_audio_toggle">切换远端声音播放</string>
+    <string name="viewer_cd_open_menu">展开控制菜单</string>
+    <string name="viewer_cd_hide_hud">收起顶部栏</string>
+    <string name="viewer_cd_close_toolbar">关闭快捷栏</string>
+    <string name="viewer_pill_hint">点击侧边浮球展开菜单或断开连接</string>
     <string name="host_audio_title">实时系统音频串流</string>
     <string name="host_audio_desc_ready">共享画面时同步采集本机媒体与游戏音频（Android 10+）。</string>
     <string name="host_audio_desc_need_perm">Android 要求授予录音权限以启用内部播放音频采集；不授予仍可正常共享画面。</string>

@@ -4,6 +4,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Process
@@ -80,6 +81,9 @@ internal class HostVideoEncoder(
     @Volatile
     private var gamingModeEnabled: Boolean = false
 
+    @Volatile
+    private var lastMaxEncodeLongEdge: Int = 1280
+
     val isRunning: Boolean
         get() = running.get()
 
@@ -89,6 +93,7 @@ internal class HostVideoEncoder(
         preferredCodec: VideoCodec,
         requestedBitrateBps: Int,
         gamingMode: Boolean,
+        peerMaxLongEdge: Int = 0,
         callbackHandler: Handler
     ): Boolean {
         stop()
@@ -103,7 +108,10 @@ internal class HostVideoEncoder(
                     break
                 }
                 try {
-                    onPublishFrame(frame)
+                    val sent = onPublishFrame(frame)
+                    if (!sent && !frame.header.isKeyframe) {
+                        requestCongestionIdrRateLimited()
+                    }
                 } finally {
                     bufferPool.recycle(frame.payload)
                 }
@@ -118,12 +126,15 @@ internal class HostVideoEncoder(
                 targetFps = spec.targetFps,
                 preferredCodec = preferredCodec,
                 requestedBitrateBps = requestedBitrateBps,
-                gamingModeEnabled = gamingMode
+                gamingModeEnabled = gamingMode,
+                peerMaxLongEdge = peerMaxLongEdge
             ) ?: run {
                 AppLogger.e("ScreenCapture", "Failed to initialize hardware video encoder")
                 running.set(false)
                 return false
             }
+
+            applyInputSurfaceFrameRate(created.surface, spec.targetFps)
 
             mediaCodec = created.codec
             inputSurface = created.surface
@@ -135,6 +146,11 @@ internal class HostVideoEncoder(
             lastRawWidth = spec.rawWidth
             lastRawHeight = spec.rawHeight
             lastTargetFps = spec.targetFps
+            lastMaxEncodeLongEdge = HostEncoderFactory.computeMaxEncodeLongEdge(
+                gamingModeEnabled = gamingMode,
+                peerMaxLongEdge = peerMaxLongEdge,
+                targetFps = spec.targetFps
+            )
 
             virtualDisplay = projection.createVirtualDisplay(
                 "w2w-screen-capture",
@@ -150,7 +166,9 @@ internal class HostVideoEncoder(
             startDrainThreadLocked(created.codec, created.videoCodec)
         }
 
-        onDisplayInfoChanged(captureWidth, captureHeight, captureRotationDeg)
+        // VirtualDisplay with AUTO_MIRROR already renders upright pixels in the current orientation's
+        // dimensions (captureWidth x captureHeight); emit rotationDeg = 0 so receivers do not double-rotate.
+        onDisplayInfoChanged(captureWidth, captureHeight, 0)
         return true
     }
 
@@ -161,12 +179,18 @@ internal class HostVideoEncoder(
         preferredCodec: VideoCodec,
         requestedBitrateBps: Int,
         gamingMode: Boolean,
+        peerMaxLongEdge: Int = 0,
         force: Boolean
     ) {
         if (!running.get()) return
         val effectiveRawW = overrideRawW?.takeIf { it > 0 } ?: spec.rawWidth
         val effectiveRawH = overrideRawH?.takeIf { it > 0 } ?: spec.rawHeight
         val targetCodec = HostEncoderFactory.resolveEffectiveCodec(preferredCodec)
+        val desiredMaxEdge = HostEncoderFactory.computeMaxEncodeLongEdge(
+            gamingModeEnabled = gamingMode,
+            peerMaxLongEdge = peerMaxLongEdge,
+            targetFps = spec.targetFps
+        )
         gamingModeEnabled = gamingMode
 
         if (!force &&
@@ -174,15 +198,16 @@ internal class HostVideoEncoder(
             effectiveRawH == lastRawHeight &&
             spec.rotationDeg == captureRotationDeg &&
             spec.targetFps == lastTargetFps &&
-            targetCodec == activeVideoCodec
+            targetCodec == activeVideoCodec &&
+            desiredMaxEdge == lastMaxEncodeLongEdge
         ) {
             return
         }
 
         AppLogger.i(
             "ScreenCapture",
-            "Reconfiguring encoder: ${lastRawWidth}x${lastRawHeight}@${lastTargetFps}fps(${activeVideoCodec.wireName}) -> " +
-                "${effectiveRawW}x${effectiveRawH}@${spec.targetFps}fps(${targetCodec.wireName}) rot=${spec.rotationDeg}°"
+            "Reconfiguring encoder: ${lastRawWidth}x${lastRawHeight}@${lastTargetFps}fps(${activeVideoCodec.wireName}, maxEdge=$lastMaxEncodeLongEdge) -> " +
+                "${effectiveRawW}x${effectiveRawH}@${spec.targetFps}fps(${targetCodec.wireName}, maxEdge=$desiredMaxEdge) rot=${spec.rotationDeg}°"
         )
 
         synchronized(pipelineLock) {
@@ -205,11 +230,14 @@ internal class HostVideoEncoder(
                 targetFps = spec.targetFps,
                 preferredCodec = targetCodec,
                 requestedBitrateBps = requestedBitrateBps,
-                gamingModeEnabled = gamingMode
+                gamingModeEnabled = gamingMode,
+                peerMaxLongEdge = peerMaxLongEdge
             ) ?: run {
                 AppLogger.e("ScreenCapture", "Reconfigure failed: unable to create video encoder")
                 return
             }
+
+            applyInputSurfaceFrameRate(created.surface, spec.targetFps)
 
             mediaCodec = created.codec
             inputSurface = created.surface
@@ -221,6 +249,7 @@ internal class HostVideoEncoder(
             lastRawWidth = effectiveRawW
             lastRawHeight = effectiveRawH
             lastTargetFps = spec.targetFps
+            lastMaxEncodeLongEdge = desiredMaxEdge
 
             runCatching {
                 vd.setSurface(created.surface)
@@ -232,11 +261,46 @@ internal class HostVideoEncoder(
             startDrainThreadLocked(created.codec, created.videoCodec)
         }
 
-        onDisplayInfoChanged(captureWidth, captureHeight, captureRotationDeg)
+        // VirtualDisplay already outputs upright rotated frames; keep wire rotationDeg = 0.
+        onDisplayInfoChanged(captureWidth, captureHeight, 0)
     }
 
-    fun needsReconfigure(targetCodec: VideoCodec, targetFps: Int): Boolean =
-        targetCodec != activeVideoCodec || targetFps != lastTargetFps
+    fun needsReconfigure(
+        targetCodec: VideoCodec,
+        targetFps: Int,
+        gamingMode: Boolean = gamingModeEnabled,
+        peerMaxLongEdge: Int = 0
+    ): Boolean {
+        val desiredMaxEdge = HostEncoderFactory.computeMaxEncodeLongEdge(
+            gamingModeEnabled = gamingMode,
+            peerMaxLongEdge = peerMaxLongEdge,
+            targetFps = targetFps
+        )
+        return targetCodec != activeVideoCodec ||
+            targetFps != lastTargetFps ||
+            desiredMaxEdge != lastMaxEncodeLongEdge
+    }
+
+    private fun applyInputSurfaceFrameRate(surface: Surface, targetFps: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid) {
+            runCatching {
+                surface.setFrameRate(
+                    targetFps.toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                )
+            }.onFailure { err ->
+                AppLogger.w("ScreenCapture", "inputSurface.setFrameRate(${targetFps}fps) failed: ${err.message}")
+            }
+        }
+    }
+
+    private fun requestCongestionIdrRateLimited() {
+        val now = SystemClock.uptimeMillis()
+        val prev = lastCongestionIdrMs.get()
+        if (now - prev >= CONGESTION_IDR_COOLDOWN_MS && lastCongestionIdrMs.compareAndSet(prev, now)) {
+            requestKeyFrame()
+        }
+    }
 
     fun requestKeyFrame() {
         val codec = mediaCodec ?: return
@@ -310,7 +374,7 @@ internal class HostVideoEncoder(
                                 codec = videoCodec.code,
                                 flags = W2wProtocol.flagsWithRotation(
                                     keyframe = isKeyFrame,
-                                    rotationDeg = captureRotationDeg,
+                                    rotationDeg = 0,
                                     gamingMode = gamingModeEnabled
                                 ),
                                 width = captureWidth,
@@ -346,11 +410,7 @@ internal class HostVideoEncoder(
             }
         } else {
             bufferPool.recycle(frame.payload)
-            val now = SystemClock.uptimeMillis()
-            val prev = lastCongestionIdrMs.get()
-            if (now - prev >= CONGESTION_IDR_COOLDOWN_MS && lastCongestionIdrMs.compareAndSet(prev, now)) {
-                requestKeyFrame()
-            }
+            requestCongestionIdrRateLimited()
         }
     }
 

@@ -1,8 +1,8 @@
 package com.w2w.app.network
 
+import android.os.Process
 import com.w2w.app.log.AppLogger
 import com.w2w.app.protocol.AudioFrame
-import com.w2w.app.protocol.AudioFrameHeader
 import com.w2w.app.protocol.MediaFrame
 import com.w2w.app.protocol.W2wProtocol
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +21,46 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
+
+/**
+ * 250 ms sliding-window differential packet loss estimator (permille `0..1000`).
+ * Recovers back to 0 as soon as a 250 ms window completes with zero lost shards.
+ */
+internal class SlidingWindowLossTracker(
+    private val windowUs: Long = 250_000L
+) {
+    private var windowStartUs: Long = 0L
+    private var baseReceived: Long = 0L
+    private var baseMissing: Long = 0L
+    private var lastCompletedLossPm: Int = 0
+
+    fun sample(nowUs: Long, totalReceived: Long, totalMissing: Long): Int {
+        if (windowStartUs == 0L) {
+            windowStartUs = nowUs
+            baseReceived = totalReceived
+            baseMissing = totalMissing
+            return 0
+        }
+        val deltaRecv = (totalReceived - baseReceived).coerceAtLeast(0L)
+        val deltaMiss = (totalMissing - baseMissing).coerceAtLeast(0L)
+        val deltaTotal = deltaRecv + deltaMiss
+        val livePm = if (deltaTotal > 0L) {
+            ((deltaMiss * 1000L) / deltaTotal).toInt().coerceIn(0, 1000)
+        } else {
+            0
+        }
+
+        if (nowUs - windowStartUs >= windowUs) {
+            lastCompletedLossPm = livePm
+            windowStartUs = nowUs
+            baseReceived = totalReceived
+            baseMissing = totalMissing
+            return lastCompletedLossPm
+        }
+        return if (deltaMiss > 0L) maxOf(lastCompletedLossPm, livePm) else lastCompletedLossPm
+    }
+}
 
 /**
  * Full-duplex encrypted UDP Gaming Mode transport (Host & Controller roles).
@@ -52,12 +92,17 @@ class GamingUdpTransport(
 
     private val closed = AtomicBoolean(false)
     private val peerVerified = AtomicBoolean(false)
+    private val rxRunning = AtomicBoolean(false)
     private val txPacketSeq = AtomicLong(1L)
     private val inputSeq = AtomicLong(1L)
     private val txLock = Any()
+    private val mediaEncodeLock = Any()
+    private val rxLifecycleLock = Any()
 
-    // Reusable send-path buffers guarded by txLock (zero per-packet heap allocs)
+    // Reusable send-path buffers: txPlaintextBuf/txWireBuf/txDatagram guarded by txLock;
+    // mediaTxPlaintextBuf guarded by mediaEncodeLock so video sharding never blocks audio/input.
     private val txPlaintextBuf = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+    private val mediaTxPlaintextBuf = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
     private val txWireBuf = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
     private val txDatagram = DatagramPacket(txWireBuf, 0)
 
@@ -87,7 +132,7 @@ class GamingUdpTransport(
     @Volatile
     private var pendingProbeLatch: CountDownLatch? = null
 
-    private var rxJob: Job? = null
+    private var rxThread: Thread? = null
     private var feedbackJob: Job? = null
 
     val isActiveAndVerified: Boolean
@@ -135,119 +180,25 @@ class GamingUdpTransport(
         onKeyframeRequested: (() -> Unit)? = null,
         onBitrateRecommendationBps: ((Int) -> Unit)? = null
     ) {
-        rxJob?.cancel()
+        stopRxThread()
         feedbackJob?.cancel()
 
-        rxJob = scope.launch(Dispatchers.IO) {
-            val rxWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
-            val rxPlain = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
-            val rxPacket = DatagramPacket(rxWire, rxWire.size)
-            val nackBuf = ByteArray(256)
-
-            while (isActive && !closed.get()) {
-                rxPacket.length = rxWire.size
-                try {
-                    socket.receive(rxPacket)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                } catch (_: Throwable) {
-                    if (closed.get()) break
-                    continue
-                }
-
-                val activeCipher = cipher ?: continue
-                val opened = activeCipher.openInto(rxWire, rxPacket.length, rxPlain) ?: continue
-
-                // Latch authenticated peer source address (handles NAT port mapping)
-                val senderSockAddr = rxPacket.socketAddress as? InetSocketAddress
-                if (senderSockAddr != null && peerAddress != senderSockAddr) {
-                    peerAddress = senderSockAddr
-                }
-
-                if (opened.isInput) {
-                    val evt = GamingUdpProtocol.decodeBinaryInput(opened.packetType, rxPlain, opened.plaintextLen)
-                    if (evt != null) {
-                        onBinaryInput?.invoke(evt)
-                    }
-                    continue
-                }
-
-                when (opened.packetType) {
-                    GamingUdpProtocol.PKT_PROBE_PING -> {
-                        if (opened.plaintextLen >= GamingUdpProtocol.PROBE_PLAINTEXT_SIZE) {
-                            val nonce = GamingUdpProtocol.getU64(rxPlain, 0)
-                            val tsUs = GamingUdpProtocol.getU64(rxPlain, 8)
-                            peerVerified.set(true)
-                            sendProbePacket(GamingUdpProtocol.PKT_PROBE_PONG, nonce, tsUs)
-                        }
-                    }
-
-                    GamingUdpProtocol.PKT_PROBE_PONG -> {
-                        if (opened.plaintextLen >= GamingUdpProtocol.PROBE_PLAINTEXT_SIZE) {
-                            val nonce = GamingUdpProtocol.getU64(rxPlain, 0)
-                            val echoedTsUs = GamingUdpProtocol.getU64(rxPlain, 8)
-                            val nowUs = nowMonotonicUs()
-                            val rtt = (nowUs - echoedTsUs).coerceIn(100L, 500_000L)
-                            lastRttUs = rtt
-                            onRttUpdatedMs?.invoke((rtt + 500L) / 1000L)
-                            if (nonce == pendingProbeNonce) {
-                                peerVerified.set(true)
-                                pendingProbeLatch?.countDown()
-                            }
-                        }
-                    }
-
-                    GamingUdpProtocol.PKT_MEDIA_DATA -> {
-                        congestion.onMediaShardReceived(rxPlain, rxPacket.length, nowMonotonicUs())
-                        val res = reassembler.pushMediaData(rxPlain, opened.plaintextLen, lastRttUs)
-                        handleReassemblerResult(res, nackBuf, onMediaFrame, onKeyframeRequested)
-                    }
-
-                    GamingUdpProtocol.PKT_FEC_PARITY -> {
-                        congestion.recordReceivedBytes(rxPacket.length, nowMonotonicUs())
-                        val res = reassembler.pushFecParity(rxPlain, opened.plaintextLen, lastRttUs)
-                        handleReassemblerResult(res, nackBuf, onMediaFrame, onKeyframeRequested)
-                    }
-
-                    GamingUdpProtocol.PKT_AUDIO_DATA -> {
-                        if (onAudioFrame != null && opened.plaintextLen >= W2wProtocol.AUDIO_FRAME_HEADER_SIZE) {
-                            runCatching {
-                                AudioFrame.decode(rxPlain, 0, opened.plaintextLen)
-                            }.getOrNull()?.let { audioFrame ->
-                                onAudioFrame.invoke(audioFrame)
-                            }
-                        }
-                    }
-
-                    GamingUdpProtocol.PKT_NACK -> {
-                        if (isHost && opened.plaintextLen >= 6) {
-                            val reqFrameSeq = GamingUdpProtocol.getU32Long(rxPlain, 0)
-                            val count = GamingUdpProtocol.getU16(rxPlain, 4).coerceAtMost((opened.plaintextLen - 6) / 2)
-                            for (i in 0 until count) {
-                                val missingIdx = GamingUdpProtocol.getU16(rxPlain, 6 + i * 2)
-                                resendShardFromRing(reqFrameSeq, missingIdx)
-                            }
-                        }
-                    }
-
-                    GamingUdpProtocol.PKT_FEEDBACK -> {
-                        if (isHost) {
-                            val fb = GamingUdpProtocol.decodeFeedback(rxPlain, opened.plaintextLen)
-                            if (fb != null) {
-                                val recommended = congestion.onHostFeedback(fb, nowMonotonicUs()) { rttUs ->
-                                    lastRttUs = rttUs
-                                    onRttUpdatedMs?.invoke((rttUs + 500L) / 1000L)
-                                }
-                                if (fb.requestsIdr) {
-                                    onKeyframeRequested?.invoke()
-                                }
-                                if (recommended > 0) {
-                                    onBitrateRecommendationBps?.invoke(recommended)
-                                }
-                            }
-                        }
-                    }
-                }
+        synchronized(rxLifecycleLock) {
+            if (closed.get()) return
+            rxRunning.set(true)
+            rxThread = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+                runRxLoop(
+                    onMediaFrame = onMediaFrame,
+                    onAudioFrame = onAudioFrame,
+                    onBinaryInput = onBinaryInput,
+                    onRttUpdatedMs = onRttUpdatedMs,
+                    onKeyframeRequested = onKeyframeRequested,
+                    onBitrateRecommendationBps = onBitrateRecommendationBps
+                )
+            }, "w2w-udp-rx").apply {
+                isDaemon = true
+                start()
             }
         }
 
@@ -255,23 +206,24 @@ class GamingUdpTransport(
             feedbackJob = scope.launch(Dispatchers.IO) {
                 var tick = 0
                 val fbBuf = ByteArray(GamingUdpProtocol.FEEDBACK_PLAINTEXT_SIZE)
+                val lossTracker = SlidingWindowLossTracker(windowUs = LOSS_WINDOW_US)
                 while (isActive && !closed.get()) {
                     delay(20L) // 50 Hz
                     if (!peerVerified.get()) continue
                     tick++
+                    val nowUs = nowMonotonicUs()
                     if (tick % 25 == 0) {
                         sendProbePacket(
                             GamingUdpProtocol.PKT_PROBE_PING,
                             tick.toLong(),
-                            nowMonotonicUs()
+                            nowUs
                         )
                     }
-                    val totalSeen = reassembler.totalShardsReceived + reassembler.totalShardsMissingOnEvict
-                    val lossPm = if (totalSeen > 0L) {
-                        ((reassembler.totalShardsMissingOnEvict * 1000L) / totalSeen).toInt().coerceIn(0, 1000)
-                    } else {
-                        0
-                    }
+                    val lossPm = lossTracker.sample(
+                        nowUs = nowUs,
+                        totalReceived = reassembler.totalShardsReceived,
+                        totalMissing = reassembler.totalShardsMissingOnEvict
+                    )
                     val flags = if (pendingIdrFlag.getAndSet(false)) {
                         GamingUdpProtocol.FEEDBACK_FLAG_REQUEST_IDR
                     } else {
@@ -292,35 +244,166 @@ class GamingUdpTransport(
         }
     }
 
-    /**
-     * Runs a 250 ms UDP reachability probe on [Dispatchers.IO] (3 pings spaced ~65 ms apart).
-     */
-    suspend fun probeReachability(timeoutMs: Long = 250L): Boolean = withContext(Dispatchers.IO) {
-        if (closed.get() || cipher == null || peerAddress == null) return@withContext false
-        val nonce = (System.nanoTime() xor 0x57325501L)
-        val latch = CountDownLatch(1)
-        pendingProbeNonce = nonce
-        pendingProbeLatch = latch
+    private fun stopRxThread() {
+        val threadToJoin: Thread?
+        synchronized(rxLifecycleLock) {
+            rxRunning.set(false)
+            threadToJoin = rxThread
+            rxThread = null
+        }
+        threadToJoin?.interrupt()
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            runCatching { threadToJoin.join(150L) }
+        }
+    }
 
-        val startMs = System.currentTimeMillis()
-        for (attempt in 0 until 3) {
-            if (closed.get() || latch.count == 0L) break
-            sendProbePacket(GamingUdpProtocol.PKT_PROBE_PING, nonce, nowMonotonicUs())
-            val remaining = timeoutMs - (System.currentTimeMillis() - startMs)
-            if (remaining <= 0L) break
-            val waitSlice = minOf(65L, remaining)
-            if (latch.await(waitSlice, TimeUnit.MILLISECONDS)) {
-                break
+    private fun runRxLoop(
+        onMediaFrame: ((MediaFrame) -> Unit)?,
+        onAudioFrame: ((AudioFrame) -> Unit)?,
+        onBinaryInput: ((GamingUdpProtocol.BinaryInputEvent) -> Unit)?,
+        onRttUpdatedMs: ((Long) -> Unit)?,
+        onKeyframeRequested: (() -> Unit)?,
+        onBitrateRecommendationBps: ((Int) -> Unit)?
+    ) {
+        val rxWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+        val rxPlain = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+        val rxPacket = DatagramPacket(rxWire, rxWire.size)
+        val nackBuf = ByteArray(256)
+
+        while (rxRunning.get() && !closed.get()) {
+            rxPacket.length = rxWire.size
+            try {
+                socket.receive(rxPacket)
+            } catch (_: SocketTimeoutException) {
+                continue
+            } catch (_: Throwable) {
+                if (closed.get() || !rxRunning.get()) break
+                continue
+            }
+
+            val activeCipher = cipher ?: continue
+            val opened = activeCipher.openInto(rxWire, rxPacket.length, rxPlain) ?: continue
+
+            // Latch authenticated peer source address (handles NAT port mapping)
+            val senderSockAddr = rxPacket.socketAddress as? InetSocketAddress
+            if (senderSockAddr != null && peerAddress != senderSockAddr) {
+                peerAddress = senderSockAddr
+            }
+
+            if (opened.isInput) {
+                val evt = GamingUdpProtocol.decodeBinaryInput(opened.packetType, rxPlain, opened.plaintextLen)
+                if (evt != null) {
+                    onBinaryInput?.invoke(evt)
+                }
+                continue
+            }
+
+            when (opened.packetType) {
+                GamingUdpProtocol.PKT_PROBE_PING -> {
+                    if (opened.plaintextLen >= GamingUdpProtocol.PROBE_PLAINTEXT_SIZE) {
+                        val nonce = GamingUdpProtocol.getU64(rxPlain, 0)
+                        val tsUs = GamingUdpProtocol.getU64(rxPlain, 8)
+                        peerVerified.set(true)
+                        sendProbePacket(GamingUdpProtocol.PKT_PROBE_PONG, nonce, tsUs)
+                    }
+                }
+
+                GamingUdpProtocol.PKT_PROBE_PONG -> {
+                    if (opened.plaintextLen >= GamingUdpProtocol.PROBE_PLAINTEXT_SIZE) {
+                        val nonce = GamingUdpProtocol.getU64(rxPlain, 0)
+                        val echoedTsUs = GamingUdpProtocol.getU64(rxPlain, 8)
+                        val nowUs = nowMonotonicUs()
+                        val rtt = (nowUs - echoedTsUs).coerceIn(100L, 500_000L)
+                        lastRttUs = rtt
+                        onRttUpdatedMs?.invoke((rtt + 500L) / 1000L)
+                        if (nonce == pendingProbeNonce) {
+                            peerVerified.set(true)
+                            pendingProbeLatch?.countDown()
+                        }
+                    }
+                }
+
+                GamingUdpProtocol.PKT_MEDIA_DATA -> {
+                    congestion.onMediaShardReceived(rxPlain, rxPacket.length, nowMonotonicUs())
+                    val res = reassembler.pushMediaData(rxPlain, opened.plaintextLen, lastRttUs)
+                    handleReassemblerResult(res, nackBuf, onMediaFrame, onKeyframeRequested)
+                }
+
+                GamingUdpProtocol.PKT_FEC_PARITY -> {
+                    congestion.recordReceivedBytes(rxPacket.length, nowMonotonicUs())
+                    val res = reassembler.pushFecParity(rxPlain, opened.plaintextLen, lastRttUs)
+                    handleReassemblerResult(res, nackBuf, onMediaFrame, onKeyframeRequested)
+                }
+
+                GamingUdpProtocol.PKT_AUDIO_DATA -> {
+                    if (onAudioFrame != null && opened.plaintextLen >= W2wProtocol.AUDIO_FRAME_HEADER_SIZE) {
+                        runCatching {
+                            AudioFrame.decode(rxPlain, 0, opened.plaintextLen)
+                        }.getOrNull()?.let { audioFrame ->
+                            onAudioFrame.invoke(audioFrame)
+                        }
+                    }
+                }
+
+                GamingUdpProtocol.PKT_NACK -> {
+                    if (isHost && opened.plaintextLen >= 6) {
+                        val reqFrameSeq = GamingUdpProtocol.getU32Long(rxPlain, 0)
+                        val count = GamingUdpProtocol.getU16(rxPlain, 4).coerceAtMost((opened.plaintextLen - 6) / 2)
+                        for (i in 0 until count) {
+                            val missingIdx = GamingUdpProtocol.getU16(rxPlain, 6 + i * 2)
+                            resendShardFromRing(reqFrameSeq, missingIdx)
+                        }
+                    }
+                }
+
+                GamingUdpProtocol.PKT_FEEDBACK -> {
+                    if (isHost) {
+                        val fb = GamingUdpProtocol.decodeFeedback(rxPlain, opened.plaintextLen)
+                        if (fb != null) {
+                            val recommended = congestion.onHostFeedback(fb, nowMonotonicUs()) { rttUs ->
+                                lastRttUs = rttUs
+                                onRttUpdatedMs?.invoke((rttUs + 500L) / 1000L)
+                            }
+                            if (fb.requestsIdr) {
+                                onKeyframeRequested?.invoke()
+                            }
+                            if (recommended > 0) {
+                                onBitrateRecommendationBps?.invoke(recommended)
+                            }
+                        }
+                    }
+                }
             }
         }
-        val finalWait = (timeoutMs - (System.currentTimeMillis() - startMs)).coerceAtLeast(0L)
-        if (latch.count > 0L && finalWait > 0L) {
-            latch.await(finalWait, TimeUnit.MILLISECONDS)
-        }
-        val ok = peerVerified.get()
-        AppLogger.i("GamingUdp", "UDP reachability probe finished: ok=$ok (rtt=${lastRttUs / 1000}ms)")
-        ok
     }
+
+    /**
+     * Runs an authenticated UDP reachability probe on [Dispatchers.IO] (default 1000 ms).
+     */
+    suspend fun probeReachability(timeoutMs: Long = GamingChannelNegotiator.DEFAULT_PROBE_TIMEOUT_MS): Boolean =
+        withContext(Dispatchers.IO) {
+            if (closed.get() || cipher == null || peerAddress == null) return@withContext false
+            val nonce = (System.nanoTime() xor 0x57325501L)
+            val latch = CountDownLatch(1)
+            pendingProbeNonce = nonce
+            pendingProbeLatch = latch
+
+            val startMs = System.currentTimeMillis()
+            var attempt = 0
+            while (!closed.get() && latch.count > 0L) {
+                val remaining = timeoutMs - (System.currentTimeMillis() - startMs)
+                if (remaining <= 0L) break
+                sendProbePacket(GamingUdpProtocol.PKT_PROBE_PING, nonce, nowMonotonicUs())
+                attempt++
+                val sliceMs = if (attempt <= 3) 65L else 150L
+                if (latch.await(minOf(sliceMs, remaining), TimeUnit.MILLISECONDS)) {
+                    break
+                }
+            }
+            val ok = peerVerified.get()
+            AppLogger.i("GamingUdp", "UDP reachability probe finished: ok=$ok (rtt=${lastRttUs / 1000}ms)")
+            ok
+        }
 
     fun sendMediaFrame(frame: MediaFrame): Boolean {
         if (!isActiveAndVerified) return false
@@ -349,12 +432,16 @@ class GamingUdpTransport(
             payloadLen = payloadLen
         )
 
-        synchronized(txLock) {
+        val paceLargeFrame = dataShards > PACING_SHARD_THRESHOLD
+        var packetsSent = 0
+
+        synchronized(mediaEncodeLock) {
             for (shardIdx in 0 until dataShards) {
+                if (closed.get()) return false
                 val start = shardIdx * GamingUdpProtocol.MAX_SHARD_PAYLOAD
                 val shardLen = minOf(GamingUdpProtocol.MAX_SHARD_PAYLOAD, payloadLen - start)
                 GamingUdpProtocol.encodeMediaDataHeader(
-                    out = txPlaintextBuf,
+                    out = mediaTxPlaintextBuf,
                     frameSeq = frame.header.seq,
                     shardIdx = shardIdx,
                     dataShards = dataShards,
@@ -369,33 +456,46 @@ class GamingUdpTransport(
                 System.arraycopy(
                     frame.payload,
                     start,
-                    txPlaintextBuf,
+                    mediaTxPlaintextBuf,
                     GamingUdpProtocol.MEDIA_DATA_HEADER_SIZE,
                     shardLen
                 )
-                sendEncryptedLocked(
-                    GamingUdpProtocol.MAGIC_MEDIA,
-                    GamingUdpProtocol.PKT_MEDIA_DATA,
-                    txPlaintextBuf,
-                    GamingUdpProtocol.MEDIA_DATA_HEADER_SIZE + shardLen
-                )
+                // Acquire txLock per individual packet so audio & input packets interleave immediately
+                synchronized(txLock) {
+                    sendEncryptedLocked(
+                        GamingUdpProtocol.MAGIC_MEDIA,
+                        GamingUdpProtocol.PKT_MEDIA_DATA,
+                        mediaTxPlaintextBuf,
+                        GamingUdpProtocol.MEDIA_DATA_HEADER_SIZE + shardLen
+                    )
+                }
+                packetsSent++
+                if (paceLargeFrame && packetsSent % PACING_BURST_PACKETS == 0) {
+                    LockSupport.parkNanos(PACING_PAUSE_NS)
+                }
             }
 
-            if (parityShards > 0) {
+            if (parityShards > 0 && !closed.get()) {
                 fecEncoder.generateParityShards(
                     frameSeq = frame.header.seq,
                     payload = frame.payload,
                     payloadLen = payloadLen,
                     dataShards = dataShards,
                     parityShards = parityShards,
-                    outPlaintext = txPlaintextBuf
+                    outPlaintext = mediaTxPlaintextBuf
                 ) { parityPlainLen ->
-                    sendEncryptedLocked(
-                        GamingUdpProtocol.MAGIC_MEDIA,
-                        GamingUdpProtocol.PKT_FEC_PARITY,
-                        txPlaintextBuf,
-                        parityPlainLen
-                    )
+                    synchronized(txLock) {
+                        sendEncryptedLocked(
+                            GamingUdpProtocol.MAGIC_MEDIA,
+                            GamingUdpProtocol.PKT_FEC_PARITY,
+                            mediaTxPlaintextBuf,
+                            parityPlainLen
+                        )
+                    }
+                    packetsSent++
+                    if (paceLargeFrame && packetsSent % PACING_BURST_PACKETS == 0) {
+                        LockSupport.parkNanos(PACING_PAUSE_NS)
+                    }
                 }
             }
         }
@@ -588,9 +688,16 @@ class GamingUdpTransport(
         if (closed.compareAndSet(false, true)) {
             peerVerified.set(false)
             pendingProbeLatch?.countDown()
-            rxJob?.cancel()
             feedbackJob?.cancel()
             runCatching { socket.close() }
+            stopRxThread()
         }
+    }
+
+    companion object {
+        private const val LOSS_WINDOW_US = 250_000L
+        private const val PACING_SHARD_THRESHOLD = 12
+        private const val PACING_BURST_PACKETS = 6
+        private const val PACING_PAUSE_NS = 150_000L
     }
 }

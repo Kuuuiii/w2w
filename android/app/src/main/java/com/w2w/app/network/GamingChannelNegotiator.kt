@@ -13,10 +13,11 @@ import java.net.InetAddress
 
 /**
  * Shared encrypted Gaming UDP channel negotiator deduplicating Offer/Accept validation,
- * ECDH+HKDF peer key setup, loop startup, and 250 ms UDP reachability probing with automatic
+ * ECDH+HKDF peer key setup, loop startup, and 1000 ms UDP reachability probing with automatic
  * TCP DirectStream fallback for both Host and Controller roles.
  */
 object GamingChannelNegotiator {
+    const val DEFAULT_PROBE_TIMEOUT_MS: Long = 1000L
 
     data class ActiveChannelResult(
         val transport: GamingUdpTransport,
@@ -120,12 +121,15 @@ object GamingChannelNegotiator {
     }
 
     /**
-     * Starts UDP RX/feedback loops and runs the 250 ms authenticated reachability probe.
+     * Starts UDP RX/feedback loops, optionally executes [beforeProbe] (e.g. synchronously sending
+     * `GamingChannelAccept` before starting the probe timer), and runs the authenticated
+     * reachability probe (default 1000 ms).
      */
     fun startAndProbe(
         scope: CoroutineScope,
         udp: GamingUdpTransport,
-        timeoutMs: Long = 250L,
+        timeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
+        beforeProbe: (suspend () -> Boolean)? = null,
         onMediaFrame: ((MediaFrame) -> Unit)? = null,
         onAudioFrame: ((AudioFrame) -> Unit)? = null,
         onBinaryInput: ((GamingUdpProtocol.BinaryInputEvent) -> Unit)? = null,
@@ -144,6 +148,10 @@ object GamingChannelNegotiator {
             onBitrateRecommendationBps = onBitrateRecommendationBps
         )
         return scope.launch(Dispatchers.IO) {
+            if (beforeProbe != null && !beforeProbe()) {
+                onProbeFinished(false)
+                return@launch
+            }
             val reachable = udp.probeReachability(timeoutMs = timeoutMs)
             onProbeFinished(reachable)
         }

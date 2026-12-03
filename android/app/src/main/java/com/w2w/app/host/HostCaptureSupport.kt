@@ -95,7 +95,8 @@ internal object HostEncoderFactory {
         targetFps: Int,
         preferredCodec: VideoCodec,
         requestedBitrateBps: Int,
-        gamingModeEnabled: Boolean
+        gamingModeEnabled: Boolean,
+        peerMaxLongEdge: Int = 0
     ): CreatedEncoder? {
         val effectivePreferred = resolveEffectiveCodec(preferredCodec)
         if (effectivePreferred == VideoCodec.HEVC) {
@@ -105,7 +106,8 @@ internal object HostEncoderFactory {
                 targetFps = targetFps,
                 videoCodec = VideoCodec.HEVC,
                 requestedBitrateBps = requestedBitrateBps,
-                gamingModeEnabled = gamingModeEnabled
+                gamingModeEnabled = gamingModeEnabled,
+                peerMaxLongEdge = peerMaxLongEdge
             )?.let { return it }
             AppLogger.w("ScreenCapture", "HEVC HW encoder init failed; falling back to H.264")
         }
@@ -115,7 +117,8 @@ internal object HostEncoderFactory {
             targetFps = targetFps,
             videoCodec = VideoCodec.H264,
             requestedBitrateBps = requestedBitrateBps,
-            gamingModeEnabled = gamingModeEnabled
+            gamingModeEnabled = gamingModeEnabled,
+            peerMaxLongEdge = peerMaxLongEdge
         )
     }
 
@@ -125,7 +128,8 @@ internal object HostEncoderFactory {
         targetFps: Int,
         videoCodec: VideoCodec,
         requestedBitrateBps: Int,
-        gamingModeEnabled: Boolean
+        gamingModeEnabled: Boolean,
+        peerMaxLongEdge: Int
     ): CreatedEncoder? {
         val mimeType = if (videoCodec == VideoCodec.HEVC) {
             MediaFormat.MIMETYPE_VIDEO_HEVC
@@ -149,17 +153,24 @@ internal object HostEncoderFactory {
             codec.codecInfo.getCapabilitiesForType(mimeType).videoCapabilities
         }.getOrNull()
 
-        val (encW, encH) = computeAlignedEncodeSize(rawW, rawH, videoCaps, gamingModeEnabled)
+        val (encW, encH) = computeAlignedEncodeSize(
+            rawW = rawW,
+            rawH = rawH,
+            videoCaps = videoCaps,
+            gamingModeEnabled = gamingModeEnabled,
+            peerMaxLongEdge = peerMaxLongEdge,
+            targetFps = targetFps
+        )
         val bitrate = if (requestedBitrateBps > 0) {
             requestedBitrateBps.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
         } else {
-            computeTargetBitrate(targetFps, videoCodec)
+            computeTargetBitrate(targetFps, videoCodec, encW, encH)
         }
 
         AppLogger.i(
             "ScreenCapture",
             "Configuring ${videoCodec.wireName} encoder (${codec.name}): raw=${rawW}x${rawH} -> enc=${encW}x${encH} @ ${targetFps}fps, " +
-                "bitrate=${bitrate / 1000}kbps (gaming=$gamingModeEnabled)"
+                "bitrate=${bitrate / 1000}kbps (gaming=$gamingModeEnabled, peerMaxEdge=$peerMaxLongEdge)"
         )
 
         val candidateFormats = buildEncoderFormatCandidates(
@@ -215,7 +226,8 @@ internal object HostEncoderFactory {
             useCbr: Boolean,
             useExplicitProfile: Boolean,
             includeLevel: Boolean,
-            includeLowLatencyHints: Boolean
+            includeLowLatencyHints: Boolean,
+            includeFrameRateCap: Boolean
         ): MediaFormat = MediaFormat.createVideoFormat(mimeType, w, h).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
@@ -224,6 +236,11 @@ internal object HostEncoderFactory {
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, if (gamingModeEnabled) 3 else 5)
+            if (includeFrameRateCap) {
+                // Hard-cap GraphicBufferSource frame delivery to prevent 144Hz->60Hz bitrate explosion
+                setFloat("max-fps-to-encoder", targetFps.toFloat())
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            }
             if (includeLowLatencyHints) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
@@ -245,37 +262,69 @@ internal object HostEncoderFactory {
                 if (videoCodec == VideoCodec.HEVC) {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
                     if (includeLevel) {
-                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41)
+                        val hevcLevel = if (targetFps > 60) {
+                            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                        } else {
+                            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
+                        }
+                        setInteger(MediaFormat.KEY_LEVEL, hevcLevel)
                     }
                 } else {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                     if (includeLevel) {
-                        setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+                        val avcLevel = if (targetFps > 60) {
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                        } else {
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel42
+                        }
+                        setInteger(MediaFormat.KEY_LEVEL, avcLevel)
                     }
                 }
             }
         }
 
         return listOf(
-            buildFormat(useCbr = true, useExplicitProfile = true, includeLevel = true, includeLowLatencyHints = true),
-            buildFormat(useCbr = true, useExplicitProfile = true, includeLevel = false, includeLowLatencyHints = true),
-            buildFormat(useCbr = false, useExplicitProfile = true, includeLevel = false, includeLowLatencyHints = true),
-            buildFormat(useCbr = true, useExplicitProfile = false, includeLevel = false, includeLowLatencyHints = true),
-            buildFormat(useCbr = false, useExplicitProfile = false, includeLevel = false, includeLowLatencyHints = true),
-            buildFormat(useCbr = false, useExplicitProfile = false, includeLevel = false, includeLowLatencyHints = false)
+            buildFormat(useCbr = true, useExplicitProfile = true, includeLevel = true, includeLowLatencyHints = true, includeFrameRateCap = true),
+            buildFormat(useCbr = true, useExplicitProfile = true, includeLevel = false, includeLowLatencyHints = true, includeFrameRateCap = true),
+            buildFormat(useCbr = false, useExplicitProfile = true, includeLevel = false, includeLowLatencyHints = true, includeFrameRateCap = true),
+            buildFormat(useCbr = true, useExplicitProfile = false, includeLevel = false, includeLowLatencyHints = true, includeFrameRateCap = true),
+            buildFormat(useCbr = false, useExplicitProfile = false, includeLevel = false, includeLowLatencyHints = true, includeFrameRateCap = true),
+            buildFormat(useCbr = false, useExplicitProfile = false, includeLevel = false, includeLowLatencyHints = false, includeFrameRateCap = false)
         )
+    }
+
+    internal fun computeMaxEncodeLongEdge(
+        gamingModeEnabled: Boolean,
+        peerMaxLongEdge: Int,
+        targetFps: Int
+    ): Int {
+        return if (gamingModeEnabled) {
+            if (peerMaxLongEdge > 1920 && targetFps <= 90) {
+                minOf(2160, peerMaxLongEdge)
+            } else {
+                1920
+            }
+        } else {
+            if (peerMaxLongEdge > 1280) {
+                minOf(1920, peerMaxLongEdge)
+            } else {
+                1280
+            }
+        }
     }
 
     private fun computeAlignedEncodeSize(
         rawW: Int,
         rawH: Int,
         videoCaps: MediaCodecInfo.VideoCapabilities?,
-        gamingModeEnabled: Boolean
+        gamingModeEnabled: Boolean,
+        peerMaxLongEdge: Int,
+        targetFps: Int
     ): Pair<Int, Int> {
-        val wAlign = videoCaps?.widthAlignment?.coerceAtLeast(2) ?: 2
-        val hAlign = videoCaps?.heightAlignment?.coerceAtLeast(2) ?: 2
+        val wAlign = videoCaps?.widthAlignment?.coerceAtLeast(2) ?: 16
+        val hAlign = videoCaps?.heightAlignment?.coerceAtLeast(2) ?: 16
 
-        val maxSide = if (gamingModeEnabled) 1920.0 else 1280.0
+        val maxSide = computeMaxEncodeLongEdge(gamingModeEnabled, peerMaxLongEdge, targetFps).toDouble()
         val scale = (maxSide / maxOf(rawW, rawH).toDouble()).coerceAtMost(1.0)
         val scaledW = rawW * scale
         val scaledH = rawH * scale
@@ -314,12 +363,13 @@ internal object HostEncoderFactory {
         return fallbackW to fallbackH
     }
 
-    private fun computeTargetBitrate(targetFps: Int, codec: VideoCodec): Int {
+    private fun computeTargetBitrate(targetFps: Int, codec: VideoCodec, encW: Int, encH: Int): Int {
+        val highRes = maxOf(encW, encH) >= 1600
         val baseBps = when {
             targetFps >= 140 -> 18_000_000
             targetFps >= 115 -> 14_000_000
-            targetFps >= 85 -> 10_000_000
-            else -> 6_000_000
+            targetFps >= 85 -> if (highRes) 11_000_000 else 10_000_000
+            else -> if (highRes) 9_000_000 else 6_000_000
         }
         val adjusted = if (codec == VideoCodec.HEVC) (baseBps * 3) / 4 else baseBps
         return adjusted.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)

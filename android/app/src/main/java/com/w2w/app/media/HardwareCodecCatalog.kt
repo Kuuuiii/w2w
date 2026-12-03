@@ -17,6 +17,19 @@ object HardwareCodecCatalog {
     fun isHardwareHevcEncodeSupported(): Boolean =
         findHardwareEncoderName(MediaFormat.MIMETYPE_VIDEO_HEVC) != null
 
+    /**
+     * On Android 10 (API 29) and below with HiSilicon (`OMX.hisi.video.decoder.hevc`) hardware HEVC
+     * decoders, prefer H.264 in non-Gaming mode to avoid internal DPB reorder buffering latency.
+     */
+    fun shouldPreferH264OnLegacyHisilicon(): Boolean =
+        shouldPreferH264ForDecoder(
+            sdkInt = Build.VERSION.SDK_INT,
+            hevcDecoderName = findHardwareDecoderName(MediaFormat.MIMETYPE_VIDEO_HEVC)
+        )
+
+    internal fun shouldPreferH264ForDecoder(sdkInt: Int, hevcDecoderName: String?): Boolean =
+        sdkInt < Build.VERSION_CODES.R && (hevcDecoderName?.lowercase()?.contains("hisi") == true)
+
     fun findHardwareDecoderName(mimeType: String): String? = runCatching {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         list.codecInfos.firstOrNull { info ->

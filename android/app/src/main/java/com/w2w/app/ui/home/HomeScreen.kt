@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DesktopMac
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -255,6 +256,7 @@ private fun PeerDeviceCard(
 
 private fun platformIcon(platform: String): ImageVector = when (platform.lowercase()) {
     W2wProtocol.PLATFORM_ANDROID -> Icons.Default.PhoneAndroid
+    W2wProtocol.PLATFORM_IOS -> Icons.Default.PhoneIphone
     W2wProtocol.PLATFORM_MACOS -> Icons.Default.DesktopMac
     else -> Icons.Default.Computer
 }

@@ -17,8 +17,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ScaffoldDefaults
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.filled.CastConnected
@@ -238,6 +243,16 @@ private fun W2wRootContent(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
+            contentWindowInsets = if (isFullScreenViewer) {
+                WindowInsets(0, 0, 0, 0)
+            } else {
+                ScaffoldDefaults.contentWindowInsets
+            },
+            containerColor = if (isFullScreenViewer) {
+                Color.Black
+            } else {
+                MaterialTheme.colorScheme.background
+            },
             snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
                 if (!isFullScreenViewer) {
@@ -340,7 +355,15 @@ private fun W2wRootContent(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding)
+                    .then(
+                        if (isFullScreenViewer) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .padding(innerPadding)
+                                .consumeWindowInsets(innerPadding)
+                        }
+                    )
             ) {
                 when (selectedTab) {
                     AppTab.HOME -> HomeScreen(

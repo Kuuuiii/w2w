@@ -78,6 +78,7 @@ object W2wProtocol {
             CAP_AUDIO
 
     const val PLATFORM_ANDROID: String = "android"
+    const val PLATFORM_IOS: String = "ios"
     const val PLATFORM_WINDOWS: String = "windows"
     const val PLATFORM_LINUX: String = "linux"
     const val PLATFORM_MACOS: String = "macos"
