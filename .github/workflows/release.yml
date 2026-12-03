@@ -678,9 +678,9 @@ jobs:
 
           ## Transport Encryption Matrix & Security
 
+          - **DirectStream TCP (\`WE\` 1-RTT AEAD — Default Fail-Closed)**: End-to-end encrypted via **P-256 ECDH + SHA-256 Transcript + RFC 5869 HKDF-SHA256 (bound to 4-digit SAS & both peers' capabilities) + chunked 32 KiB AES-128-GCM** with mid-frame control/audio preemption. Explicit opt-in legacy plaintext compatibility remains available with a persistent amber \`UNENCRYPTED\` warning badge.
           - **Desktop WebRTC (\`str0m\`)**: End-to-end encrypted via **DTLS-SRTP** (ephemeral certs + DTLS fingerprint verification).
-          - **Gaming Mode UDP (\`W2U\` media/audio + \`W2I\` binary input)**: End-to-end encrypted via **P-256 ECDH + RFC 5869 HKDF-SHA256 (bound to 4-digit SAS) + AES-128-GCM** with a 64-packet anti-replay window.
-          - **Legacy DirectStream TCP (\`WK\` / \`W2\` / \`WA\`)**: **Cleartext TCP** — intended for trusted LANs or encrypted Overlay VPNs (Tailscale / WireGuard / EasyTier / ZeroTier); application-layer TLS/AEAD is planned.
+          - **Gaming Mode UDP (\`W2U\` media/audio/RS-FEC + \`W2I\` binary input)**: End-to-end encrypted via **P-256 ECDH + RFC 5869 HKDF-SHA256 (bound to 4-digit SAS) + AES-128-GCM** with a **256-packet** anti-replay window.
           - **Session Consent & Visibility**: On-demand listening (idle = zero open ports), mandatory local confirmation with 4-digit SAS + lock-free \`HostConsentGuard\`, always-visible sharing indicator with one-click disconnect, and Streamer / Privacy Mask Mode.
           EOF
 
