@@ -300,6 +300,7 @@ class ProtocolV14WireTest {
                 }
             )
             assertTrue(ctrlUdp.probeReachability(300L))
+            assertTrue(hostUdp.probeReachability(300L))
 
             val sentTel = GamingUdpProtocol.FrameTelemetryPacket(
                 frameSeq = 42L, captureUs = 980, encodeUs = 1850, hostQueueUs = 210, encBitrateKbps = 45_000L

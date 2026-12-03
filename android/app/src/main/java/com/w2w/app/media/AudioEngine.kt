@@ -169,6 +169,10 @@ class HostAudioCapture {
         val encodedScratch = ByteArray(AudioCodecAdpcm.encodedSizeBytes(samplesPerChannel, CHANNELS))
         val encoder = AudioCodecAdpcm()
         var loggedFirstFrame = false
+        val reportEveryFrames = (5_000_000 / durationUs).coerceAtLeast(1) // ~5s (1000 @ 5ms, 500 @ 10ms)
+        var windowFrames = 0
+        var windowNonzeroFrames = 0
+        var windowPeakAbs = 0
 
         try {
             while (running.get()) {
@@ -206,6 +210,13 @@ class HostAudioCapture {
                 }
                 if (!running.get() || filled < pcmBuf.size) continue
 
+                var framePeakAbs = 0
+                for (i in pcmBuf.indices) {
+                    val sample = pcmBuf[i].toInt()
+                    val absSample = if (sample < 0) -sample else sample
+                    if (absSample > framePeakAbs) framePeakAbs = absSample
+                }
+
                 val encodedLen = encoder.encodeInto(
                     pcm = pcmBuf,
                     samplesPerChannel = samplesPerChannel,
@@ -228,8 +239,32 @@ class HostAudioCapture {
                     loggedFirstFrame = true
                     AppLogger.i(
                         "AudioCapture",
-                        "First audio frame sent (seq=$seq, ${durationUs / 1000}ms, ${samplesPerChannel} samples/ch, ${encodedLen}B ADPCM)"
+                        "First audio frame sent (seq=$seq, ${durationUs / 1000}ms, ${samplesPerChannel} samples/ch, ${encodedLen}B ADPCM, peakAbs=$framePeakAbs)"
                     )
+                }
+                windowFrames++
+                if (framePeakAbs > 0) {
+                    windowNonzeroFrames++
+                    if (framePeakAbs > windowPeakAbs) {
+                        windowPeakAbs = framePeakAbs
+                    }
+                }
+                if (windowFrames >= reportEveryFrames) {
+                    if (windowPeakAbs == 0) {
+                        AppLogger.w(
+                            "AudioCapture",
+                            "Audio PCM telemetry (~5s): frames=$windowFrames, peakAbs=0, nonzeroFrames=0 " +
+                                "(all-zero PCM: media silent, app opted out of AudioPlaybackCapture, or OS background audio silencing)"
+                        )
+                    } else {
+                        AppLogger.i(
+                            "AudioCapture",
+                            "Audio PCM telemetry (~5s): frames=$windowFrames, peakAbs=$windowPeakAbs, nonzeroFrames=$windowNonzeroFrames"
+                        )
+                    }
+                    windowFrames = 0
+                    windowNonzeroFrames = 0
+                    windowPeakAbs = 0
                 }
                 onAudioFrame(AudioFrame(header, payload))
             }

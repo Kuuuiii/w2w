@@ -1,8 +1,10 @@
 package com.w2w.app.host
 
+import android.Manifest
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
@@ -13,6 +15,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Process
 import android.view.Display
+import androidx.core.content.ContextCompat
 import com.w2w.app.R
 import com.w2w.app.i18n.LocaleHelper
 import com.w2w.app.log.AppLogger
@@ -27,8 +30,10 @@ import kotlinx.coroutines.cancel
 /**
  * Android Host screen + internal playback audio capture foreground service.
  *
- * - Strictly bound to `foregroundServiceType="mediaProjection"` with a persistent status
- *   notification and one-tap Stop button.
+ * - Strictly bound to `foregroundServiceType="mediaProjection|microphone"` (dynamically
+ *   supplying `FOREGROUND_SERVICE_TYPE_MICROPHONE` on API 30+ ONLY when `RECORD_AUDIO` is
+ *   granted so Android 14/15/16 never throws `SecurityException` when audio is denied, while
+ *   preventing OS background audio zero-silencing when audio is granted).
  * - Delegates hardware H.264/HEVC encoding to [HostVideoEncoder] and Android 10+ internal
  *   playback audio capture to [HostAudioCapture].
  */
@@ -41,6 +46,20 @@ class ScreenCaptureService : Service() {
         onDisplayInfoChanged = { w, h, rot -> HostSessionController.sendDisplayInfo(w, h, rot) }
     )
     private val audioCapture = HostAudioCapture()
+
+    private val fgsLock = Any()
+
+    @Volatile
+    private var isInForeground: Boolean = false
+
+    @Volatile
+    private var activeFgsTypes: Int = 0
+
+    @Volatile
+    private var activePeerName: String = ""
+
+    @Volatile
+    private var activeSasCode: String = "----"
 
     private var mediaProjection: MediaProjection? = null
     private var controlThread: HandlerThread? = null
@@ -72,6 +91,11 @@ class ScreenCaptureService : Service() {
                 return START_STICKY
             }
 
+            ACTION_REFRESH_FGS_TYPES -> {
+                refreshForegroundServiceTypesInternal()
+                return START_STICKY
+            }
+
             ACTION_START -> {
                 val peerName = intent.getStringExtra(EXTRA_PEER_NAME)
                     ?: LocaleHelper.getString(this, R.string.host_remote_controller_fallback)
@@ -97,21 +121,78 @@ class ScreenCaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun resolveForegroundServiceTypes(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasRecordAudioPermission()) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        return types
+    }
+
     private fun startForegroundWithCompliance(peerName: String, sasCode: String) {
-        val notification = HostNotificationHelper.buildSharingNotification(
-            context = this,
-            peerName = peerName,
-            sasCode = sasCode,
-            stopAction = ACTION_STOP
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                HostNotificationHelper.NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        synchronized(fgsLock) {
+            activePeerName = peerName
+            activeSasCode = sasCode
+            val notification = HostNotificationHelper.buildSharingNotification(
+                context = this,
+                peerName = peerName,
+                sasCode = sasCode,
+                stopAction = ACTION_STOP
             )
-        } else {
-            startForeground(HostNotificationHelper.NOTIFICATION_ID, notification)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val fgsTypes = resolveForegroundServiceTypes()
+                try {
+                    startForeground(
+                        HostNotificationHelper.NOTIFICATION_ID,
+                        notification,
+                        fgsTypes
+                    )
+                    activeFgsTypes = fgsTypes
+                    isInForeground = true
+                    AppLogger.i(
+                        "ScreenCapture",
+                        "Foreground service started/updated (types=0x${fgsTypes.toString(16)}, recordAudio=${hasRecordAudioPermission()})"
+                    )
+                } catch (se: SecurityException) {
+                    if (fgsTypes != ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) {
+                        AppLogger.w(
+                            "ScreenCapture",
+                            "startForeground(MEDIA_PROJECTION|MICROPHONE) rejected (${se.message}); falling back to MEDIA_PROJECTION only"
+                        )
+                        startForeground(
+                            HostNotificationHelper.NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        )
+                        activeFgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        isInForeground = true
+                    } else {
+                        throw se
+                    }
+                }
+            } else {
+                startForeground(HostNotificationHelper.NOTIFICATION_ID, notification)
+                isInForeground = true
+            }
+        }
+    }
+
+    fun refreshForegroundServiceTypesInternal() {
+        synchronized(fgsLock) {
+            if (!isInForeground || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+            val desiredTypes = resolveForegroundServiceTypes()
+            if (desiredTypes == activeFgsTypes) return
+            val peer = activePeerName.ifBlank {
+                LocaleHelper.getString(this, R.string.host_remote_controller_fallback)
+            }
+            startForegroundWithCompliance(peer, activeSasCode)
         }
     }
 
@@ -186,6 +267,9 @@ class ScreenCaptureService : Service() {
                 audioCapture.stop()
             }
             if (!audioCapture.isCapturing) {
+                // Ensure FGS includes MICROPHONE on API 30+ before AudioRecord.startRecording()
+                // so Android 14/15/16 does not silently zero-out background playback audio.
+                refreshForegroundServiceTypesInternal()
                 val started = audioCapture.start(
                     context = this,
                     mediaProjection = projection,
@@ -312,6 +396,10 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         stopCaptureInternal()
+        synchronized(fgsLock) {
+            isInForeground = false
+            activeFgsTypes = 0
+        }
         senderScope.cancel()
         if (activeInstance === this) {
             activeInstance = null
@@ -325,6 +413,7 @@ class ScreenCaptureService : Service() {
         private const val ACTION_START = "com.w2w.app.action.START_CAPTURE"
         private const val ACTION_STOP = "com.w2w.app.action.STOP_CAPTURE"
         private const val ACTION_REQUEST_KEYFRAME = "com.w2w.app.action.REQUEST_KEYFRAME"
+        private const val ACTION_REFRESH_FGS_TYPES = "com.w2w.app.action.REFRESH_FGS_TYPES"
 
         private const val EXTRA_RESULT_CODE = "extra_result_code"
         private const val EXTRA_PROJECTION_DATA = "extra_projection_data"
@@ -393,6 +482,14 @@ class ScreenCaptureService : Service() {
 
         fun applyAudioToggleNow() {
             activeInstance?.applyAudioToggle()
+        }
+
+        /**
+         * Upgrades the running foreground service to include `FOREGROUND_SERVICE_TYPE_MICROPHONE`
+         * when `RECORD_AUDIO` is granted mid-session (must be called before [HostAudioCapture.start]).
+         */
+        fun refreshForegroundServiceTypes() {
+            activeInstance?.refreshForegroundServiceTypesInternal()
         }
 
         fun updatePeerMaxRefreshHz(maxHz: Int) {

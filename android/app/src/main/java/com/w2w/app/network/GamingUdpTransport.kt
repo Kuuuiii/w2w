@@ -167,6 +167,7 @@ class GamingUdpTransport(
                 rxSalt4 = keys.hostToCtrlSalt
             )
         }
+        peerVerified.set(false)
         peerAddress = InetSocketAddress(peerHost, peerPort)
         congestion.resetBitrateKbps(initialBitrateKbps)
         AppLogger.i("GamingUdp", "Configured UDP peer ${peerHost.hostAddress}:$peerPort (isHost=$isHost, localPort=$localPort)")
@@ -307,7 +308,9 @@ class GamingUdpTransport(
                     if (opened.plaintextLen >= GamingUdpProtocol.PROBE_PLAINTEXT_SIZE) {
                         val nonce = GamingUdpProtocol.getU64(rxPlain, 0)
                         val tsUs = GamingUdpProtocol.getU64(rxPlain, 8)
-                        peerVerified.set(true)
+                        // Receiving ProbePing only proves peer -> local (one-way) reachability;
+                        // do NOT set peerVerified here. Only a verified ProbePong matching our
+                        // pendingProbeNonce proves bidirectional UDP reachability.
                         sendProbePacket(GamingUdpProtocol.PKT_PROBE_PONG, nonce, tsUs)
                     }
                 }
@@ -320,7 +323,8 @@ class GamingUdpTransport(
                         val rtt = (nowUs - echoedTsUs).coerceIn(100L, 500_000L)
                         lastRttUs = rtt
                         onRttUpdatedMs?.invoke((rtt + 500L) / 1000L)
-                        if (nonce == pendingProbeNonce) {
+                        val expectedNonce = pendingProbeNonce
+                        if (expectedNonce != 0L && nonce == expectedNonce) {
                             peerVerified.set(true)
                             pendingProbeLatch?.countDown()
                         }
@@ -407,29 +411,37 @@ class GamingUdpTransport(
     }
 
     /**
-     * Runs an authenticated UDP reachability probe on [Dispatchers.IO] (default 1000 ms).
+     * Runs an authenticated bidirectional UDP reachability probe on [Dispatchers.IO] (default 1000 ms).
+     * Returns `true` only when a matching `PKT_PROBE_PONG` echoes our nonce within [timeoutMs].
      */
     suspend fun probeReachability(timeoutMs: Long = GamingChannelNegotiator.DEFAULT_PROBE_TIMEOUT_MS): Boolean =
         withContext(Dispatchers.IO) {
             if (closed.get() || cipher == null || peerAddress == null) return@withContext false
-            val nonce = (System.nanoTime() xor 0x57325501L)
+            val rawNonce = System.nanoTime() xor 0x57325501L
+            val nonce = if (rawNonce == 0L) 1L else rawNonce
             val latch = CountDownLatch(1)
+            peerVerified.set(false)
             pendingProbeNonce = nonce
             pendingProbeLatch = latch
 
-            val startMs = System.currentTimeMillis()
-            var attempt = 0
-            while (!closed.get() && latch.count > 0L) {
-                val remaining = timeoutMs - (System.currentTimeMillis() - startMs)
-                if (remaining <= 0L) break
-                sendProbePacket(GamingUdpProtocol.PKT_PROBE_PING, nonce, nowMonotonicUs())
-                attempt++
-                val sliceMs = if (attempt <= 3) 65L else 150L
-                if (latch.await(minOf(sliceMs, remaining), TimeUnit.MILLISECONDS)) {
-                    break
+            try {
+                val startMs = System.currentTimeMillis()
+                var attempt = 0
+                while (!closed.get() && latch.count > 0L) {
+                    val remaining = timeoutMs - (System.currentTimeMillis() - startMs)
+                    if (remaining <= 0L) break
+                    sendProbePacket(GamingUdpProtocol.PKT_PROBE_PING, nonce, nowMonotonicUs())
+                    attempt++
+                    val sliceMs = if (attempt <= 3) 65L else 150L
+                    if (latch.await(minOf(sliceMs, remaining), TimeUnit.MILLISECONDS)) {
+                        break
+                    }
                 }
+            } finally {
+                pendingProbeLatch = null
+                pendingProbeNonce = 0L
             }
-            val ok = peerVerified.get()
+            val ok = !closed.get() && latch.count == 0L && peerVerified.get()
             AppLogger.i("GamingUdp", "UDP reachability probe finished: ok=$ok (rtt=${lastRttUs / 1000}ms)")
             ok
         }

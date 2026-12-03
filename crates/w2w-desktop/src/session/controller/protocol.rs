@@ -36,6 +36,9 @@ const CTRL_AUDIO_QUEUE_CAPACITY: usize = 8;
 /// Rate limit for decode/playback error logs in `w2w-ctrl-audio-rx`.
 const AUDIO_ERR_LOG_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Periodic telemetry interval for Controller audio peak amplitude & non-zero frame visibility.
+const AUDIO_TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Bounded FIFO video decode queue capacity decoupling RX threads from CPU/MF decoding.
 const CTRL_VIDEO_DECODE_QUEUE_CAPACITY: usize = 6;
 
@@ -51,6 +54,13 @@ pub(crate) type KeyframeRequestFn = Arc<dyn Fn() + Send + Sync>;
 /// Transport-agnostic control sink implemented by DirectStream and WebRTC controller loops.
 pub(crate) trait ControllerControlSink {
     fn send_control(&mut self, msg: &ControlMessage) -> Result<(), String>;
+}
+
+/// Compute peak absolute amplitude (`0..=32768`) across decoded `i16` PCM samples without
+/// overflowing `i16::MIN`.
+#[inline]
+pub(crate) fn pcm_peak_abs(pcm: &[i16]) -> u16 {
+    pcm.iter().fold(0u16, |acc, &s| acc.max(s.unsigned_abs()))
 }
 
 /// Upmix mono PCM (`[s0, s1, ...]`) to interleaved stereo (`[s0, s0, s1, s1, ...]`) so
@@ -141,6 +151,10 @@ impl ControllerAudioSink {
                 let mut plc_buf: Vec<i16> = Vec::with_capacity(960);
                 let mut marked_active = false;
                 let mut logged_first_frame = false;
+                let mut total_frames: u64 = 0;
+                let mut nonzero_frames: u64 = 0;
+                let mut window_peak_abs: u16 = 0;
+                let mut last_telemetry_log = Instant::now();
                 let mut last_decode_err_log: Option<Instant> = None;
                 let mut last_play_err_log: Option<Instant> = None;
 
@@ -208,20 +222,45 @@ impl ControllerAudioSink {
 
                     match decode_res {
                         Ok(()) => {
+                            let peak_abs = pcm_peak_abs(&pcm_buf[..total_samples]);
+                            total_frames += 1;
+                            if peak_abs > 0 {
+                                nonzero_frames += 1;
+                            }
+                            window_peak_abs = window_peak_abs.max(peak_abs);
+
                             if !logged_first_frame {
                                 logged_first_frame = true;
+                                last_telemetry_log = Instant::now();
                                 log_info(
                                     "audio",
                                     format!(
-                                        "First decoded audio frame: seq={} codec={:?} rate={}Hz ch={} samples_per_ch={} backend='{}'",
+                                        "First decoded audio frame: seq={} codec={:?} rate={}Hz ch={} samples_per_ch={} payload_len={} peak_abs={} backend='{}'",
                                         frame.header.seq,
                                         frame.header.codec,
                                         frame.header.sample_rate_hz,
                                         channels,
                                         samples_per_ch,
+                                        frame.payload.len(),
+                                        peak_abs,
                                         backend_name
                                     ),
                                 );
+                            } else if last_telemetry_log.elapsed() >= AUDIO_TELEMETRY_LOG_INTERVAL {
+                                last_telemetry_log = Instant::now();
+                                log_info(
+                                    "audio",
+                                    format!(
+                                        "Controller audio telemetry: frames={} nonzero_frames={} window_peak_abs={} frame_samples_per_ch={} payload_len={} backend='{}'",
+                                        total_frames,
+                                        nonzero_frames,
+                                        window_peak_abs,
+                                        samples_per_ch,
+                                        frame.payload.len(),
+                                        backend_name
+                                    ),
+                                );
+                                window_peak_abs = 0;
                             }
                             if !marked_active {
                                 marked_active = true;
@@ -1187,6 +1226,15 @@ mod tests {
             shared.audio_enabled.load(Ordering::Acquire),
             "ControllerAudioSink::shutdown must NOT clear shared.audio_enabled"
         );
+    }
+
+    #[test]
+    fn pcm_peak_abs_handles_silence_signal_and_i16_min() {
+        assert_eq!(pcm_peak_abs(&[]), 0);
+        assert_eq!(pcm_peak_abs(&[0, 0, 0, 0]), 0);
+        assert_eq!(pcm_peak_abs(&[-120, 45, 310, -299]), 310);
+        assert_eq!(pcm_peak_abs(&[i16::MAX, -100]), 32_767);
+        assert_eq!(pcm_peak_abs(&[0, i16::MIN, i16::MAX]), 32_768);
     }
 
     #[test]

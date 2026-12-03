@@ -28,7 +28,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -444,8 +447,10 @@ class GamingUdpTransportTest {
             )
 
             assertTrue("Loopback UDP probe should succeed within 250ms", ctrlUdp.probeReachability(250L))
-            assertTrue(hostUdp.isActiveAndVerified)
             assertTrue(ctrlUdp.isActiveAndVerified)
+            assertFalse("Incoming PKT_PROBE_PING alone must not verify hostUdp", hostUdp.isActiveAndVerified)
+            assertTrue("Host loopback UDP probe should succeed within 250ms", hostUdp.probeReachability(250L))
+            assertTrue(hostUdp.isActiveAndVerified)
 
             val payload = ByteArray(4096) { ((it * 13 + 5) and 0xFF).toByte() }
             val frame = MediaFrame(
@@ -518,6 +523,7 @@ class GamingUdpTransportTest {
             )
 
             assertTrue(ctrlUdp.probeReachability(250L))
+            assertTrue(hostUdp.probeReachability(250L))
             assertTrue("Controller probe RTT should be within realistic loopback bounds", ctrlUdp.lastRttUs in 100L..100_000L)
 
             // Encode 10 ms stereo 48 kHz IMA-ADPCM frame (exact 487 bytes) and send over W2U 0x07
@@ -568,6 +574,152 @@ class GamingUdpTransportTest {
         } finally {
             hostUdp.close()
             ctrlUdp.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun oneWayProbePing_doesNotVerifyPeer_onlyMatchingProbePongVerifies() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val hostUdp = GamingUdpTransport(isHost = true)
+        val rawPeerSocket = DatagramSocket().apply { soTimeout = 500 }
+        try {
+            val localhost = InetAddress.getLoopbackAddress()
+            val peerKp = GamingUdpProtocol.generateEphemeralKeyPair()
+            hostUdp.configurePeer(localhost, rawPeerSocket.localPort, peerKp.pubkeySec1B64, "5566")
+            val peerKeys = GamingUdpProtocol.deriveSessionKeys(
+                localKeyPair = peerKp,
+                peerPubkeySec1B64 = hostUdp.localKeyPair.pubkeySec1B64,
+                sasCode = "5566",
+                isHost = false
+            )
+            val peerCipher = GamingEnvelopeCipher(
+                txKeyBytes = peerKeys.ctrlToHostKey,
+                txSalt4 = peerKeys.ctrlToHostSalt,
+                rxKeyBytes = peerKeys.hostToCtrlKey,
+                rxSalt4 = peerKeys.hostToCtrlSalt
+            )
+
+            hostUdp.startLoops(scope = scope)
+
+            // 1. Send authenticated PKT_PROBE_PING from peer -> host (simulating one-way PC -> Android).
+            val txPlain = ByteArray(GamingUdpProtocol.PROBE_PLAINTEXT_SIZE)
+            val txWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+            val pingNonce = 0x1122334455667788L
+            val pingLen = GamingUdpProtocol.encodeProbe(txPlain, pingNonce, 12_345L)
+            val pingWireLen = peerCipher.sealInto(
+                GamingUdpProtocol.MAGIC_MEDIA,
+                GamingUdpProtocol.PKT_PROBE_PING,
+                packetSeq = 1L,
+                plaintext = txPlain,
+                plaintextLen = pingLen,
+                outPacket = txWire
+            )
+            rawPeerSocket.send(DatagramPacket(txWire, pingWireLen, InetSocketAddress(localhost, hostUdp.localPort)))
+
+            // Confirm host received PKT_PROBE_PING and replied with PKT_PROBE_PONG.
+            val rxWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+            val rxPlain = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+            val rxPkt = DatagramPacket(rxWire, rxWire.size)
+            rawPeerSocket.receive(rxPkt)
+            val openedPong = peerCipher.openInto(rxWire, rxPkt.length, rxPlain)
+            assertNotNull("Host should reply PKT_PROBE_PONG to incoming PKT_PROBE_PING", openedPong)
+            assertEquals(GamingUdpProtocol.PKT_PROBE_PONG, openedPong!!.packetType)
+            assertEquals(pingNonce, GamingUdpProtocol.getU64(rxPlain, 0))
+
+            // CRITICAL: Incoming PKT_PROBE_PING alone MUST NOT mark hostUdp verified.
+            assertFalse(
+                "One-way incoming PKT_PROBE_PING must not mark peerVerified=true",
+                hostUdp.isActiveAndVerified
+            )
+
+            // 2. Send a stray PKT_PROBE_PONG with a non-matching nonce (no active probe) -> still unverified.
+            val strayLen = GamingUdpProtocol.encodeProbe(txPlain, 0x0BADF00DL, 12_345L)
+            val strayWireLen = peerCipher.sealInto(
+                GamingUdpProtocol.MAGIC_MEDIA,
+                GamingUdpProtocol.PKT_PROBE_PONG,
+                packetSeq = 2L,
+                plaintext = txPlain,
+                plaintextLen = strayLen,
+                outPacket = txWire
+            )
+            rawPeerSocket.send(DatagramPacket(txWire, strayWireLen, InetSocketAddress(localhost, hostUdp.localPort)))
+            Thread.sleep(30L)
+            assertFalse(
+                "Unsolicited/mismatched PKT_PROBE_PONG must not mark peerVerified=true",
+                hostUdp.isActiveAndVerified
+            )
+
+            // 3. One-way blackhole: peer never replies PONG -> probeReachability MUST fail & stay unverified.
+            assertFalse(
+                "probeReachability must return false when peer does not reply PKT_PROBE_PONG",
+                hostUdp.probeReachability(180L)
+            )
+            assertFalse(hostUdp.isActiveAndVerified)
+
+            // Drain any pings queued during the failed probe before starting the matching responder.
+            rawPeerSocket.soTimeout = 30
+            while (true) {
+                try {
+                    rawPeerSocket.receive(rxPkt)
+                    peerCipher.openInto(rxWire, rxPkt.length, rxPlain)
+                } catch (_: Throwable) {
+                    break
+                }
+            }
+            rawPeerSocket.soTimeout = 500
+
+            // 4. Now echo a matching PKT_PROBE_PONG for hostUdp's probe -> MUST verify.
+            val responder = Thread {
+                val respWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+                val respPlain = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+                val respPkt = DatagramPacket(respWire, respWire.size)
+                var peerTxSeq = 100L
+                val deadline = System.currentTimeMillis() + 800L
+                while (System.currentTimeMillis() < deadline) {
+                    respPkt.length = respWire.size
+                    try {
+                        rawPeerSocket.receive(respPkt)
+                    } catch (_: Throwable) {
+                        continue
+                    }
+                    val opened = peerCipher.openInto(respWire, respPkt.length, respPlain) ?: continue
+                    if (opened.packetType == GamingUdpProtocol.PKT_PROBE_PING &&
+                        opened.plaintextLen >= GamingUdpProtocol.PROBE_PLAINTEXT_SIZE
+                    ) {
+                        val nonce = GamingUdpProtocol.getU64(respPlain, 0)
+                        val tsUs = GamingUdpProtocol.getU64(respPlain, 8)
+                        val outPlain = ByteArray(GamingUdpProtocol.PROBE_PLAINTEXT_SIZE)
+                        val outLen = GamingUdpProtocol.encodeProbe(outPlain, nonce, tsUs)
+                        val outWire = ByteArray(GamingUdpProtocol.UDP_BUFFER_SIZE)
+                        val outWireLen = peerCipher.sealInto(
+                            GamingUdpProtocol.MAGIC_MEDIA,
+                            GamingUdpProtocol.PKT_PROBE_PONG,
+                            packetSeq = peerTxSeq++,
+                            plaintext = outPlain,
+                            plaintextLen = outLen,
+                            outPacket = outWire
+                        )
+                        rawPeerSocket.send(
+                            DatagramPacket(outWire, outWireLen, InetSocketAddress(localhost, hostUdp.localPort))
+                        )
+                        break
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            assertTrue(
+                "probeReachability must succeed once matching PKT_PROBE_PONG is received",
+                hostUdp.probeReachability(500L)
+            )
+            assertTrue(hostUdp.isActiveAndVerified)
+            responder.join(500L)
+        } finally {
+            hostUdp.close()
+            rawPeerSocket.close()
             scope.cancel()
         }
     }

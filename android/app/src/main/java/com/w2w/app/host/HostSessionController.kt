@@ -185,8 +185,11 @@ object HostSessionController {
     fun onRecordAudioPermissionResult(granted: Boolean) {
         if (granted) {
             audioPermDeclinedThisSession = false
-            // If a sharing session is already active, start audio capture live without reconnecting
+            // If a sharing session is already active, upgrade the foreground service type to
+            // MEDIA_PROJECTION | MICROPHONE BEFORE starting HostAudioCapture so Android 14/15/16
+            // does not silently zero-out background playback audio.
             if (isRemoteInputAuthorized()) {
+                ScreenCaptureService.refreshForegroundServiceTypes()
                 updateAudioCaptureState()
                 ScreenCaptureService.applyAudioToggleNow()
             }

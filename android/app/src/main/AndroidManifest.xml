@@ -7,10 +7,11 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Android 13+ 通知与 Android 14+ MediaProjection 前台服务权限 -->
+    <!-- Android 13+ 通知与 Android 14+ MediaProjection / Microphone 前台服务权限 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Android 10+ AudioPlaybackCapture 系统音频采集所需（未授予时视频仍正常工作） -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -43,12 +44,12 @@
             </intent-filter>
         </activity>
 
-        <!-- 被控端屏幕采集前台服务：Android 14+ 强合规 foregroundServiceType="mediaProjection" -->
+        <!-- 被控端屏幕与系统音频采集前台服务：Android 14/15/16 后台音频采集需声明 mediaProjection|microphone（运行时按 RECORD_AUDIO 授予状态动态传参） -->
         <service
             android:name=".host.ScreenCaptureService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
 
         <!-- 被控端无障碍手势与系统导航注入服务（仅用户物理确认后按需放行） -->
         <service

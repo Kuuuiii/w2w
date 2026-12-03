@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -135,9 +136,18 @@ class MainActivity : ComponentActivity() {
         }
         HostSessionController.registerMediaProjectionRequester {
             runOnUiThread {
-                AppLogger.i("MainActivity", "Launching system MediaProjection consent dialog")
+                val useDefaultDisplayConfig = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                AppLogger.i(
+                    "MainActivity",
+                    "Launching system MediaProjection consent dialog (defaultDisplayConfig=$useDefaultDisplayConfig)"
+                )
                 val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                mediaProjectionLauncher.launch(pm.createScreenCaptureIntent())
+                val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    pm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                } else {
+                    pm.createScreenCaptureIntent()
+                }
+                mediaProjectionLauncher.launch(captureIntent)
             }
         }
 

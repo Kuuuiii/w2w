@@ -70,12 +70,46 @@ const WASAPI_REINIT_COOLDOWN: Duration = Duration::from_millis(500);
 
 /// Buffer duration: 10 ms for low-latency 5ms/10ms capture (in 100-ns ReferenceTime units).
 const CAPTURE_BUFFER_HNS: i64 = 100_000;
-/// Buffer duration: 25 ms for low-latency 5ms/10ms playback (in 100-ns ReferenceTime units).
-const PLAYBACK_BUFFER_HNS: i64 = 250_000;
-/// Maximum tolerated playback backlog (25 ms @ 48 kHz = 1200 stereo frames) before dropping frames.
-const MAX_PLAYBACK_PADDING_FRAMES: u32 = 1200;
+/// Buffer duration: 60 ms for low-latency 5ms/10ms playback and 20ms Android HAL bursts
+/// (in 100-ns ReferenceTime units).
+const PLAYBACK_BUFFER_HNS: i64 = 600_000;
+/// Maximum tolerated playback backlog (50 ms @ 48 kHz = 2400 stereo frames) before dropping frames.
+const MAX_PLAYBACK_PADDING_FRAMES: u32 = 2400;
 /// Maximum queued capture samples (30 ms stereo = 2880 i16 samples) to avoid latency buildup.
 const MAX_CAPTURE_QUEUE_SAMPLES: usize = AUDIO_5MS_STEREO_SAMPLES * 6;
+
+/// Brief sleep duration before re-querying `GetCurrentPadding` when buffer space is temporarily
+/// smaller than an incoming audio packet.
+const PLAYBACK_RETRY_SLEEP: Duration = Duration::from_millis(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackWriteAction {
+    WriteFull(u32),
+    WaitAndRetry,
+    DropStale,
+}
+
+/// Decide whether an intact `req_frames` packet fits in the WASAPI render buffer without
+/// mid-frame truncation.
+#[inline]
+fn decide_playback_write(
+    buffer_frames: u32,
+    padding: u32,
+    req_frames: u32,
+    retried: bool,
+) -> PlaybackWriteAction {
+    if req_frames == 0 || padding > MAX_PLAYBACK_PADDING_FRAMES {
+        return PlaybackWriteAction::DropStale;
+    }
+    let avail = buffer_frames.saturating_sub(padding);
+    if avail >= req_frames {
+        PlaybackWriteAction::WriteFull(req_frames)
+    } else if !retried {
+        PlaybackWriteAction::WaitAndRetry
+    } else {
+        PlaybackWriteAction::DropStale
+    }
+}
 
 #[inline]
 fn is_wasapi_device_lost(hr: HResult) -> bool {
@@ -572,16 +606,26 @@ impl WasapiAudioPlayer {
 
         let padding = audio_client_get_current_padding_hr(&self.audio_client)
             .map_err(|hr| ("IAudioClient::GetCurrentPadding", hr))?;
-        // Drop excess backlog if latency exceeds 25ms to keep A/V tightly synchronized.
-        if padding > MAX_PLAYBACK_PADDING_FRAMES {
-            return Ok(());
-        }
-
-        let avail = self.buffer_frames.saturating_sub(padding);
-        let frames_to_write = req_frames.min(avail);
-        if frames_to_write == 0 {
-            return Ok(());
-        }
+        // Avoid silently truncating a packet mid-frame when available space < req_frames:
+        // wait briefly and re-query GetCurrentPadding once; if still insufficient (or backlog
+        // exceeds 50ms), drop the whole stale packet cleanly instead of writing a chopped frame.
+        let frames_to_write =
+            match decide_playback_write(self.buffer_frames, padding, req_frames, false) {
+                PlaybackWriteAction::WriteFull(frames) => frames,
+                PlaybackWriteAction::DropStale => return Ok(()),
+                PlaybackWriteAction::WaitAndRetry => {
+                    std::thread::sleep(PLAYBACK_RETRY_SLEEP);
+                    let retry_padding = audio_client_get_current_padding_hr(&self.audio_client)
+                        .map_err(|hr| ("IAudioClient::GetCurrentPadding", hr))?;
+                    match decide_playback_write(self.buffer_frames, retry_padding, req_frames, true)
+                    {
+                        PlaybackWriteAction::WriteFull(frames) => frames,
+                        PlaybackWriteAction::WaitAndRetry | PlaybackWriteAction::DropStale => {
+                            return Ok(());
+                        }
+                    }
+                }
+            };
 
         let mut dst_ptr: *mut u8 = null_mut();
         // SAFETY: `IAudioRenderClient::GetBuffer` is at vtable slot 3.
@@ -685,6 +729,53 @@ mod tests {
     }
 
     #[test]
+    fn wasapi_playback_buffer_burst_and_no_partial_truncation_policy() {
+        // 60ms playback buffer & 50ms max backlog absorb 20ms Android HAL bursts (4 x 5ms packets).
+        assert_eq!(PLAYBACK_BUFFER_HNS, 600_000);
+        assert_eq!(MAX_PLAYBACK_PADDING_FRAMES, 2400);
+
+        let buffer_frames = 2880; // 60ms @ 48kHz
+        let frame_5ms = 240; // 5ms @ 48kHz
+
+        // 4 x 5ms back-to-back burst (960 frames) must all write intact without truncation or drop.
+        for burst_idx in 0..4u32 {
+            let padding = burst_idx * frame_5ms;
+            assert_eq!(
+                decide_playback_write(buffer_frames, padding, frame_5ms, false),
+                PlaybackWriteAction::WriteFull(frame_5ms)
+            );
+        }
+
+        // Partial room (avail < req_frames): retry once, then drop whole packet — never truncate!
+        let tight_buffer = 1200;
+        let tight_padding = 1100; // avail = 100 < 240
+        assert_eq!(
+            decide_playback_write(tight_buffer, tight_padding, frame_5ms, false),
+            PlaybackWriteAction::WaitAndRetry
+        );
+        assert_eq!(
+            decide_playback_write(tight_buffer, tight_padding, frame_5ms, true),
+            PlaybackWriteAction::DropStale
+        );
+
+        // Backlog above 50ms (2400 frames) drops cleanly immediately.
+        assert_eq!(
+            decide_playback_write(
+                buffer_frames,
+                MAX_PLAYBACK_PADDING_FRAMES + 1,
+                frame_5ms,
+                false
+            ),
+            PlaybackWriteAction::DropStale
+        );
+        // Zero-length packet drops cleanly.
+        assert_eq!(
+            decide_playback_write(buffer_frames, 0, 0, false),
+            PlaybackWriteAction::DropStale
+        );
+    }
+
+    #[test]
     fn wasapi_loopback_capturer_and_player_init_and_process_silence() {
         // Initialize WASAPI loopback capturer (skip gracefully only if headless CI lacks endpoints).
         let mut cap = match WasapiLoopbackCapturer::new() {
@@ -707,7 +798,7 @@ mod tests {
             .capture_10ms_pcm(&mut pcm_in)
             .expect("capture_10ms_pcm should not error");
 
-        // Initialize WASAPI player and submit silent 5ms & 10ms frames.
+        // Initialize WASAPI player and submit a 20ms burst (4 x 5ms) plus 10ms frames cleanly.
         let mut player = match WasapiAudioPlayer::new() {
             Ok(p) => p,
             Err(AudioError::Unavailable(_)) => return,
@@ -721,9 +812,11 @@ mod tests {
             .play_pcm(&[0i16; AUDIO_5MS_STEREO_SAMPLES])
             .expect("muted 5ms play_pcm should succeed");
         player.set_muted(false);
-        player
-            .play_pcm(&[0i16; AUDIO_5MS_STEREO_SAMPLES])
-            .expect("unmuted silent 5ms play_pcm should succeed");
+        for _ in 0..4 {
+            player
+                .play_pcm(&[0i16; AUDIO_5MS_STEREO_SAMPLES])
+                .expect("unmuted silent 5ms burst play_pcm should succeed");
+        }
         player
             .play_pcm(&[0i16; AUDIO_10MS_STEREO_SAMPLES])
             .expect("unmuted silent 10ms play_pcm should succeed");
