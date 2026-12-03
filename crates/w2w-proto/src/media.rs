@@ -17,6 +17,15 @@ pub const FRAME_FLAG_ROTATION_MASK: u8 = 0x06;
 /// Bit 3 in `MediaFrameHeader::flags` marks a frame produced in Gaming Mode (ultra-low latency).
 pub const FRAME_FLAG_GAMING_MODE: u8 = 0x08;
 
+/// Bit 4 in `MediaFrameHeader::flags` marks a Gradual Decoding Refresh (GDR) intra-refresh wave frame.
+pub const FRAME_FLAG_INTRA_REFRESH: u8 = 0x10;
+
+/// Bit 5 in `MediaFrameHeader::flags` marks an HDR10 (BT.2020 + ST.2084 PQ) frame.
+pub const FRAME_FLAG_HDR10_PQ: u8 = 0x20;
+
+/// Bit 6 in `MediaFrameHeader::flags` marks a 4:4:4 chroma subsampling frame.
+pub const FRAME_FLAG_CHROMA_444: u8 = 0x40;
+
 /// Maximum safe single-frame payload size (32 MiB) to guard against malformed headers.
 pub const MAX_MEDIA_FRAME_PAYLOAD: usize = 32 * 1024 * 1024;
 
@@ -88,6 +97,21 @@ impl MediaFrameHeader {
     /// Returns true if bit 3 (`FRAME_FLAG_GAMING_MODE`) is set.
     pub fn is_gaming_mode(&self) -> bool {
         (self.flags & FRAME_FLAG_GAMING_MODE) != 0
+    }
+
+    /// Returns true if bit 4 (`FRAME_FLAG_INTRA_REFRESH`) is set.
+    pub fn is_intra_refresh(&self) -> bool {
+        (self.flags & FRAME_FLAG_INTRA_REFRESH) != 0
+    }
+
+    /// Returns true if bit 5 (`FRAME_FLAG_HDR10_PQ`) is set.
+    pub fn is_hdr10_pq(&self) -> bool {
+        (self.flags & FRAME_FLAG_HDR10_PQ) != 0
+    }
+
+    /// Returns true if bit 6 (`FRAME_FLAG_CHROMA_444`) is set.
+    pub fn is_chroma_444(&self) -> bool {
+        (self.flags & FRAME_FLAG_CHROMA_444) != 0
     }
 
     /// Decode clockwise rotation in degrees (`0`, `90`, `180`, or `270`) from `flags` bits 1..=2.

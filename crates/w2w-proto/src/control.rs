@@ -38,18 +38,155 @@ pub const CAP_HDR10: u32 = 1 << 9;
 /// Capability flag: peer supports real-time audio streaming (`AudioFrame` + `ControlMessage::AudioConfig`).
 pub const CAP_AUDIO: u32 = 1 << 10;
 
-/// Combined capability bitmask advertised by this build.
-pub const LOCAL_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST
+/// Capability flag: peer supports AV1 video coding.
+pub const CAP_CODEC_AV1: u32 = 1 << 11;
+
+/// Capability flag: peer supports 4:4:4 chroma subsampling.
+pub const CAP_CHROMA_444: u32 = 1 << 12;
+
+/// Capability flag: peer supports interleaved Cauchy Reed-Solomon FEC (`UdpPacketType::RsFecParity`).
+pub const CAP_FEC_RS: u32 = 1 << 13;
+
+/// Capability flag: peer supports Opus audio bitstream negotiation.
+pub const CAP_AUDIO_OPUS: u32 = 1 << 14;
+
+/// Capability flag: peer supports bidirectional microphone uplink (`UdpPacketType::MicAudioData`).
+pub const CAP_BIDIR_MIC: u32 = 1 << 15;
+
+/// Capability flag: peer supports virtual gamepad input (`GamingInputOpcode::GamepadState`).
+pub const CAP_GAMEPAD: u32 = 1 << 16;
+
+/// Capability flag: peer supports gamepad rumble feedback (`UdpPacketType::GamepadRumble`).
+pub const CAP_GAMEPAD_RUMBLE: u32 = 1 << 17;
+
+/// Capability flag: peer supports multi-monitor enumeration & switching (`DisplayList`/`SelectDisplay`).
+pub const CAP_MULTI_MONITOR: u32 = 1 << 18;
+
+/// Capability flag: peer supports DirectStream TCP `"WE"` 1-RTT AEAD framing.
+pub const CAP_TCP_AEAD: u32 = 1 << 19;
+
+/// Capability flag: peer supports per-frame pipeline stage telemetry (`UdpPacketType::FrameTelemetry`).
+pub const CAP_STAGE_TELEMETRY: u32 = 1 << 20;
+
+/// Capability flag: peer supports explicit color metadata signaling (`ControlMessage::VideoColorMetadata`).
+pub const CAP_COLOR_METADATA: u32 = 1 << 21;
+
+/// Capability flag: peer supports subframe slice streaming (`UdpPacketType::MediaSliceData`).
+pub const CAP_SUBFRAME_SLICE: u32 = 1 << 22;
+
+/// Permanently forbidden capability sign bit (`1 << 31`).
+///
+/// Never set so that capability bitmasks remain non-negative when bridged across signed 32-bit
+/// runtimes (e.g. JVM/Kotlin `Int`). Always strip with [`sanitize_capabilities`].
+pub const CAP_FORBIDDEN_SIGN_BIT: u32 = 1 << 31;
+
+/// Strip the permanently forbidden sign bit (`1 << 31`) from a capability bitmask.
+#[inline]
+pub const fn sanitize_capabilities(caps: u32) -> u32 {
+    caps & !CAP_FORBIDDEN_SIGN_BIT
+}
+
+/// Conservative baseline capabilities guaranteed by the core wire implementation without
+/// claiming hardware-dependent features (HEVC, AV1, HDR10, GDR, 4:4:4, gamepad, etc.).
+pub const BASELINE_CAPABILITIES: u32 = CAP_KEYFRAME_REQUEST
     | CAP_DISPLAY_INFO
     | CAP_LOW_LATENCY
     | CAP_UDP_MEDIA
     | CAP_BINARY_INPUT
     | CAP_FEC
     | CAP_GAMING_240HZ
-    | CAP_CODEC_HEVC
-    | CAP_INTRA_REFRESH
-    | CAP_HDR10
-    | CAP_AUDIO;
+    | CAP_AUDIO
+    | CAP_FEC_RS
+    | CAP_TCP_AEAD
+    | CAP_STAGE_TELEMETRY;
+
+/// Default conservative capability bitmask advertised when dynamic probing is not composed.
+pub const LOCAL_CAPABILITIES: u32 = BASELINE_CAPABILITIES;
+
+/// Hardware/platform probe results used by [`compose_capabilities`] to construct an honest
+/// runtime capability bitmask (never statically claiming unsupported hardware features).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapabilityProbeInput {
+    pub codec_hevc: bool,
+    pub intra_refresh: bool,
+    pub hdr10: bool,
+    pub codec_av1: bool,
+    pub chroma_444: bool,
+    pub audio_opus: bool,
+    pub bidir_mic: bool,
+    pub gamepad: bool,
+    pub gamepad_rumble: bool,
+    pub multi_monitor: bool,
+    pub color_metadata: bool,
+    pub subframe_slice: bool,
+}
+
+/// Compose an honest runtime capability bitmask from [`BASELINE_CAPABILITIES`] and hardware
+/// probe results, guaranteeing [`CAP_FORBIDDEN_SIGN_BIT`] (`1 << 31`) is cleared.
+pub const fn compose_capabilities(probe: &CapabilityProbeInput) -> u32 {
+    let mut caps = BASELINE_CAPABILITIES;
+    if probe.codec_hevc {
+        caps |= CAP_CODEC_HEVC;
+    }
+    if probe.intra_refresh {
+        caps |= CAP_INTRA_REFRESH;
+    }
+    if probe.hdr10 {
+        caps |= CAP_HDR10;
+    }
+    if probe.codec_av1 {
+        caps |= CAP_CODEC_AV1;
+    }
+    if probe.chroma_444 {
+        caps |= CAP_CHROMA_444;
+    }
+    if probe.audio_opus {
+        caps |= CAP_AUDIO_OPUS;
+    }
+    if probe.bidir_mic {
+        caps |= CAP_BIDIR_MIC;
+    }
+    if probe.gamepad {
+        caps |= CAP_GAMEPAD;
+    }
+    if probe.gamepad_rumble {
+        caps |= CAP_GAMEPAD_RUMBLE;
+    }
+    if probe.multi_monitor {
+        caps |= CAP_MULTI_MONITOR;
+    }
+    if probe.color_metadata {
+        caps |= CAP_COLOR_METADATA;
+    }
+    if probe.subframe_slice {
+        caps |= CAP_SUBFRAME_SLICE;
+    }
+    sanitize_capabilities(caps)
+}
+
+/// Asymmetric codec capability bitmask (`u16`) used in [`ControlMessage::DisplayCapabilities`].
+pub const CODEC_BIT_H264_8_420: u16 = 1 << 0;
+pub const CODEC_BIT_HEVC_8_420: u16 = 1 << 1;
+pub const CODEC_BIT_HEVC_10_420: u16 = 1 << 2;
+pub const CODEC_BIT_AV1_8_420: u16 = 1 << 3;
+pub const CODEC_BIT_AV1_10_420: u16 = 1 << 4;
+pub const CODEC_BIT_H264_8_444: u16 = 1 << 5;
+pub const CODEC_BIT_HEVC_8_444: u16 = 1 << 6;
+pub const CODEC_BIT_HEVC_10_444: u16 = 1 << 7;
+pub const CODEC_BIT_AV1_8_444: u16 = 1 << 8;
+pub const CODEC_BIT_AV1_10_444: u16 = 1 << 9;
+
+/// Single monitor entry advertised in [`ControlMessage::DisplayList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayEntry {
+    pub id: String,
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u16,
+    pub primary: bool,
+    pub hdr10: bool,
+}
 
 fn default_one_f32() -> f32 {
     1.0
@@ -146,6 +283,18 @@ pub enum ControlMessage {
         max_refresh_hz: u16,
         supports_hevc: bool,
         supports_hdr10: bool,
+        #[serde(default)]
+        enc_codecs: u16,
+        #[serde(default)]
+        dec_codecs: u16,
+        #[serde(default)]
+        hdr10_display: bool,
+        #[serde(default)]
+        supports_gdr_enc: bool,
+        #[serde(default)]
+        supports_gdr_dec: bool,
+        #[serde(default)]
+        gamepad_backend: String,
     },
     /// Offer to open a direct encrypted UDP Gaming Mode media/input channel.
     GamingChannelOffer {
@@ -178,6 +327,35 @@ pub enum ControlMessage {
         channels: u8,
         codec: AudioCodec,
         frame_duration_ms: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_duration_us: Option<u32>,
+    },
+    /// Host-advertised list of available monitors and active switching capability.
+    DisplayList {
+        active_id: String,
+        /// `"direct_switch"` or `"portal_reprompt"`.
+        switch_mode: String,
+        displays: Vec<DisplayEntry>,
+    },
+    /// Controller request to switch the host capture source to a specific display.
+    SelectDisplay { display_id: String },
+    /// Host response indicating whether a [`ControlMessage::SelectDisplay`] succeeded.
+    DisplaySwitchResult {
+        display_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Explicit video colorimetry and HDR10 static metadata for the active stream.
+    VideoColorMetadata {
+        bit_depth: u8,
+        chroma: String,
+        primaries: u8,
+        transfer: u8,
+        matrix: u8,
+        full_range: bool,
+        max_cll: u16,
+        max_fall: u16,
     },
 }
 
@@ -349,6 +527,7 @@ impl ControlMessage {
                 sample_rate_hz,
                 channels,
                 frame_duration_ms,
+                frame_duration_us,
                 ..
             } => {
                 if *sample_rate_hz == 0 {
@@ -365,6 +544,65 @@ impl ControlMessage {
                     return Err(ProtoError::InvalidField(format!(
                         "enabled audio_config frame_duration_ms must be 1..=100, got {frame_duration_ms}"
                     )));
+                }
+                if let Some(us) = frame_duration_us {
+                    if !(1_000..=100_000).contains(us) {
+                        return Err(ProtoError::InvalidField(format!(
+                            "enabled audio_config frame_duration_us must be 1_000..=100_000, got {us}"
+                        )));
+                    }
+                }
+            }
+            ControlMessage::DisplayList {
+                switch_mode,
+                displays,
+                ..
+            } => {
+                if switch_mode != "direct_switch" && switch_mode != "portal_reprompt" {
+                    return Err(ProtoError::InvalidField(format!(
+                        "display_list switch_mode must be 'direct_switch' or 'portal_reprompt', got '{switch_mode}'"
+                    )));
+                }
+                for d in displays {
+                    if d.id.trim().is_empty() {
+                        return Err(ProtoError::InvalidField(
+                            "display_list entry id must not be empty".into(),
+                        ));
+                    }
+                    if d.width == 0 || d.height == 0 || d.refresh_hz == 0 {
+                        return Err(ProtoError::InvalidField(format!(
+                            "display_list entry '{}' dimensions/refresh must be non-zero ({}x{}@{}Hz)",
+                            d.id, d.width, d.height, d.refresh_hz
+                        )));
+                    }
+                }
+            }
+            ControlMessage::SelectDisplay { display_id } => {
+                if display_id.trim().is_empty() {
+                    return Err(ProtoError::InvalidField(
+                        "select_display display_id must not be empty".into(),
+                    ));
+                }
+            }
+            ControlMessage::DisplaySwitchResult { display_id, .. } => {
+                if display_id.trim().is_empty() {
+                    return Err(ProtoError::InvalidField(
+                        "display_switch_result display_id must not be empty".into(),
+                    ));
+                }
+            }
+            ControlMessage::VideoColorMetadata {
+                bit_depth, chroma, ..
+            } => {
+                if !matches!(*bit_depth, 8 | 10 | 12) {
+                    return Err(ProtoError::InvalidField(format!(
+                        "video_color_metadata bit_depth must be 8, 10, or 12, got {bit_depth}"
+                    )));
+                }
+                if chroma.trim().is_empty() {
+                    return Err(ProtoError::InvalidField(
+                        "video_color_metadata chroma must not be empty".into(),
+                    ));
                 }
             }
             _ => {}
@@ -424,7 +662,11 @@ impl ControlMessage {
             | "gaming_channel_offer"
             | "gaming_channel_accept"
             | "gaming_mode_config"
-            | "audio_config" => {
+            | "audio_config"
+            | "display_list"
+            | "select_display"
+            | "display_switch_result"
+            | "video_color_metadata" => {
                 let msg: Self = serde_json::from_value(value)?;
                 msg.validate()?;
                 Ok(Some(msg))

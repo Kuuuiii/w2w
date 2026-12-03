@@ -1,7 +1,7 @@
 //! Fixed 24-byte big-endian binary Gaming Mode input packets (`"W2I"` envelope).
 
 use crate::error::ProtoError;
-use crate::gaming::UDP_INPUT_PAYLOAD_LEN;
+use crate::gaming::{GAMEPAD_MAX_PAD_IDX, UDP_INPUT_PAYLOAD_LEN};
 
 /// Opcode byte (`UdpEnvelopeHeader::packet_type`) when `magic == UDP_INPUT_MAGIC` (`"W2I"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,7 +50,8 @@ impl TryFrom<u8> for GamingInputOpcode {
 /// - `KeyScan` (`0x03`): `[8] hid_usage:u8`, `[9] pressed:u8 (0/1)`, `[10] modifiers:u8`,
 ///   `[11] active_count:u8 (0..=6)`, `[12..18] active_keys:[u8;6]`, `[18..24] 0`
 /// - `GamepadState` (`0x04`): `[8..10] buttons:u16`, `[10] lt:u8`, `[11] rt:u8`,
-///   `[12..14] lx:i16`, `[14..16] ly:i16`, `[16..18] rx:i16`, `[18..20] ry:i16`, `[20..24] 0`
+///   `[12..14] lx:i16`, `[14..16] ly:i16`, `[16..18] rx:i16`, `[18..20] ry:i16`,
+///   `[20] pad_idx:u8 (0..=3)`, `[21] flags:u8 (bit0=CONNECTED)`, `[22..24] 0`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GamingInputPacket {
     MouseRel {
@@ -91,6 +92,8 @@ pub enum GamingInputPacket {
         ly: i16,
         rx: i16,
         ry: i16,
+        pad_idx: u8,
+        flags: u8,
     },
 }
 
@@ -203,7 +206,14 @@ impl GamingInputPacket {
                 ly,
                 rx,
                 ry,
+                pad_idx,
+                flags,
             } => {
+                if pad_idx > GAMEPAD_MAX_PAD_IDX {
+                    return Err(ProtoError::InvalidField(format!(
+                        "gamepad_state pad_idx {pad_idx} exceeds max {GAMEPAD_MAX_PAD_IDX}"
+                    )));
+                }
                 dst[0..4].copy_from_slice(&input_seq.to_be_bytes());
                 dst[4..8].copy_from_slice(&ts_us_low.to_be_bytes());
                 dst[8..10].copy_from_slice(&buttons.to_be_bytes());
@@ -213,6 +223,8 @@ impl GamingInputPacket {
                 dst[14..16].copy_from_slice(&ly.to_be_bytes());
                 dst[16..18].copy_from_slice(&rx.to_be_bytes());
                 dst[18..20].copy_from_slice(&ry.to_be_bytes());
+                dst[20] = pad_idx;
+                dst[21] = flags;
             }
         }
         Ok(UDP_INPUT_PAYLOAD_LEN)
@@ -267,17 +279,27 @@ impl GamingInputPacket {
                     active_keys,
                 })
             }
-            GamingInputOpcode::GamepadState => Ok(GamingInputPacket::GamepadState {
-                input_seq,
-                ts_us_low,
-                buttons: u16::from_be_bytes([src[8], src[9]]),
-                lt: src[10],
-                rt: src[11],
-                lx: i16::from_be_bytes([src[12], src[13]]),
-                ly: i16::from_be_bytes([src[14], src[15]]),
-                rx: i16::from_be_bytes([src[16], src[17]]),
-                ry: i16::from_be_bytes([src[18], src[19]]),
-            }),
+            GamingInputOpcode::GamepadState => {
+                let pad_idx = src[20];
+                if pad_idx > GAMEPAD_MAX_PAD_IDX {
+                    return Err(ProtoError::InvalidField(format!(
+                        "gamepad_state pad_idx {pad_idx} exceeds max {GAMEPAD_MAX_PAD_IDX}"
+                    )));
+                }
+                Ok(GamingInputPacket::GamepadState {
+                    input_seq,
+                    ts_us_low,
+                    buttons: u16::from_be_bytes([src[8], src[9]]),
+                    lt: src[10],
+                    rt: src[11],
+                    lx: i16::from_be_bytes([src[12], src[13]]),
+                    ly: i16::from_be_bytes([src[14], src[15]]),
+                    rx: i16::from_be_bytes([src[16], src[17]]),
+                    ry: i16::from_be_bytes([src[18], src[19]]),
+                    pad_idx,
+                    flags: src[21],
+                })
+            }
         }
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod crypto_provider;
 pub mod diagnostics;
+pub mod direct_aead;
 pub mod direct_signal;
 pub mod discovery;
 pub mod error;
@@ -13,6 +14,14 @@ pub mod rtc;
 pub mod security;
 
 pub use diagnostics::{diagnose_connection, diagnose_single_endpoint};
+pub use direct_aead::{
+    compute_we_sas, compute_we_transcript, WeCipher, WeHello, WeRateLimiter, WeReassembler,
+    WeRecordHeader, WeRecordType, WeRole, WeSessionKeys, WE_FAIL_COOLDOWN, WE_GCM_TAG_LEN,
+    WE_HANDSHAKE_TIMEOUT, WE_HELLO_FLAG_SENDER_IS_HOST, WE_HELLO_LEN, WE_MAGIC,
+    WE_MAX_CONSECUTIVE_FAILS, WE_MAX_REASSEMBLED_AUDIO, WE_MAX_REASSEMBLED_CONTROL,
+    WE_MAX_REASSEMBLED_FRAME, WE_MAX_RECORD_PLAINTEXT, WE_MAX_UNAUTH_CONCURRENT,
+    WE_RECORD_HEADER_LEN, WE_REC_FLAG_MORE_FRAGMENTS, WE_VERSION,
+};
 pub use direct_signal::{DirectSignalClient, DirectSignalHost, OfflineSignalExchange};
 pub use discovery::{
     build_binding_request, build_binding_response, classify_interface_ip, classify_nat,
@@ -24,12 +33,14 @@ pub use discovery::{
 };
 pub use error::CoreError;
 pub use gaming_udp::{
-    decode_pubkey_sec1_b64, derive_gaming_keys, handle_probe_ping, probe_udp_peer, CcDecision,
-    CompletedFrameMeta, DelayGradientCC, FecStripeBuilder, GamingCipher, GamingKeypair,
+    cauchy_coeff, compute_group_count, compute_k_group, compute_p_group, decode_pubkey_sec1_b64,
+    derive_gaming_keys, handle_probe_ping, probe_udp_peer, CauchyRsDecoder, CauchyRsEncoder,
+    CcDecision, CompletedFrameMeta, DelayGradientCC, FecStripeBuilder, GamingCipher, GamingKeypair,
     GamingSessionKeys, GamingUdpSocket, HighResPacer, ReassemblyAction, RetransmitFrameMeta,
     UdpMediaReassembler, UdpRetransmitRing, DEFAULT_RETRANSMIT_SLOT_CAPACITY,
     DEFAULT_SLOT_CAPACITY, GAMING_UDP_SOCKET_BUF_BYTES, MAX_PARITY_SHARDS, MAX_SHARDS_PER_FRAME,
-    NACK_RTT_THRESHOLD_US, REASSEMBLER_SLOTS, RETRANSMIT_RING_SLOTS,
+    NACK_RTT_THRESHOLD_US, REASSEMBLER_SLOTS, RETRANSMIT_RING_SLOTS, RS_MAX_GROUPS, RS_MAX_K,
+    RS_MAX_P, UDP_ANTI_REPLAY_WINDOW,
 };
 pub use rtc::{
     RtcRole, RtcSessionEvent, W2wRtcSession, CONTROL_CHANNEL_LABEL, MAX_DC_CHUNK_PAYLOAD,

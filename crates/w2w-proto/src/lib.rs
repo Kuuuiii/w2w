@@ -10,15 +10,21 @@ pub mod signal;
 pub mod types;
 
 pub use audio::{
-    ima_adpcm_encoded_len, AudioCodec, AudioFrame, AudioFrameHeader, ImaAdpcmDecoder,
-    ImaAdpcmEncoder, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC, DEFAULT_AUDIO_CHANNELS,
-    DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE, IMA_INDEX_TABLE, IMA_STEP_TABLE,
-    MAX_AUDIO_FRAME_PAYLOAD,
+    ima_adpcm_encoded_len, AudioCodec, AudioFrame, AudioFrameHeader, AudioPlc, ImaAdpcmDecoder,
+    ImaAdpcmEncoder, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC, AUDIO_PLC_MAX_SAMPLES,
+    DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_FRAME_SAMPLES_5MS,
+    DEFAULT_AUDIO_SAMPLE_RATE, IMA_INDEX_TABLE, IMA_STEP_TABLE, MAX_AUDIO_FRAME_PAYLOAD,
 };
 pub use control::{
-    AndroidNavButton, ControlMessage, PointerAction, CAP_AUDIO, CAP_BINARY_INPUT, CAP_CODEC_HEVC,
-    CAP_DISPLAY_INFO, CAP_FEC, CAP_GAMING_240HZ, CAP_HDR10, CAP_INTRA_REFRESH,
-    CAP_KEYFRAME_REQUEST, CAP_LOW_LATENCY, CAP_UDP_MEDIA, LOCAL_CAPABILITIES,
+    compose_capabilities, sanitize_capabilities, AndroidNavButton, CapabilityProbeInput,
+    ControlMessage, DisplayEntry, PointerAction, BASELINE_CAPABILITIES, CAP_AUDIO, CAP_AUDIO_OPUS,
+    CAP_BIDIR_MIC, CAP_BINARY_INPUT, CAP_CHROMA_444, CAP_CODEC_AV1, CAP_CODEC_HEVC,
+    CAP_COLOR_METADATA, CAP_DISPLAY_INFO, CAP_FEC, CAP_FEC_RS, CAP_FORBIDDEN_SIGN_BIT, CAP_GAMEPAD,
+    CAP_GAMEPAD_RUMBLE, CAP_GAMING_240HZ, CAP_HDR10, CAP_INTRA_REFRESH, CAP_KEYFRAME_REQUEST,
+    CAP_LOW_LATENCY, CAP_MULTI_MONITOR, CAP_STAGE_TELEMETRY, CAP_SUBFRAME_SLICE, CAP_TCP_AEAD,
+    CAP_UDP_MEDIA, CODEC_BIT_AV1_10_420, CODEC_BIT_AV1_10_444, CODEC_BIT_AV1_8_420,
+    CODEC_BIT_AV1_8_444, CODEC_BIT_H264_8_420, CODEC_BIT_H264_8_444, CODEC_BIT_HEVC_10_420,
+    CODEC_BIT_HEVC_10_444, CODEC_BIT_HEVC_8_420, CODEC_BIT_HEVC_8_444, LOCAL_CAPABILITIES,
 };
 pub use diagnostics::{
     compute_sas_code, DiagnosticSeverity, DiagnosticTriplet, NatType, NetworkProfile,
@@ -26,16 +32,22 @@ pub use diagnostics::{
 pub use error::ProtoError;
 pub use gaming::{
     hid_usage_to_win_scancode, hid_usage_to_win_vk, win_vk_to_hid_usage, FecParityHeader,
-    FeedbackPacket, GamingInputOpcode, GamingInputPacket, KeyChange, KeyDelta6Kro, KeyState6Kro,
-    MediaDataHeader, NackPacket, ProbePacket, UdpEnvelopeHeader, UdpPacketType,
-    FEEDBACK_FLAG_REQUEST_IDR, UDP_ENVELOPE_HEADER_LEN, UDP_FEC_HEADER_LEN, UDP_FEEDBACK_LEN,
-    UDP_GCM_TAG_LEN, UDP_INPUT_MAGIC, UDP_INPUT_PAYLOAD_LEN, UDP_MAX_DATAGRAM_LEN,
-    UDP_MAX_PLAINTEXT_LEN, UDP_MAX_SHARD_PAYLOAD, UDP_MEDIA_DATA_HEADER_LEN, UDP_MEDIA_MAGIC,
-    UDP_NACK_MAX_MISSING, UDP_PROBE_LEN,
+    FeedbackPacket, FrameTelemetryPacket, GamepadRumblePacket, GamingInputOpcode,
+    GamingInputPacket, KeyChange, KeyDelta6Kro, KeyState6Kro, MediaDataHeader, MediaSliceHeader,
+    NackPacket, ProbePacket, RsFecParityHeader, UdpEnvelopeHeader, UdpPacketType,
+    FEEDBACK_FLAG_BURST_LOSS, FEEDBACK_FLAG_REQUEST_GDR, FEEDBACK_FLAG_REQUEST_IDR,
+    GAMEPAD_FLAG_CONNECTED, GAMEPAD_MAX_PAD_IDX, GAMEPAD_RUMBLE_FLAG_STOP_ALL,
+    GAMEPAD_RUMBLE_MAX_DURATION_MS, MEDIA_SLICE_FLAG_FRAME_END, MEDIA_SLICE_FLAG_GDR_WAVE,
+    RS_FEC_PROFILE_CAUCHY_GF256, UDP_ENVELOPE_HEADER_LEN, UDP_FEC_HEADER_LEN, UDP_FEEDBACK_LEN,
+    UDP_FRAME_TELEMETRY_LEN, UDP_GAMEPAD_RUMBLE_LEN, UDP_GCM_TAG_LEN, UDP_INPUT_MAGIC,
+    UDP_INPUT_PAYLOAD_LEN, UDP_MAX_DATAGRAM_LEN, UDP_MAX_PLAINTEXT_LEN, UDP_MAX_SHARD_PAYLOAD,
+    UDP_MAX_SLICE_SHARD_PAYLOAD, UDP_MEDIA_DATA_HEADER_LEN, UDP_MEDIA_MAGIC,
+    UDP_MEDIA_SLICE_HEADER_LEN, UDP_NACK_MAX_MISSING, UDP_PROBE_LEN, UDP_RS_FEC_HEADER_LEN,
 };
 pub use media::{
     MediaChunk, MediaFrame, MediaFrameHeader, MediaFrameReassembler, VideoCodec,
-    FRAME_FLAG_GAMING_MODE, FRAME_FLAG_KEYFRAME, FRAME_FLAG_ROTATION_MASK, MAX_MEDIA_FRAME_PAYLOAD,
+    FRAME_FLAG_CHROMA_444, FRAME_FLAG_GAMING_MODE, FRAME_FLAG_HDR10_PQ, FRAME_FLAG_INTRA_REFRESH,
+    FRAME_FLAG_KEYFRAME, FRAME_FLAG_ROTATION_MASK, MAX_MEDIA_FRAME_PAYLOAD,
 };
 pub use signal::{decode_signal, encode_signal, CompactSignal, SignalRole};
 pub use types::{
@@ -231,7 +243,7 @@ mod tests {
             }
         );
 
-        // Capability bitmask sanity check
+        // Capability bitmask sanity check (conservative baseline; bit 31 never set)
         assert_eq!(
             LOCAL_CAPABILITIES,
             CAP_KEYFRAME_REQUEST
@@ -241,11 +253,13 @@ mod tests {
                 | CAP_BINARY_INPUT
                 | CAP_FEC
                 | CAP_GAMING_240HZ
-                | CAP_CODEC_HEVC
-                | CAP_INTRA_REFRESH
-                | CAP_HDR10
                 | CAP_AUDIO
+                | CAP_FEC_RS
+                | CAP_TCP_AEAD
+                | CAP_STAGE_TELEMETRY
         );
+        assert_eq!(LOCAL_CAPABILITIES & CAP_FORBIDDEN_SIGN_BIT, 0);
+        assert_eq!(sanitize_capabilities(u32::MAX), !CAP_FORBIDDEN_SIGN_BIT);
     }
 
     #[test]
@@ -367,6 +381,12 @@ mod tests {
                 max_refresh_hz: 240,
                 supports_hevc: true,
                 supports_hdr10: true,
+                enc_codecs: CODEC_BIT_H264_8_420 | CODEC_BIT_HEVC_10_420 | CODEC_BIT_AV1_10_420,
+                dec_codecs: CODEC_BIT_H264_8_420 | CODEC_BIT_HEVC_10_420,
+                hdr10_display: true,
+                supports_gdr_enc: true,
+                supports_gdr_dec: true,
+                gamepad_backend: "vigem".into(),
             },
             ControlMessage::GamingChannelOffer {
                 udp_port: 47910,
@@ -407,7 +427,8 @@ mod tests {
                 sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE,
                 channels: DEFAULT_AUDIO_CHANNELS,
                 codec: AudioCodec::Adpcm,
-                frame_duration_ms: 10,
+                frame_duration_ms: 5,
+                frame_duration_us: Some(5_000),
             },
             ControlMessage::AudioConfig {
                 enabled: false,
@@ -415,6 +436,54 @@ mod tests {
                 channels: 0,
                 codec: AudioCodec::Adpcm,
                 frame_duration_ms: 0,
+                frame_duration_us: None,
+            },
+            ControlMessage::DisplayList {
+                active_id: "mon-0".into(),
+                switch_mode: "direct_switch".into(),
+                displays: vec![
+                    DisplayEntry {
+                        id: "mon-0".into(),
+                        name: "Primary OLED".into(),
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: 240,
+                        primary: true,
+                        hdr10: true,
+                    },
+                    DisplayEntry {
+                        id: "mon-1".into(),
+                        name: "Side IPS".into(),
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 144,
+                        primary: false,
+                        hdr10: false,
+                    },
+                ],
+            },
+            ControlMessage::SelectDisplay {
+                display_id: "mon-1".into(),
+            },
+            ControlMessage::DisplaySwitchResult {
+                display_id: "mon-1".into(),
+                ok: true,
+                reason: None,
+            },
+            ControlMessage::DisplaySwitchResult {
+                display_id: "mon-9".into(),
+                ok: false,
+                reason: Some("not found".into()),
+            },
+            ControlMessage::VideoColorMetadata {
+                bit_depth: 10,
+                chroma: "420".into(),
+                primaries: 9, // BT.2020
+                transfer: 16, // ST.2084 PQ
+                matrix: 9,    // BT.2020 NCL
+                full_range: false,
+                max_cll: 1000,
+                max_fall: 400,
             },
         ];
 
@@ -427,6 +496,25 @@ mod tests {
             );
         }
 
+        // Backward compat: v1.3 DisplayCapabilities without v1.4 fields deserializes with defaults
+        let v13_caps = br#"{"type":"display_capabilities","max_width":1920,"max_height":1080,"max_refresh_hz":120,"supports_hevc":true,"supports_hdr10":false}"#;
+        assert_eq!(
+            ControlMessage::from_json_bytes(v13_caps).unwrap(),
+            ControlMessage::DisplayCapabilities {
+                max_width: 1920,
+                max_height: 1080,
+                max_refresh_hz: 120,
+                supports_hevc: true,
+                supports_hdr10: false,
+                enc_codecs: 0,
+                dec_codecs: 0,
+                hdr10_display: false,
+                supports_gdr_enc: false,
+                supports_gdr_dec: false,
+                gamepad_backend: String::new(),
+            }
+        );
+
         // Reject invalid enabled AudioConfig (channels = 3)
         let bad_audio = ControlMessage::AudioConfig {
             enabled: true,
@@ -434,16 +522,42 @@ mod tests {
             channels: 3,
             codec: AudioCodec::Adpcm,
             frame_duration_ms: 10,
+            frame_duration_us: None,
         };
         assert!(bad_audio.to_json_bytes().is_err());
 
-        // UdpPacketType::AudioData wire roundtrip
-        assert_eq!(UdpPacketType::AudioData.as_u8(), 0x07);
-        assert_eq!(
-            UdpPacketType::try_from(0x07).unwrap(),
-            UdpPacketType::AudioData
-        );
-        assert!(UdpPacketType::try_from(0x08).is_err());
+        // Reject invalid AudioConfig frame_duration_us
+        let bad_audio_us = ControlMessage::AudioConfig {
+            enabled: true,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            codec: AudioCodec::Adpcm,
+            frame_duration_ms: 5,
+            frame_duration_us: Some(500),
+        };
+        assert!(bad_audio_us.to_json_bytes().is_err());
+
+        // Reject invalid switch_mode in DisplayList
+        let bad_list = ControlMessage::DisplayList {
+            active_id: "m0".into(),
+            switch_mode: "invalid_mode".into(),
+            displays: vec![],
+        };
+        assert!(bad_list.to_json_bytes().is_err());
+
+        // UdpPacketType v1.4 wire roundtrip (0x01..=0x0C)
+        for (byte, expected) in [
+            (0x07u8, UdpPacketType::AudioData),
+            (0x08, UdpPacketType::RsFecParity),
+            (0x09, UdpPacketType::GamepadRumble),
+            (0x0A, UdpPacketType::MicAudioData),
+            (0x0B, UdpPacketType::MediaSliceData),
+            (0x0C, UdpPacketType::FrameTelemetry),
+        ] {
+            assert_eq!(expected.as_u8(), byte);
+            assert_eq!(UdpPacketType::try_from(byte).unwrap(), expected);
+        }
+        assert!(UdpPacketType::try_from(0x0D).is_err());
 
         // Reject invalid zero port on offer
         let bad_offer = ControlMessage::GamingChannelOffer {
@@ -568,6 +682,8 @@ mod tests {
                 ly: 16000,
                 rx: 0,
                 ry: -1234,
+                pad_idx: 2,
+                flags: GAMEPAD_FLAG_CONNECTED,
             },
         ];
 
@@ -578,6 +694,178 @@ mod tests {
             let decoded = GamingInputPacket::decode(pkt.opcode(), &buf).unwrap();
             assert_eq!(decoded, pkt);
         }
+    }
+
+    #[test]
+    fn dynamic_capability_composition_and_forbidden_bit31_guard() {
+        let none = CapabilityProbeInput::default();
+        let base = compose_capabilities(&none);
+        assert_eq!(base, BASELINE_CAPABILITIES);
+        assert_eq!(base & CAP_CODEC_HEVC, 0);
+        assert_eq!(base & CAP_HDR10, 0);
+        assert_eq!(base & CAP_INTRA_REFRESH, 0);
+        assert_eq!(base & CAP_FORBIDDEN_SIGN_BIT, 0);
+
+        let full = CapabilityProbeInput {
+            codec_hevc: true,
+            intra_refresh: true,
+            hdr10: true,
+            codec_av1: true,
+            chroma_444: true,
+            audio_opus: true,
+            bidir_mic: true,
+            gamepad: true,
+            gamepad_rumble: true,
+            multi_monitor: true,
+            color_metadata: true,
+            subframe_slice: true,
+        };
+        let all = compose_capabilities(&full);
+        assert_eq!(all, (1u32 << 23) - 1); // all bits 0..=22 set!
+        assert_eq!(all & CAP_FORBIDDEN_SIGN_BIT, 0);
+        assert_eq!(sanitize_capabilities(all | CAP_FORBIDDEN_SIGN_BIT), all);
+    }
+
+    #[test]
+    fn v14_golden_hex_wire_vectors() {
+        fn hex(bytes: &[u8]) -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        }
+
+        // 1. RsFecParityHeader (18B BE)
+        let rs_hdr = RsFecParityHeader {
+            frame_seq: 0x0102_0304,
+            group_idx: 1,
+            total_groups: 2,
+            k_group: 16,
+            p_group: 4,
+            parity_idx: 3,
+            rs_profile: RS_FEC_PROFILE_CAUCHY_GF256,
+            data_shards_total: 32,
+            parity_len: 1146,
+            last_shard_len: 512,
+            stride_len: 1146,
+        };
+        let mut rs_buf = [0u8; UDP_RS_FEC_HEADER_LEN];
+        assert_eq!(rs_hdr.encode_into(&mut rs_buf).unwrap(), 18);
+        assert_eq!(RsFecParityHeader::decode(&rs_buf).unwrap(), rs_hdr);
+        assert_eq!(hex(&rs_buf), "010203040102100403000020047a0200047a");
+
+        // 2. GamepadRumblePacket (12B BE) + >2000ms clamp on decode & validate rejection
+        let rumble = GamepadRumblePacket {
+            pad_idx: 1,
+            flags: 0,
+            low_freq: 0x8000,
+            high_freq: 0x4000,
+            left_trigger: 0x1234,
+            right_trigger: 0x5678,
+            duration_ms: 1500,
+        };
+        let mut rumble_buf = [0u8; UDP_GAMEPAD_RUMBLE_LEN];
+        assert_eq!(rumble.encode_into(&mut rumble_buf).unwrap(), 12);
+        assert_eq!(GamepadRumblePacket::decode(&rumble_buf).unwrap(), rumble);
+        assert_eq!(hex(&rumble_buf), "0100800040001234567805dc");
+
+        // Duration > 2000 rejected by validate/encode, clamped to 2000 on decode
+        let over_rumble = GamepadRumblePacket {
+            duration_ms: 5000,
+            ..rumble
+        };
+        assert!(over_rumble.validate().is_err());
+        assert!(over_rumble.encode_into(&mut rumble_buf).is_err());
+        assert_eq!(over_rumble.clamped().duration_ms, 2000);
+        let mut raw_over = rumble_buf;
+        raw_over[10..12].copy_from_slice(&5000u16.to_be_bytes());
+        assert_eq!(
+            GamepadRumblePacket::decode(&raw_over).unwrap().duration_ms,
+            2000
+        );
+
+        // 3. FrameTelemetryPacket (14B BE)
+        let telem = FrameTelemetryPacket {
+            frame_seq: 0x0000_0100,
+            capture_us: 450,
+            encode_us: 1200,
+            host_queue_us: 80,
+            enc_bitrate_kbps: 45_000,
+        };
+        let mut telem_buf = [0u8; UDP_FRAME_TELEMETRY_LEN];
+        assert_eq!(telem.encode_into(&mut telem_buf).unwrap(), 14);
+        assert_eq!(FrameTelemetryPacket::decode(&telem_buf).unwrap(), telem);
+        assert_eq!(hex(&telem_buf), "0000010001c204b000500000afc8");
+
+        // 4. MediaSliceHeader (30B BE)
+        let slice = MediaSliceHeader {
+            media: MediaDataHeader {
+                frame_seq: 0x0000_0007,
+                shard_idx: 0,
+                data_shards: 4,
+                parity_shards: 0,
+                codec: VideoCodec::Hevc.as_u8(),
+                flags: FRAME_FLAG_GAMING_MODE | FRAME_FLAG_INTRA_REFRESH | FRAME_FLAG_HDR10_PQ,
+                width: 2560,
+                height: 1440,
+                timestamp_us: 0x0000_0000_0010_0000,
+                shard_len: 1024,
+            },
+            slice_idx: 3,
+            total_slices: 4,
+            slice_flags: MEDIA_SLICE_FLAG_FRAME_END | MEDIA_SLICE_FLAG_GDR_WAVE,
+            reserved: 0,
+        };
+        let mut slice_buf = [0u8; UDP_MEDIA_SLICE_HEADER_LEN];
+        assert_eq!(slice.encode_into(&mut slice_buf).unwrap(), 30);
+        assert_eq!(MediaSliceHeader::decode(&slice_buf).unwrap(), slice);
+        assert!(slice.is_frame_end());
+        assert!(slice.is_gdr_wave());
+        assert_eq!(
+            hex(&slice_buf),
+            "0000000700000004000004380a0005a00000000000100000040003040300"
+        );
+
+        // 5. GamepadState (24B BE, with pad_idx=1 & GAMEPAD_FLAG_CONNECTED=0x01, [22..24]=0000)
+        let gp = GamingInputPacket::GamepadState {
+            input_seq: 0x0000_000A,
+            ts_us_low: 0x0001_E240,
+            buttons: 0xA55A,
+            lt: 0xC8,
+            rt: 0xFF,
+            lx: -32000,
+            ly: 16000,
+            rx: 0,
+            ry: -1234,
+            pad_idx: 1,
+            flags: GAMEPAD_FLAG_CONNECTED,
+        };
+        let mut gp_buf = [0xFFu8; UDP_INPUT_PAYLOAD_LEN];
+        assert_eq!(gp.encode_into(&mut gp_buf).unwrap(), 24);
+        assert_eq!(
+            GamingInputPacket::decode(GamingInputOpcode::GamepadState, &gp_buf).unwrap(),
+            gp
+        );
+        assert_eq!(&gp_buf[22..24], &[0, 0]);
+        assert_eq!(
+            hex(&gp_buf),
+            "0000000a0001e240a55ac8ff83003e800000fb2e01010000"
+        );
+
+        // 6. FeedbackPacket v1.4 flags
+        let fb = FeedbackPacket {
+            last_frame_seq: 100,
+            echoed_ts_us: 123456,
+            recv_delta_us: 0,
+            loss_permille: 20,
+            recv_bitrate_kbps: 50_000,
+            flags: FEEDBACK_FLAG_REQUEST_GDR | FEEDBACK_FLAG_BURST_LOSS,
+        };
+        assert!(!fb.requests_idr());
+        assert!(fb.requests_gdr());
+        assert!(fb.has_burst_loss());
     }
 
     #[test]

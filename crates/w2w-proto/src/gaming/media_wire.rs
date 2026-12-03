@@ -15,9 +15,13 @@
 
 use crate::error::ProtoError;
 use crate::gaming::{
-    FEEDBACK_FLAG_REQUEST_IDR, UDP_ENVELOPE_HEADER_LEN, UDP_FEC_HEADER_LEN, UDP_FEEDBACK_LEN,
-    UDP_INPUT_MAGIC, UDP_MAX_SHARD_PAYLOAD, UDP_MEDIA_DATA_HEADER_LEN, UDP_MEDIA_MAGIC,
-    UDP_NACK_MAX_MISSING, UDP_PROBE_LEN,
+    FEEDBACK_FLAG_BURST_LOSS, FEEDBACK_FLAG_REQUEST_GDR, FEEDBACK_FLAG_REQUEST_IDR,
+    GAMEPAD_MAX_PAD_IDX, GAMEPAD_RUMBLE_FLAG_STOP_ALL, GAMEPAD_RUMBLE_MAX_DURATION_MS,
+    MEDIA_SLICE_FLAG_FRAME_END, MEDIA_SLICE_FLAG_GDR_WAVE, RS_FEC_PROFILE_CAUCHY_GF256,
+    UDP_ENVELOPE_HEADER_LEN, UDP_FEC_HEADER_LEN, UDP_FEEDBACK_LEN, UDP_FRAME_TELEMETRY_LEN,
+    UDP_GAMEPAD_RUMBLE_LEN, UDP_INPUT_MAGIC, UDP_MAX_SHARD_PAYLOAD, UDP_MAX_SLICE_SHARD_PAYLOAD,
+    UDP_MEDIA_DATA_HEADER_LEN, UDP_MEDIA_MAGIC, UDP_MEDIA_SLICE_HEADER_LEN, UDP_NACK_MAX_MISSING,
+    UDP_PROBE_LEN, UDP_RS_FEC_HEADER_LEN,
 };
 
 /// Packet type byte (`UdpEnvelopeHeader::packet_type`) when `magic == UDP_MEDIA_MAGIC` (`"W2U"`).
@@ -32,6 +36,16 @@ pub enum UdpPacketType {
     ProbePong = 0x06,
     /// Real-time audio frame (`AudioFrameHeader` + encoded audio payload, e.g. IMA-ADPCM).
     AudioData = 0x07,
+    /// Interleaved Cauchy RS-FEC parity shard (`RsFecParityHeader` + parity bytes).
+    RsFecParity = 0x08,
+    /// Host-to-controller gamepad vibration feedback (`GamepadRumblePacket`).
+    GamepadRumble = 0x09,
+    /// Controller-to-host bidirectional microphone audio (`AudioFrameHeader` + payload).
+    MicAudioData = 0x0A,
+    /// Subframe video slice shard (`MediaSliceHeader` + slice shard bytes).
+    MediaSliceData = 0x0B,
+    /// Per-frame host pipeline stage timing telemetry (`FrameTelemetryPacket`).
+    FrameTelemetry = 0x0C,
 }
 
 impl UdpPacketType {
@@ -52,6 +66,11 @@ impl TryFrom<u8> for UdpPacketType {
             0x05 => Ok(Self::ProbePing),
             0x06 => Ok(Self::ProbePong),
             0x07 => Ok(Self::AudioData),
+            0x08 => Ok(Self::RsFecParity),
+            0x09 => Ok(Self::GamepadRumble),
+            0x0A => Ok(Self::MicAudioData),
+            0x0B => Ok(Self::MediaSliceData),
+            0x0C => Ok(Self::FrameTelemetry),
             other => Err(ProtoError::InvalidField(format!(
                 "unknown udp packet type: 0x{other:02x}"
             ))),
@@ -445,6 +464,16 @@ impl FeedbackPacket {
         (self.flags & FEEDBACK_FLAG_REQUEST_IDR) != 0
     }
 
+    /// Returns `true` if bit 1 (`FEEDBACK_FLAG_REQUEST_GDR`) is set.
+    pub const fn requests_gdr(&self) -> bool {
+        (self.flags & FEEDBACK_FLAG_REQUEST_GDR) != 0
+    }
+
+    /// Returns `true` if bit 2 (`FEEDBACK_FLAG_BURST_LOSS`) is set.
+    pub const fn has_burst_loss(&self) -> bool {
+        (self.flags & FEEDBACK_FLAG_BURST_LOSS) != 0
+    }
+
     /// Zero-allocation encode into `dst[..24]`. Returns `Ok(24)`.
     pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, ProtoError> {
         if dst.len() < UDP_FEEDBACK_LEN {
@@ -524,6 +553,378 @@ impl ProbePacket {
             sent_us: u64::from_be_bytes([
                 src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
             ]),
+        })
+    }
+}
+
+/// 18-byte big-endian header preceding parity bytes in a [`UdpPacketType::RsFecParity`] packet.
+///
+/// Layout:
+/// - `[0..4]`   `frame_seq`: `u32`
+/// - `[4]`      `group_idx`: `u8` (`0..total_groups`)
+/// - `[5]`      `total_groups`: `u8` (`1..=32`)
+/// - `[6]`      `k_group`: `u8` (`1..=32`)
+/// - `[7]`      `p_group`: `u8` (`1..=16`)
+/// - `[8]`      `parity_idx`: `u8` (`0..p_group`)
+/// - `[9]`      `rs_profile`: `u8` (`0` = Cauchy-GF256-0x11D)
+/// - `[10..12]` `data_shards_total`: `u16` (`>= 1`)
+/// - `[12..14]` `parity_len`: `u16` (`1..=stride_len`)
+/// - `[14..16]` `last_shard_len`: `u16` (`1..=stride_len`)
+/// - `[16..18]` `stride_len`: `u16` (`1..=UDP_MAX_SHARD_PAYLOAD`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RsFecParityHeader {
+    pub frame_seq: u32,
+    pub group_idx: u8,
+    pub total_groups: u8,
+    pub k_group: u8,
+    pub p_group: u8,
+    pub parity_idx: u8,
+    pub rs_profile: u8,
+    pub data_shards_total: u16,
+    pub parity_len: u16,
+    pub last_shard_len: u16,
+    pub stride_len: u16,
+}
+
+impl RsFecParityHeader {
+    /// Validate RS-FEC header invariants.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.total_groups == 0 || self.total_groups > 32 {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec total_groups {} out of 1..=32 range",
+                self.total_groups
+            )));
+        }
+        if self.group_idx >= self.total_groups {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec group_idx {}/{} out of range",
+                self.group_idx, self.total_groups
+            )));
+        }
+        if self.k_group == 0 || self.k_group > 32 {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec k_group {} out of 1..=32 range",
+                self.k_group
+            )));
+        }
+        if self.p_group == 0 || self.p_group > 16 {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec p_group {} out of 1..=16 range",
+                self.p_group
+            )));
+        }
+        if self.parity_idx >= self.p_group {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec parity_idx {}/{} out of range",
+                self.parity_idx, self.p_group
+            )));
+        }
+        if self.rs_profile != RS_FEC_PROFILE_CAUCHY_GF256 {
+            return Err(ProtoError::InvalidField(format!(
+                "unsupported rs_fec profile {}",
+                self.rs_profile
+            )));
+        }
+        if self.data_shards_total == 0 {
+            return Err(ProtoError::InvalidField(
+                "rs_fec data_shards_total must be non-zero".into(),
+            ));
+        }
+        if self.stride_len == 0 || (self.stride_len as usize) > UDP_MAX_SHARD_PAYLOAD {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec stride_len {} out of 1..={UDP_MAX_SHARD_PAYLOAD} range",
+                self.stride_len
+            )));
+        }
+        if self.parity_len == 0 || self.parity_len > self.stride_len {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec parity_len {} out of 1..={} range",
+                self.parity_len, self.stride_len
+            )));
+        }
+        if self.last_shard_len == 0 || self.last_shard_len > self.stride_len {
+            return Err(ProtoError::InvalidField(format!(
+                "rs_fec last_shard_len {} out of 1..={} range",
+                self.last_shard_len, self.stride_len
+            )));
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation encode into `dst[..18]`. Returns `Ok(18)`.
+    pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, ProtoError> {
+        self.validate()?;
+        if dst.len() < UDP_RS_FEC_HEADER_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_RS_FEC_HEADER_LEN,
+                actual: dst.len(),
+            });
+        }
+        dst[0..4].copy_from_slice(&self.frame_seq.to_be_bytes());
+        dst[4] = self.group_idx;
+        dst[5] = self.total_groups;
+        dst[6] = self.k_group;
+        dst[7] = self.p_group;
+        dst[8] = self.parity_idx;
+        dst[9] = self.rs_profile;
+        dst[10..12].copy_from_slice(&self.data_shards_total.to_be_bytes());
+        dst[12..14].copy_from_slice(&self.parity_len.to_be_bytes());
+        dst[14..16].copy_from_slice(&self.last_shard_len.to_be_bytes());
+        dst[16..18].copy_from_slice(&self.stride_len.to_be_bytes());
+        Ok(UDP_RS_FEC_HEADER_LEN)
+    }
+
+    /// Zero-allocation decode from `src[..18]`.
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < UDP_RS_FEC_HEADER_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_RS_FEC_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        let hdr = Self {
+            frame_seq: u32::from_be_bytes([src[0], src[1], src[2], src[3]]),
+            group_idx: src[4],
+            total_groups: src[5],
+            k_group: src[6],
+            p_group: src[7],
+            parity_idx: src[8],
+            rs_profile: src[9],
+            data_shards_total: u16::from_be_bytes([src[10], src[11]]),
+            parity_len: u16::from_be_bytes([src[12], src[13]]),
+            last_shard_len: u16::from_be_bytes([src[14], src[15]]),
+            stride_len: u16::from_be_bytes([src[16], src[17]]),
+        };
+        hdr.validate()?;
+        Ok(hdr)
+    }
+}
+
+/// 12-byte big-endian host-to-controller gamepad rumble packet (`UdpPacketType::GamepadRumble`).
+///
+/// Layout:
+/// - `[0]`      `pad_idx`: `u8` (`0..=3`)
+/// - `[1]`      `flags`: `u8` (bit 0 = [`GAMEPAD_RUMBLE_FLAG_STOP_ALL`])
+/// - `[2..4]`   `low_freq`: `u16`
+/// - `[4..6]`   `high_freq`: `u16`
+/// - `[6..8]`   `left_trigger`: `u16`
+/// - `[8..10]`  `right_trigger`: `u16`
+/// - `[10..12]` `duration_ms`: `u16` (clamped `<= 2000` on decode; validated `<= 2000`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GamepadRumblePacket {
+    pub pad_idx: u8,
+    pub flags: u8,
+    pub low_freq: u16,
+    pub high_freq: u16,
+    pub left_trigger: u16,
+    pub right_trigger: u16,
+    pub duration_ms: u16,
+}
+
+impl GamepadRumblePacket {
+    /// Returns `true` if bit 0 (`GAMEPAD_RUMBLE_FLAG_STOP_ALL`) is set.
+    pub const fn stop_all(&self) -> bool {
+        (self.flags & GAMEPAD_RUMBLE_FLAG_STOP_ALL) != 0
+    }
+
+    /// Return a copy with `duration_ms` clamped to [`GAMEPAD_RUMBLE_MAX_DURATION_MS`] (2000 ms).
+    pub const fn clamped(mut self) -> Self {
+        if self.duration_ms > GAMEPAD_RUMBLE_MAX_DURATION_MS {
+            self.duration_ms = GAMEPAD_RUMBLE_MAX_DURATION_MS;
+        }
+        self
+    }
+
+    /// Validate `pad_idx <= 3` and `duration_ms <= 2000`.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.pad_idx > GAMEPAD_MAX_PAD_IDX {
+            return Err(ProtoError::InvalidField(format!(
+                "gamepad rumble pad_idx {} exceeds max {GAMEPAD_MAX_PAD_IDX}",
+                self.pad_idx
+            )));
+        }
+        if self.duration_ms > GAMEPAD_RUMBLE_MAX_DURATION_MS {
+            return Err(ProtoError::InvalidField(format!(
+                "gamepad rumble duration_ms {} exceeds max {GAMEPAD_RUMBLE_MAX_DURATION_MS}",
+                self.duration_ms
+            )));
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation encode into `dst[..12]`. Returns `Ok(12)`.
+    pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, ProtoError> {
+        self.validate()?;
+        if dst.len() < UDP_GAMEPAD_RUMBLE_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_GAMEPAD_RUMBLE_LEN,
+                actual: dst.len(),
+            });
+        }
+        dst[0] = self.pad_idx;
+        dst[1] = self.flags;
+        dst[2..4].copy_from_slice(&self.low_freq.to_be_bytes());
+        dst[4..6].copy_from_slice(&self.high_freq.to_be_bytes());
+        dst[6..8].copy_from_slice(&self.left_trigger.to_be_bytes());
+        dst[8..10].copy_from_slice(&self.right_trigger.to_be_bytes());
+        dst[10..12].copy_from_slice(&self.duration_ms.to_be_bytes());
+        Ok(UDP_GAMEPAD_RUMBLE_LEN)
+    }
+
+    /// Zero-allocation decode from `src[..12]`, clamping `duration_ms <= 2000` for motor safety.
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < UDP_GAMEPAD_RUMBLE_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_GAMEPAD_RUMBLE_LEN,
+                actual: src.len(),
+            });
+        }
+        let pkt = Self {
+            pad_idx: src[0],
+            flags: src[1],
+            low_freq: u16::from_be_bytes([src[2], src[3]]),
+            high_freq: u16::from_be_bytes([src[4], src[5]]),
+            left_trigger: u16::from_be_bytes([src[6], src[7]]),
+            right_trigger: u16::from_be_bytes([src[8], src[9]]),
+            duration_ms: u16::from_be_bytes([src[10], src[11]]).min(GAMEPAD_RUMBLE_MAX_DURATION_MS),
+        };
+        pkt.validate()?;
+        Ok(pkt)
+    }
+}
+
+/// 30-byte big-endian header preceding subframe video slice shard bytes (`UdpPacketType::MediaSliceData`).
+///
+/// Layout:
+/// - `[0..26]` identical to [`MediaDataHeader`]
+/// - `[26]`    `slice_idx`: `u8` (`0..total_slices`)
+/// - `[27]`    `total_slices`: `u8` (`>= 1`)
+/// - `[28]`    `slice_flags`: `u8` (bit 0 = [`MEDIA_SLICE_FLAG_FRAME_END`], bit 1 = [`MEDIA_SLICE_FLAG_GDR_WAVE`])
+/// - `[29]`    `reserved`: `u8` (`0`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaSliceHeader {
+    pub media: MediaDataHeader,
+    pub slice_idx: u8,
+    pub total_slices: u8,
+    pub slice_flags: u8,
+    pub reserved: u8,
+}
+
+impl MediaSliceHeader {
+    /// Returns `true` if bit 0 (`MEDIA_SLICE_FLAG_FRAME_END`) is set.
+    pub const fn is_frame_end(&self) -> bool {
+        (self.slice_flags & MEDIA_SLICE_FLAG_FRAME_END) != 0
+    }
+
+    /// Returns `true` if bit 1 (`MEDIA_SLICE_FLAG_GDR_WAVE`) is set.
+    pub const fn is_gdr_wave(&self) -> bool {
+        (self.slice_flags & MEDIA_SLICE_FLAG_GDR_WAVE) != 0
+    }
+
+    /// Validate slice header invariants.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.total_slices == 0 || self.slice_idx >= self.total_slices {
+            return Err(ProtoError::InvalidField(format!(
+                "invalid media slice index {}/{}",
+                self.slice_idx, self.total_slices
+            )));
+        }
+        if (self.media.shard_len as usize) > UDP_MAX_SLICE_SHARD_PAYLOAD {
+            return Err(ProtoError::InvalidField(format!(
+                "media slice shard_len {} exceeds max {UDP_MAX_SLICE_SHARD_PAYLOAD}",
+                self.media.shard_len
+            )));
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation encode into `dst[..30]`. Returns `Ok(30)`.
+    pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, ProtoError> {
+        self.validate()?;
+        if dst.len() < UDP_MEDIA_SLICE_HEADER_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_MEDIA_SLICE_HEADER_LEN,
+                actual: dst.len(),
+            });
+        }
+        self.media
+            .encode_into(&mut dst[..UDP_MEDIA_DATA_HEADER_LEN])?;
+        dst[26] = self.slice_idx;
+        dst[27] = self.total_slices;
+        dst[28] = self.slice_flags;
+        dst[29] = self.reserved;
+        Ok(UDP_MEDIA_SLICE_HEADER_LEN)
+    }
+
+    /// Zero-allocation decode from `src[..30]`.
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < UDP_MEDIA_SLICE_HEADER_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_MEDIA_SLICE_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        let media = MediaDataHeader::decode(&src[..UDP_MEDIA_DATA_HEADER_LEN])?;
+        let hdr = Self {
+            media,
+            slice_idx: src[26],
+            total_slices: src[27],
+            slice_flags: src[28],
+            reserved: src[29],
+        };
+        hdr.validate()?;
+        Ok(hdr)
+    }
+}
+
+/// 14-byte big-endian per-frame pipeline stage telemetry packet (`UdpPacketType::FrameTelemetry`).
+///
+/// Layout:
+/// - `[0..4]`   `frame_seq`: `u32`
+/// - `[4..6]`   `capture_us`: `u16`
+/// - `[6..8]`   `encode_us`: `u16`
+/// - `[8..10]`  `host_queue_us`: `u16`
+/// - `[10..14]` `enc_bitrate_kbps`: `u32`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTelemetryPacket {
+    pub frame_seq: u32,
+    pub capture_us: u16,
+    pub encode_us: u16,
+    pub host_queue_us: u16,
+    pub enc_bitrate_kbps: u32,
+}
+
+impl FrameTelemetryPacket {
+    /// Zero-allocation encode into `dst[..14]`. Returns `Ok(14)`.
+    pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, ProtoError> {
+        if dst.len() < UDP_FRAME_TELEMETRY_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_FRAME_TELEMETRY_LEN,
+                actual: dst.len(),
+            });
+        }
+        dst[0..4].copy_from_slice(&self.frame_seq.to_be_bytes());
+        dst[4..6].copy_from_slice(&self.capture_us.to_be_bytes());
+        dst[6..8].copy_from_slice(&self.encode_us.to_be_bytes());
+        dst[8..10].copy_from_slice(&self.host_queue_us.to_be_bytes());
+        dst[10..14].copy_from_slice(&self.enc_bitrate_kbps.to_be_bytes());
+        Ok(UDP_FRAME_TELEMETRY_LEN)
+    }
+
+    /// Zero-allocation decode from `src[..14]`.
+    pub fn decode(src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < UDP_FRAME_TELEMETRY_LEN {
+            return Err(ProtoError::BufferTooShort {
+                needed: UDP_FRAME_TELEMETRY_LEN,
+                actual: src.len(),
+            });
+        }
+        Ok(Self {
+            frame_seq: u32::from_be_bytes([src[0], src[1], src[2], src[3]]),
+            capture_us: u16::from_be_bytes([src[4], src[5]]),
+            encode_us: u16::from_be_bytes([src[6], src[7]]),
+            host_queue_us: u16::from_be_bytes([src[8], src[9]]),
+            enc_bitrate_kbps: u32::from_be_bytes([src[10], src[11], src[12], src[13]]),
         })
     }
 }

@@ -1,5 +1,5 @@
 //! P-256 ECDH key agreement, RFC 5869 HKDF-SHA256 session key derivation, and zero-allocation
-//! in-place AES-128-GCM datagram encryption with a 64-packet sliding-window anti-replay filter.
+//! in-place AES-128-GCM datagram encryption with a 256-packet sliding-window anti-replay filter.
 
 #![forbid(unsafe_code)]
 
@@ -195,7 +195,11 @@ pub fn derive_gaming_keys(
     }
 }
 
-/// Zero-allocation in-place AES-128-GCM datagram cipher with 64-packet sliding-window anti-replay.
+/// Sliding-window anti-replay capacity in packets (`4 * 64 = 256` packets, tolerating up to 255
+/// out-of-order Wi-Fi A-MPDU packets at 80 Mbps / 360 Hz without false drops).
+pub const UDP_ANTI_REPLAY_WINDOW: u64 = 256;
+
+/// Zero-allocation in-place AES-128-GCM datagram cipher with 256-packet sliding-window anti-replay.
 ///
 /// Nonce layout (12 bytes): `salt[0..4] || packet_seq.to_be_bytes()[0..8]`.
 /// AAD: the 12-byte [`UdpEnvelopeHeader`] at `buf[0..12]`.
@@ -205,7 +209,7 @@ pub struct GamingCipher {
     next_tx_seq: u64,
     rx_initialized: bool,
     highest_rx_seq: u64,
-    rx_window_bitmap: u64,
+    rx_window_bitmap: [u64; 4],
 }
 
 impl std::fmt::Debug for GamingCipher {
@@ -227,7 +231,7 @@ impl GamingCipher {
             next_tx_seq: 1,
             rx_initialized: false,
             highest_rx_seq: 0,
-            rx_window_bitmap: 0,
+            rx_window_bitmap: [0u64; 4],
         }
     }
 
@@ -299,7 +303,7 @@ impl GamingCipher {
     }
 
     /// Authenticate and decrypt an incoming UDP datagram at `buf[..total_len]` in place with zero
-    /// heap allocations, enforcing the 64-packet sliding-window anti-replay check.
+    /// heap allocations, enforcing the 256-packet sliding-window anti-replay check.
     ///
     /// On success, decrypted plaintext sits at `buf[12..12 + plaintext_len]` and
     /// `Ok((header, plaintext_len))` is returned. Replay state is NEVER mutated on authentication failure.
@@ -348,31 +352,47 @@ impl GamingCipher {
             return true;
         }
         let diff = self.highest_rx_seq - seq;
-        if diff >= 64 {
+        if diff >= UDP_ANTI_REPLAY_WINDOW {
             return false;
         }
-        (self.rx_window_bitmap & (1u64 << diff)) == 0
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.rx_window_bitmap[word] & (1u64 << bit)) == 0
     }
 
     fn commit_replay_seq(&mut self, seq: u64) {
         if !self.rx_initialized {
             self.rx_initialized = true;
             self.highest_rx_seq = seq;
-            self.rx_window_bitmap = 1;
+            self.rx_window_bitmap = [1, 0, 0, 0];
             return;
         }
         if seq > self.highest_rx_seq {
             let diff = seq - self.highest_rx_seq;
-            if diff >= 64 {
-                self.rx_window_bitmap = 1;
+            if diff >= UDP_ANTI_REPLAY_WINDOW {
+                self.rx_window_bitmap = [1, 0, 0, 0];
             } else {
-                self.rx_window_bitmap = (self.rx_window_bitmap << diff) | 1;
+                let word_shift = (diff / 64) as usize;
+                let bit_shift = (diff % 64) as u32;
+                let mut next = [0u64; 4];
+                for dst_w in (word_shift..4).rev() {
+                    let src_w = dst_w - word_shift;
+                    let mut val = self.rx_window_bitmap[src_w] << bit_shift;
+                    if bit_shift > 0 && src_w > 0 {
+                        val |= self.rx_window_bitmap[src_w - 1] >> (64 - bit_shift);
+                    }
+                    next[dst_w] = val;
+                }
+                next[0] |= 1;
+                self.rx_window_bitmap = next;
             }
             self.highest_rx_seq = seq;
         } else {
             let diff = self.highest_rx_seq - seq;
-            if diff < 64 {
-                self.rx_window_bitmap |= 1u64 << diff;
+            if diff < UDP_ANTI_REPLAY_WINDOW {
+                let word = (diff / 64) as usize;
+                let bit = diff % 64;
+                self.rx_window_bitmap[word] |= 1u64 << bit;
             }
         }
     }
@@ -549,9 +569,9 @@ mod tests {
         let mut dup = wire_copy;
         assert!(rx.open_in_place(&mut dup, wire_len).is_err());
 
-        // 5. Out-of-order within 64-packet window succeeds, older than 64 fails
+        // 5. Out-of-order within 256-packet window succeeds, older than 255 (diff >= 256) fails
         let mut pkts: Vec<([u8; 64], usize)> = Vec::new();
-        for _ in 0..70 {
+        for _ in 0..270 {
             let mut b = [0u8; 64];
             b[UDP_ENVELOPE_HEADER_LEN..UDP_ENVELOPE_HEADER_LEN + 4].copy_from_slice(b"ping");
             let len = tx
@@ -559,20 +579,74 @@ mod tests {
                 .unwrap();
             pkts.push((b, len));
         }
-        // Deliver latest packet (seq 71) first
-        let (mut last_b, last_len) = pkts[69];
+        // pkts[i] has seq = i + 2. Deliver seq 271 (pkts[269]) first!
+        let (mut last_b, last_len) = pkts[269];
         assert!(rx.open_in_place(&mut last_b, last_len).is_ok());
-        assert_eq!(rx.highest_rx_seq(), Some(71));
+        assert_eq!(rx.highest_rx_seq(), Some(271));
 
-        // Packet seq 10 (diff = 61 < 64) still accepted out-of-order
-        let (mut in_win_b, in_win_len) = pkts[8]; // seq 10
-        assert!(rx.open_in_place(&mut in_win_b, in_win_len).is_ok());
-        // Replay of seq 10 rejected
-        let (mut in_win_dup, _) = pkts[8];
-        assert!(rx.open_in_place(&mut in_win_dup, in_win_len).is_err());
+        // Exact boundary: seq 16 -> diff = 271 - 16 = 255 -> ACCEPTED!
+        let (mut edge_ok, edge_len) = pkts[14]; // seq 16
+        assert!(rx.open_in_place(&mut edge_ok, edge_len).is_ok());
+        // Duplicate of seq 16 MUST be rejected
+        let (mut edge_dup, _) = pkts[14];
+        assert!(rx.open_in_place(&mut edge_dup, edge_len).is_err());
 
-        // Packet seq 2 (diff = 69 >= 64) rejected as too old
-        let (mut stale_b, stale_len) = pkts[0]; // seq 2
-        assert!(rx.open_in_place(&mut stale_b, stale_len).is_err());
+        // Exact out-of-window boundary: seq 15 -> diff = 271 - 15 = 256 -> REJECTED!
+        let (mut edge_stale, stale_len) = pkts[13]; // seq 15
+        assert!(rx.open_in_place(&mut edge_stale, stale_len).is_err());
+    }
+
+    #[test]
+    fn anti_replay_256_window_shifts_across_word_boundaries_63_64_128_255() {
+        let key = [0x99u8; 16];
+        let salt = [0xAA, 0xBB, 0xCC, 0xDD];
+        let mut tx = GamingCipher::new(key, salt);
+        let mut rx = GamingCipher::new(key, salt);
+
+        // Pre-generate 400 sealed packets (seq 1..=400)
+        let mut pkts: Vec<([u8; 64], usize)> = Vec::with_capacity(400);
+        for i in 0u32..400 {
+            let mut b = [0u8; 64];
+            b[UDP_ENVELOPE_HEADER_LEN..UDP_ENVELOPE_HEADER_LEN + 4]
+                .copy_from_slice(&i.to_be_bytes());
+            let len = tx
+                .seal_in_place(UDP_MEDIA_MAGIC, UdpPacketType::MediaData.as_u8(), &mut b, 4)
+                .unwrap();
+            pkts.push((b, len));
+        }
+
+        let open = |rx: &mut GamingCipher, seq: usize| -> bool {
+            let (mut buf, len) = pkts[seq - 1];
+            rx.open_in_place(&mut buf, len).is_ok()
+        };
+
+        // Ordered prefix 1..=10
+        for s in 1..=10 {
+            assert!(open(&mut rx, s), "ordered seq {s} must succeed");
+        }
+        // Jump across 63 -> 64 -> 128 -> 255 word boundaries in stages:
+        assert!(open(&mut rx, 73)); // shift by 63 (seq 10 now at bit 63)
+        assert!(!open(&mut rx, 10)); // duplicate at bit 63 rejected
+        assert!(open(&mut rx, 74)); // shift by 1 (seq 10 now at bit 64, word 1 bit 0!)
+        assert!(!open(&mut rx, 10)); // duplicate at word 1 bit 0 rejected
+        assert!(open(&mut rx, 138)); // shift by 64 (seq 10 now at bit 128, word 2 bit 0!)
+        assert!(!open(&mut rx, 10)); // duplicate at word 2 bit 0 rejected
+        assert!(open(&mut rx, 265)); // shift by 127 (seq 10 now at bit 255, word 3 bit 63!)
+        assert!(!open(&mut rx, 10)); // duplicate at word 3 bit 63 rejected
+
+        // Seq 11 was never received and has diff = 265 - 11 = 254 -> ACCEPTED!
+        assert!(open(&mut rx, 11));
+        assert!(!open(&mut rx, 11)); // duplicate rejected
+
+        // Seq 266 pushes seq 10 to diff = 256 (evicted) and seq 12 to diff = 254
+        assert!(open(&mut rx, 266));
+        assert!(!open(&mut rx, 10)); // stale (diff 256) rejected
+        assert!(open(&mut rx, 12)); // still in window (diff 254) accepted
+
+        // Large jump >= 256 resets window cleanly without losing replay protection of new highest
+        assert!(open(&mut rx, 400)); // diff = 134 (< 256)
+        assert!(open(&mut rx, 145)); // diff = 255 -> accepted!
+        assert!(!open(&mut rx, 145)); // duplicate rejected
+        assert!(!open(&mut rx, 144)); // diff = 256 -> rejected!
     }
 }

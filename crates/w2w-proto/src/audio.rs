@@ -28,6 +28,13 @@ pub const DEFAULT_AUDIO_CHANNELS: u8 = 2;
 /// Default samples per channel per packet (`480` = 10 ms @ 48 kHz).
 pub const DEFAULT_AUDIO_FRAME_SAMPLES: u16 = 480;
 
+/// Ultra-low-latency samples per channel per packet (`240` = 5 ms @ 48 kHz).
+/// Stereo IMA-ADPCM block = `8 + 239 = 247` bytes; with 20B `WA` header + 12B `W2U` + 16B GCM tag = `295` bytes.
+pub const DEFAULT_AUDIO_FRAME_SAMPLES_5MS: u16 = 240;
+
+/// Maximum interleaved `i16` samples retained by [`AudioPlc`] (`480 * 2 = 960` = 10 ms stereo @ 48 kHz).
+pub const AUDIO_PLC_MAX_SAMPLES: usize = 960;
+
 /// Standard Intel/DVI IMA-ADPCM 89-entry quantizer step-size table.
 pub const IMA_STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -543,6 +550,76 @@ impl ImaAdpcmDecoder {
     }
 }
 
+/// Zero-allocation audio Packet Loss Concealment (PLC) with fade-out (`0.75 -> 0.50 -> 0.25 -> 0.0`).
+///
+/// Tracks the last decoded PCM frame (up to [`AUDIO_PLC_MAX_SAMPLES`] = 960 interleaved `i16`
+/// samples) and smoothly attenuates repeated audio across consecutive UDP packet losses to
+/// eliminate audible clicks/pops without heap allocations.
+#[derive(Debug, Clone)]
+pub struct AudioPlc {
+    last_frame: [i16; AUDIO_PLC_MAX_SAMPLES],
+    last_len: usize,
+    consecutive_losses: u8,
+}
+
+impl Default for AudioPlc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioPlc {
+    /// Construct a fresh zero-allocation PLC state.
+    pub const fn new() -> Self {
+        Self {
+            last_frame: [0i16; AUDIO_PLC_MAX_SAMPLES],
+            last_len: 0,
+            consecutive_losses: 0,
+        }
+    }
+
+    /// Reset retained samples and loss counter (e.g. on stream restart).
+    pub fn reset(&mut self) {
+        self.last_len = 0;
+        self.consecutive_losses = 0;
+    }
+
+    /// Number of consecutive concealed packets since the last good packet.
+    pub const fn consecutive_losses(&self) -> u8 {
+        self.consecutive_losses
+    }
+
+    /// Record a cleanly decoded PCM frame so subsequent losses can fade smoothly from it.
+    pub fn record_good_frame(&mut self, pcm: &[i16]) {
+        let n = pcm.len().min(AUDIO_PLC_MAX_SAMPLES);
+        self.last_frame[..n].copy_from_slice(&pcm[..n]);
+        self.last_len = n;
+        self.consecutive_losses = 0;
+    }
+
+    /// Synthesize a concealed PCM frame into `dst` with per-loss attenuation
+    /// (`loss 1 -> 0.75`, `loss 2 -> 0.50`, `loss 3 -> 0.25`, `loss >= 4 -> 0.0`).
+    /// Returns `dst.len()`.
+    pub fn conceal_into(&mut self, dst: &mut [i16]) -> usize {
+        self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+        let gain_q4: i32 = match self.consecutive_losses {
+            1 => 3, // 0.75
+            2 => 2, // 0.50
+            3 => 1, // 0.25
+            _ => 0, // 0.00
+        };
+        if self.last_len == 0 || gain_q4 == 0 {
+            dst.fill(0);
+            return dst.len();
+        }
+        for (i, sample_out) in dst.iter_mut().enumerate() {
+            let src = self.last_frame[i % self.last_len];
+            *sample_out = ((i32::from(src) * gain_q4) >> 2) as i16;
+        }
+        dst.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,5 +812,102 @@ mod tests {
             dec.decode_block(2, 1, &encoded_st).unwrap(),
             vec![1234, -5678]
         );
+    }
+
+    #[test]
+    fn ima_adpcm_5ms_stereo_240_samples_wire_size_and_golden_hex() {
+        // 5 ms @ 48 kHz stereo = 240 samples/ch -> 8 + 239 = 247B ADPCM,
+        // + 20B WA header = 267B plaintext, + 12B W2U + 16B GCM = 295B UDP datagram.
+        let adpcm_len = ima_adpcm_encoded_len(2, DEFAULT_AUDIO_FRAME_SAMPLES_5MS as usize).unwrap();
+        assert_eq!(adpcm_len, 247);
+        assert_eq!(
+            AUDIO_FRAME_HEADER_LEN
+                + adpcm_len
+                + crate::gaming::UDP_ENVELOPE_HEADER_LEN
+                + crate::gaming::UDP_GCM_TAG_LEN,
+            295
+        );
+
+        let mut pcm = [0i16; DEFAULT_AUDIO_FRAME_SAMPLES_5MS as usize * 2];
+        for i in 0..DEFAULT_AUDIO_FRAME_SAMPLES_5MS as usize {
+            // Deterministic triangle-like stereo pattern (integer-exact across all platforms!)
+            let l = (((i as i32 * 137) % 16000) - 8000) as i16;
+            let r = (8000 - ((i as i32 * 193) % 16000)) as i16;
+            pcm[i * 2] = l;
+            pcm[i * 2 + 1] = r;
+        }
+        let mut enc = ImaAdpcmEncoder::new(2).unwrap();
+        let adpcm = enc.encode_block(&pcm).unwrap();
+        assert_eq!(adpcm.len(), 247);
+
+        let frame = AudioFrame::new(
+            AudioCodec::Adpcm,
+            DEFAULT_AUDIO_CHANNELS,
+            DEFAULT_AUDIO_SAMPLE_RATE,
+            DEFAULT_AUDIO_FRAME_SAMPLES_5MS,
+            0x0000_002A,
+            0x0001_86A0,
+            adpcm,
+        )
+        .unwrap();
+        let wire = frame.encode().unwrap();
+        assert_eq!(wire.len(), 267);
+        assert_eq!(AudioFrame::decode(&wire).unwrap(), frame);
+
+        // First 20B header hex + first 16B ADPCM payload hex (exact cross-platform vector)
+        let hdr_hex = to_hex(&wire[0..20]);
+        assert_eq!(hdr_hex, "57410202bb8000f00000002a000186a0000000f7");
+        let dec = ImaAdpcmDecoder::new();
+        let decoded = dec
+            .decode_block(2, DEFAULT_AUDIO_FRAME_SAMPLES_5MS as usize, &frame.payload)
+            .unwrap();
+        assert_eq!(decoded.len(), 480);
+        assert_eq!(decoded[0], pcm[0]);
+        assert_eq!(decoded[1], pcm[1]);
+    }
+
+    #[test]
+    fn audio_plc_fade_out_curve_and_recovery_reset() {
+        let mut plc = AudioPlc::new();
+
+        // Concealing before any good frame outputs pure silence
+        let mut out = [42i16; 8];
+        assert_eq!(plc.conceal_into(&mut out), 8);
+        assert_eq!(out, [0i16; 8]);
+        assert_eq!(plc.consecutive_losses(), 1);
+
+        // Record a known 5ms-style stereo frame
+        let good = [4000i16, -4000, 8000, -8000, 1200, -1200, 400, -400];
+        plc.record_good_frame(&good);
+        assert_eq!(plc.consecutive_losses(), 0);
+
+        // Loss 1 -> 0.75 (3/4)
+        plc.conceal_into(&mut out);
+        assert_eq!(plc.consecutive_losses(), 1);
+        assert_eq!(out, [3000, -3000, 6000, -6000, 900, -900, 300, -300]);
+
+        // Loss 2 -> 0.50 (2/4)
+        plc.conceal_into(&mut out);
+        assert_eq!(plc.consecutive_losses(), 2);
+        assert_eq!(out, [2000, -2000, 4000, -4000, 600, -600, 200, -200]);
+
+        // Loss 3 -> 0.25 (1/4)
+        plc.conceal_into(&mut out);
+        assert_eq!(plc.consecutive_losses(), 3);
+        assert_eq!(out, [1000, -1000, 2000, -2000, 300, -300, 100, -100]);
+
+        // Loss 4+ -> 0.00 (silence)
+        plc.conceal_into(&mut out);
+        assert_eq!(plc.consecutive_losses(), 4);
+        assert_eq!(out, [0i16; 8]);
+        plc.conceal_into(&mut out);
+        assert_eq!(plc.consecutive_losses(), 5);
+        assert_eq!(out, [0i16; 8]);
+
+        // Next good frame resets consecutive loss counter
+        plc.record_good_frame(&good);
+        assert_eq!(plc.consecutive_losses(), 0);
+        plc.conceal_into(&mut out);
+        assert_eq!(out[0], 3000);
     }
 }

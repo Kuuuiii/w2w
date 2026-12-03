@@ -15,6 +15,7 @@ pub mod congestion;
 pub mod crypto;
 pub mod fec;
 pub mod reassembler;
+pub mod rs_fec;
 pub mod socket;
 
 /// Number of pre-allocated frame slots in [`UdpMediaReassembler`].
@@ -44,7 +45,12 @@ pub const NACK_RTT_THRESHOLD_US: u64 = 4_000;
 pub use congestion::{CcDecision, DelayGradientCC};
 pub use crypto::{
     decode_pubkey_sec1_b64, derive_gaming_keys, GamingCipher, GamingKeypair, GamingSessionKeys,
+    UDP_ANTI_REPLAY_WINDOW,
 };
 pub use fec::{FecStripeBuilder, RetransmitFrameMeta, UdpRetransmitRing};
 pub use reassembler::{CompletedFrameMeta, ReassemblyAction, UdpMediaReassembler};
+pub use rs_fec::{
+    cauchy_coeff, compute_group_count, compute_k_group, compute_p_group, CauchyRsDecoder,
+    CauchyRsEncoder, RS_MAX_GROUPS, RS_MAX_K, RS_MAX_P,
+};
 pub use socket::{handle_probe_ping, probe_udp_peer, GamingUdpSocket, HighResPacer};

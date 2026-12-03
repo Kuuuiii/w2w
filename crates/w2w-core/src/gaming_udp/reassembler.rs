@@ -1,10 +1,16 @@
-//! Zero-allocation 4-slot UDP video frame reassembler ring with automatic striped XOR FEC
-//! recovery and RTT-adaptive selective NACK (`rtt < 4 ms`) vs IDR (`rtt >= 4 ms`) signaling.
+//! Zero-allocation 4-slot UDP video frame reassembler ring with automatic striped XOR FEC &
+//! interleaved Cauchy RS-FEC recovery and RTT-adaptive selective NACK (`rtt < 4 ms`) vs IDR
+//! (`rtt >= 4 ms`) signaling.
 
 #![forbid(unsafe_code)]
 
-use w2w_proto::{FecParityHeader, MediaDataHeader, NackPacket, UDP_MAX_SHARD_PAYLOAD};
+use w2w_proto::{
+    FecParityHeader, MediaDataHeader, NackPacket, RsFecParityHeader, UDP_MAX_SHARD_PAYLOAD,
+};
 
+use crate::gaming_udp::rs_fec::{
+    compute_k_group, CauchyRsDecoder, RS_MAX_GROUPS, RS_MAX_K, RS_MAX_P,
+};
 use crate::gaming_udp::{
     DEFAULT_SLOT_CAPACITY, MAX_PARITY_SHARDS, MAX_SHARDS_PER_FRAME, NACK_RTT_THRESHOLD_US,
     REASSEMBLER_SLOTS,
@@ -56,6 +62,11 @@ struct FrameSlot {
     received_parity_bits: [u64; MAX_PARITY_SHARDS / 64],
     data_buf: Vec<u8>,
     parity_buf: Vec<u8>,
+    rs_active: bool,
+    rs_total_groups: u8,
+    rs_p_group: u8,
+    rs_parity_len: usize,
+    rs_group_parity_mask: [u16; RS_MAX_GROUPS],
     nack_sent: bool,
     idr_requested: bool,
     total_frame_len: usize,
@@ -84,6 +95,11 @@ impl FrameSlot {
             received_parity_bits: [0u64; MAX_PARITY_SHARDS / 64],
             data_buf: vec![0u8; DEFAULT_SLOT_CAPACITY],
             parity_buf: vec![0u8; MAX_PARITY_SHARDS * UDP_MAX_SHARD_PAYLOAD],
+            rs_active: false,
+            rs_total_groups: 0,
+            rs_p_group: 0,
+            rs_parity_len: 0,
+            rs_group_parity_mask: [0u16; RS_MAX_GROUPS],
             nack_sent: false,
             idr_requested: false,
             total_frame_len: 0,
@@ -114,6 +130,11 @@ impl FrameSlot {
         self.received_data_count = 0;
         self.received_data_bits = [0u64; MAX_SHARDS_PER_FRAME / 64];
         self.received_parity_bits = [0u64; MAX_PARITY_SHARDS / 64];
+        self.rs_active = false;
+        self.rs_total_groups = 0;
+        self.rs_p_group = 0;
+        self.rs_parity_len = 0;
+        self.rs_group_parity_mask = [0u16; RS_MAX_GROUPS];
         self.nack_sent = false;
         self.idr_requested = false;
         self.total_frame_len = 0;
@@ -153,6 +174,12 @@ impl FrameSlot {
     fn ensure_data_capacity(&mut self, required_bytes: usize) {
         if self.data_buf.len() < required_bytes {
             self.data_buf.resize(required_bytes, 0);
+        }
+    }
+
+    fn ensure_parity_capacity(&mut self, required_bytes: usize) {
+        if self.parity_buf.len() < required_bytes {
+            self.parity_buf.resize(required_bytes, 0);
         }
     }
 
@@ -237,6 +264,134 @@ impl FrameSlot {
         }
     }
 
+    /// Attempt interleaved Cauchy RS-FEC recovery across every group that has enough parity shards.
+    fn try_recover_rs(&mut self, decoder: &mut CauchyRsDecoder) {
+        let k = self.data_shards as usize;
+        let total_groups = self.rs_total_groups as usize;
+        let p_group = self.rs_p_group as usize;
+        let parity_len = self.rs_parity_len;
+        if !self.rs_active
+            || !self.stride_confirmed
+            || k == 0
+            || total_groups == 0
+            || total_groups > RS_MAX_GROUPS
+            || p_group == 0
+            || p_group > RS_MAX_P
+            || parity_len == 0
+        {
+            return;
+        }
+        self.flush_staged_last_shard();
+
+        for g in 0..total_groups {
+            let k_g = compute_k_group(k, total_groups, g);
+            if k_g == 0 || k_g > RS_MAX_K {
+                continue;
+            }
+            let mask = self.rs_group_parity_mask[g];
+            if mask == 0 {
+                continue;
+            }
+
+            let mut missing_locals = [0usize; RS_MAX_P];
+            let mut missing_count = 0usize;
+            let mut too_many_missing = false;
+            let mut need_last_len = false;
+
+            for c in 0..k_g {
+                let global_idx = c * total_groups + g;
+                if !self.has_data(global_idx) {
+                    if missing_count >= RS_MAX_P {
+                        too_many_missing = true;
+                        break;
+                    }
+                    missing_locals[missing_count] = c;
+                    missing_count += 1;
+                    if global_idx == k - 1 {
+                        need_last_len = true;
+                    }
+                }
+            }
+
+            if too_many_missing
+                || missing_count == 0
+                || (mask.count_ones() as usize) < missing_count
+            {
+                continue;
+            }
+            if need_last_len && self.last_shard_len.is_none() {
+                continue;
+            }
+
+            let decode_ok = {
+                let mut present_slices: [(usize, &[u8]); RS_MAX_K] = [(0, &[]); RS_MAX_K];
+                let mut present_count = 0usize;
+                for c in 0..k_g {
+                    let global_idx = c * total_groups + g;
+                    if self.has_data(global_idx) {
+                        let start = global_idx * self.stride_len;
+                        let len = if global_idx == k - 1 {
+                            self.last_shard_len.unwrap_or(self.stride_len)
+                        } else {
+                            self.stride_len
+                        };
+                        if start + len <= self.data_buf.len() {
+                            present_slices[present_count] = (c, &self.data_buf[start..start + len]);
+                            present_count += 1;
+                        }
+                    }
+                }
+
+                let mut avail_parities: [(usize, &[u8]); RS_MAX_P] = [(0, &[]); RS_MAX_P];
+                let mut p_found = 0usize;
+                for r in 0..p_group {
+                    if (mask & (1u16 << r)) != 0 {
+                        let p_slot = g * p_group + r;
+                        let p_off = p_slot * UDP_MAX_SHARD_PAYLOAD;
+                        if p_off + parity_len <= self.parity_buf.len() {
+                            avail_parities[p_found] =
+                                (r, &self.parity_buf[p_off..p_off + parity_len]);
+                            p_found += 1;
+                            if p_found == missing_count {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if p_found < missing_count {
+                    false
+                } else {
+                    decoder
+                        .recover_group(
+                            k_g,
+                            parity_len,
+                            &present_slices[..present_count],
+                            &missing_locals[..missing_count],
+                            &avail_parities[..missing_count],
+                        )
+                        .is_ok()
+                }
+            };
+
+            if decode_ok {
+                for (b, &local_c) in missing_locals[..missing_count].iter().enumerate() {
+                    let global_idx = local_c * total_groups + g;
+                    let recover_len = if global_idx == k - 1 {
+                        self.last_shard_len.unwrap_or(self.stride_len)
+                    } else {
+                        self.stride_len
+                    };
+                    let dst_off = global_idx * self.stride_len;
+                    self.ensure_data_capacity(dst_off + recover_len);
+                    self.data_buf[dst_off..dst_off + recover_len]
+                        .copy_from_slice(decoder.recovered_shard(b, recover_len));
+                    self.mark_data(global_idx);
+                }
+            }
+        }
+    }
+
     fn try_finalize(&mut self) -> bool {
         let k = self.data_shards as usize;
         if k == 0 || (self.received_data_count as usize) < k {
@@ -281,10 +436,11 @@ fn seq_le(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) <= 0
 }
 
-/// Zero-allocation 4-slot UDP video frame reassembler with automatic striped XOR FEC recovery
-/// and RTT-adaptive NACK (`rtt < 4ms`) vs IDR (`rtt >= 4ms`) signaling.
+/// Zero-allocation 4-slot UDP video frame reassembler with automatic striped XOR FEC & interleaved
+/// Cauchy RS-FEC recovery and RTT-adaptive NACK (`rtt < 4ms`) vs IDR (`rtt >= 4ms`) signaling.
 pub struct UdpMediaReassembler {
     slots: [FrameSlot; REASSEMBLER_SLOTS],
+    rs_decoder: CauchyRsDecoder,
     default_stride: usize,
     last_completed_seq: Option<u32>,
     rtt_us: u64,
@@ -312,6 +468,7 @@ impl UdpMediaReassembler {
                 FrameSlot::new(stride),
                 FrameSlot::new(stride),
             ],
+            rs_decoder: CauchyRsDecoder::new(),
             default_stride: stride,
             last_completed_seq: None,
             rtt_us: 1_000,
@@ -426,7 +583,11 @@ impl UdpMediaReassembler {
             }
 
             slot.mark_data(idx);
-            slot.try_recover_stripes();
+            if slot.rs_active {
+                slot.try_recover_rs(&mut self.rs_decoder);
+            } else {
+                slot.try_recover_stripes();
+            }
 
             if slot.try_finalize() {
                 self.last_completed_seq = Some(slot.frame_seq);
@@ -486,6 +647,83 @@ impl UdpMediaReassembler {
                 .copy_from_slice(&parity_payload[..p_len]);
             slot.mark_parity(p_idx);
             slot.try_recover_stripes();
+
+            if slot.try_finalize() {
+                self.last_completed_seq = Some(slot.frame_seq);
+                return ReassemblyAction::Completed(slot_idx);
+            }
+        }
+
+        if evicted_incomplete && self.rtt_us >= NACK_RTT_THRESHOLD_US {
+            return ReassemblyAction::RequestIdr;
+        }
+        ReassemblyAction::Pending
+    }
+
+    /// Ingest one decrypted [`RsFecParityHeader`] + Cauchy RS-FEC parity payload bytes.
+    pub fn push_rs_fec_parity(
+        &mut self,
+        hdr: &RsFecParityHeader,
+        parity: &[u8],
+    ) -> ReassemblyAction {
+        if hdr.validate().is_err() {
+            return ReassemblyAction::Pending;
+        }
+        let k = hdr.data_shards_total as usize;
+        let total_groups = hdr.total_groups as usize;
+        let group_idx = hdr.group_idx as usize;
+        let p_group = hdr.p_group as usize;
+        let parity_idx = hdr.parity_idx as usize;
+        let parity_len = hdr.parity_len as usize;
+        if k == 0
+            || k > MAX_SHARDS_PER_FRAME
+            || parity.len() < parity_len
+            || hdr.k_group as usize != compute_k_group(k, total_groups, group_idx)
+        {
+            return ReassemblyAction::Pending;
+        }
+        if let Some(last_done) = self.last_completed_seq {
+            if seq_le(hdr.frame_seq, last_done) {
+                return ReassemblyAction::Pending;
+            }
+        }
+
+        let total_parities = (total_groups * p_group).min(u16::MAX as usize) as u16;
+        let (slot_idx, _is_new, evicted_incomplete) =
+            self.find_or_allocate_slot(hdr.frame_seq, hdr.data_shards_total, total_parities);
+
+        {
+            let slot = &mut self.slots[slot_idx];
+            if slot.completed {
+                return ReassemblyAction::Pending;
+            }
+            if slot.rs_active
+                && (slot.rs_total_groups != hdr.total_groups
+                    || slot.rs_p_group != hdr.p_group
+                    || slot.rs_parity_len != parity_len)
+            {
+                return ReassemblyAction::Pending;
+            }
+            if !slot.stride_confirmed {
+                slot.stride_len = hdr.stride_len as usize;
+                slot.stride_confirmed = true;
+                slot.flush_staged_last_shard();
+            }
+            slot.last_shard_len = Some(hdr.last_shard_len as usize);
+            slot.rs_active = true;
+            slot.rs_total_groups = hdr.total_groups;
+            slot.rs_p_group = hdr.p_group;
+            slot.rs_parity_len = parity_len;
+            if total_parities > slot.parity_shards {
+                slot.parity_shards = total_parities;
+            }
+
+            let p_slot = group_idx * p_group + parity_idx;
+            let p_off = p_slot * UDP_MAX_SHARD_PAYLOAD;
+            slot.ensure_parity_capacity(p_off + parity_len);
+            slot.parity_buf[p_off..p_off + parity_len].copy_from_slice(&parity[..parity_len]);
+            slot.rs_group_parity_mask[group_idx] |= 1u16 << parity_idx;
+            slot.try_recover_rs(&mut self.rs_decoder);
 
             if slot.try_finalize() {
                 self.last_completed_seq = Some(slot.frame_seq);
@@ -774,5 +1012,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reassembler_rs_fec_recovers_6_burst_plus_1_random_and_parity_first_arrival() {
+        use crate::gaming_udp::rs_fec::CauchyRsEncoder;
+
+        // Multi-group interleaved frame: K=40 shards (G=2, k_group=20 each), stride=200, last=73 -> 7873 bytes
+        let stride = 200usize;
+        let data_shards = 40u16;
+        let frame_len = (data_shards as usize - 1) * stride + 73;
+        let frame: Vec<u8> = (0..frame_len)
+            .map(|i| ((i * 97 + 29) % 251) as u8)
+            .collect();
+
+        let mut enc = CauchyRsEncoder::new();
+        let mut rs_parities: Vec<(RsFecParityHeader, Vec<u8>)> = Vec::new();
+        // p_group = 4 per group -> total 8 parity shards
+        let emitted = enc
+            .encode_frame_with_p_group(50, &frame, stride, 4, |hdr, p| {
+                rs_parities.push((hdr, p.to_vec()));
+            })
+            .unwrap();
+        assert_eq!(emitted, 8);
+
+        // Drop 6 consecutive burst shards (12..=17 -> 3 in g0, 3 in g1) + 1 random (39, last short shard in g1 -> 4 in g1!)
+        let dropped = [12u16, 13, 14, 15, 16, 17, 39];
+
+        let mut reasm = UdpMediaReassembler::with_stride(stride);
+
+        // Deliver half the RS parities BEFORE any data shards (tests parity-first out-of-order path!)
+        for (ph, pb) in &rs_parities[..4] {
+            assert_eq!(reasm.push_rs_fec_parity(ph, pb), ReassemblyAction::Pending);
+        }
+
+        let mut completed_slot = None;
+        for idx in 0..data_shards {
+            if dropped.contains(&idx) {
+                continue;
+            }
+            let start = idx as usize * stride;
+            let end = (start + stride).min(frame.len());
+            let slice = &frame[start..end];
+            let hdr = MediaDataHeader {
+                frame_seq: 50,
+                shard_idx: idx,
+                data_shards,
+                parity_shards: 8,
+                codec: VideoCodec::Hevc.as_u8(),
+                flags: FRAME_FLAG_KEYFRAME | FRAME_FLAG_GAMING_MODE,
+                width: 2560,
+                height: 1440,
+                timestamp_us: 250_000,
+                shard_len: slice.len() as u16,
+            };
+            if let ReassemblyAction::Completed(slot) = reasm.push_data_shard(&hdr, slice) {
+                completed_slot = Some(slot);
+            }
+        }
+
+        // Deliver remaining RS parities -> completes recovery!
+        for (ph, pb) in &rs_parities[4..] {
+            if let ReassemblyAction::Completed(slot) = reasm.push_rs_fec_parity(ph, pb) {
+                completed_slot = Some(slot);
+            }
+        }
+
+        let slot = completed_slot.expect("RS-FEC reassembler must recover 6 burst + 1 random loss");
+        assert_eq!(reasm.frame_bytes(slot).unwrap(), frame.as_slice());
+        assert_eq!(reasm.frame_meta(slot).unwrap().frame_seq, 50);
+        assert_eq!(reasm.frame_meta(slot).unwrap().len, frame.len());
     }
 }

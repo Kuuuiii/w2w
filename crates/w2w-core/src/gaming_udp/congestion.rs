@@ -30,11 +30,16 @@ impl DelayGradientCC {
     pub const DELAY_GRADIENT_THRESHOLD_US: i32 = 2_000;
     /// Loss threshold (30‰ = 3%) triggering multiplicative bitrate decrease.
     pub const HIGH_LOSS_PERMILLE: u16 = 30;
+    /// Unified congestion-control target bitrate ceiling in bits per second (80 Mbps).
+    pub const MAX_TARGET_BITRATE_BPS: u64 = 80_000_000;
+    /// Unified congestion-control target bitrate ceiling in kilobits per second (80,000 kbps).
+    pub const MAX_TARGET_BITRATE_KBPS: u32 = (Self::MAX_TARGET_BITRATE_BPS / 1_000) as u32;
 
-    /// Create a controller bounded by `[min_kbps, max_kbps]` starting at `initial_kbps`.
+    /// Create a controller bounded by `[min_kbps, max_kbps]` (capped at [`Self::MAX_TARGET_BITRATE_KBPS`] = 80 Mbps)
+    /// starting at `initial_kbps`.
     pub fn new(initial_kbps: u32, min_kbps: u32, max_kbps: u32) -> Self {
-        let min_b = min_kbps.max(1_000);
-        let max_b = max_kbps.max(min_b);
+        let min_b = min_kbps.clamp(1_000, Self::MAX_TARGET_BITRATE_KBPS);
+        let max_b = max_kbps.clamp(min_b, Self::MAX_TARGET_BITRATE_KBPS);
         let init_b = initial_kbps.clamp(min_b, max_b);
         Self {
             target_bitrate_kbps: init_b,
@@ -45,6 +50,16 @@ impl DelayGradientCC {
             loss_permille: 0,
             last_recv_delta_us: 0,
         }
+    }
+
+    /// Current target bitrate in bits per second (`<= 80_000_000 bps`).
+    pub fn target_bitrate_bps(&self) -> u64 {
+        u64::from(self.target_bitrate_kbps) * 1_000
+    }
+
+    /// Configured maximum target bitrate in bits per second (`<= 80_000_000 bps`).
+    pub fn max_bitrate_bps(&self) -> u64 {
+        u64::from(self.max_bitrate_kbps) * 1_000
     }
 
     /// Process a 50Hz [`FeedbackPacket`] and freshly measured `rtt_us`, returning updated rate/FEC/pacing.
@@ -58,9 +73,12 @@ impl DelayGradientCC {
         self.loss_permille = fb.loss_permille;
         self.last_recv_delta_us = fb.recv_delta_us;
 
-        // 1. FEC ratio: 0.0 on lossless LAN; 0.15..=0.25 striped FEC on any loss.
-        if fb.loss_permille == 0 {
+        // 1. FEC ratio: 0.0 on lossless LAN; 0.15..=0.25 RS/striped FEC on any loss or burst loss.
+        if fb.loss_permille == 0 && !fb.has_burst_loss() {
             self.fec_ratio = 0.0;
+        } else if fb.has_burst_loss() {
+            let extra = ((fb.loss_permille.saturating_sub(5)) as f32) * 0.005;
+            self.fec_ratio = (0.20 + extra).clamp(0.20, 0.25);
         } else {
             // Smoothly scale from 0.15 (1..=10‰) up to 0.25 (>= 30‰).
             let extra = ((fb.loss_permille.saturating_sub(10)) as f32) * 0.005;
@@ -165,5 +183,28 @@ mod tests {
         let d_min = cc.current_decision();
         assert_eq!(d_min.target_bitrate_kbps, 4_000);
         assert!((0.15..=0.25).contains(&d_min.fec_ratio));
+    }
+
+    #[test]
+    fn delay_gradient_cc_enforces_80mbps_ceiling_and_burst_loss_fec() {
+        // Attempting to configure above 80 Mbps clamps cleanly to 80_000_000 bps (80_000 kbps)
+        let mut cc = DelayGradientCC::new(120_000, 4_000, 200_000);
+        assert_eq!(cc.max_bitrate_bps(), 80_000_000);
+        assert_eq!(cc.target_bitrate_bps(), 80_000_000);
+        assert_eq!(
+            cc.current_decision().target_bitrate_kbps,
+            DelayGradientCC::MAX_TARGET_BITRATE_KBPS
+        );
+
+        let burst_fb = FeedbackPacket {
+            last_frame_seq: 10,
+            echoed_ts_us: 10_000,
+            recv_delta_us: 200,
+            loss_permille: 5,
+            recv_bitrate_kbps: 70_000,
+            flags: w2w_proto::FEEDBACK_FLAG_BURST_LOSS,
+        };
+        let d = cc.on_feedback(&burst_fb, 1_200);
+        assert!(d.fec_ratio >= 0.20 && d.fec_ratio <= 0.25);
     }
 }

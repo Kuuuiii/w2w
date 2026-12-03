@@ -37,8 +37,45 @@ pub const UDP_MAX_SHARD_PAYLOAD: usize = UDP_MAX_PLAINTEXT_LEN - UDP_MEDIA_DATA_
 /// Fixed binary header length of [`FecParityHeader`] in bytes.
 pub const UDP_FEC_HEADER_LEN: usize = 14;
 
+/// Fixed binary header length of [`RsFecParityHeader`] in bytes.
+pub const UDP_RS_FEC_HEADER_LEN: usize = 18;
+
+/// RS-FEC profile 0: Interleaved Cauchy Reed-Solomon over `GF(2^8)` (primitive polynomial `0x11D`).
+pub const RS_FEC_PROFILE_CAUCHY_GF256: u8 = 0;
+
+/// Fixed binary length of [`GamepadRumblePacket`] in bytes.
+pub const UDP_GAMEPAD_RUMBLE_LEN: usize = 12;
+
+/// [`GamepadRumblePacket::flags`] bit 0: stop all rumble motors immediately.
+pub const GAMEPAD_RUMBLE_FLAG_STOP_ALL: u8 = 0x01;
+
+/// Maximum permitted gamepad rumble motor duration in milliseconds (motor safety clamp).
+pub const GAMEPAD_RUMBLE_MAX_DURATION_MS: u16 = 2_000;
+
+/// Fixed binary header length of [`MediaSliceHeader`] in bytes.
+pub const UDP_MEDIA_SLICE_HEADER_LEN: usize = 30;
+
+/// Maximum encoded slice shard payload bytes per [`UdpPacketType::MediaSliceData`] datagram
+/// (`1172 - 30 = 1142`).
+pub const UDP_MAX_SLICE_SHARD_PAYLOAD: usize = UDP_MAX_PLAINTEXT_LEN - UDP_MEDIA_SLICE_HEADER_LEN;
+
+/// [`MediaSliceHeader::slice_flags`] bit 0: this slice terminates the current video frame.
+pub const MEDIA_SLICE_FLAG_FRAME_END: u8 = 0x01;
+
+/// [`MediaSliceHeader::slice_flags`] bit 1: this slice carries a GDR intra-refresh wave.
+pub const MEDIA_SLICE_FLAG_GDR_WAVE: u8 = 0x02;
+
+/// Fixed binary length of [`FrameTelemetryPacket`] in bytes.
+pub const UDP_FRAME_TELEMETRY_LEN: usize = 14;
+
 /// Fixed plaintext payload length of every [`GamingInputPacket`] in bytes.
 pub const UDP_INPUT_PAYLOAD_LEN: usize = 24;
+
+/// [`GamingInputPacket::GamepadState::flags`] bit 0: virtual controller slot is connected.
+pub const GAMEPAD_FLAG_CONNECTED: u8 = 0x01;
+
+/// Maximum gamepad slot index (`0..=3` -> 4 simultaneous virtual controllers).
+pub const GAMEPAD_MAX_PAD_IDX: u8 = 3;
 
 /// Maximum number of missing shard indices carried in a single [`NackPacket`].
 pub const UDP_NACK_MAX_MISSING: usize = 32;
@@ -52,12 +89,18 @@ pub const UDP_PROBE_LEN: usize = 16;
 /// [`FeedbackPacket::flags`] bit 0: receiver requests an immediate IDR keyframe.
 pub const FEEDBACK_FLAG_REQUEST_IDR: u16 = 0x0001;
 
+/// [`FeedbackPacket::flags`] bit 1: receiver requests a Gradual Decoding Refresh (GDR) wave.
+pub const FEEDBACK_FLAG_REQUEST_GDR: u16 = 0x0002;
+
+/// [`FeedbackPacket::flags`] bit 2: receiver observed consecutive burst packet loss.
+pub const FEEDBACK_FLAG_BURST_LOSS: u16 = 0x0004;
+
 pub use hid_kro::{
     hid_usage_to_win_scancode, hid_usage_to_win_vk, win_vk_to_hid_usage, KeyChange, KeyDelta6Kro,
     KeyState6Kro,
 };
 pub use input_wire::{GamingInputOpcode, GamingInputPacket};
 pub use media_wire::{
-    FecParityHeader, FeedbackPacket, MediaDataHeader, NackPacket, ProbePacket, UdpEnvelopeHeader,
-    UdpPacketType,
+    FecParityHeader, FeedbackPacket, FrameTelemetryPacket, GamepadRumblePacket, MediaDataHeader,
+    MediaSliceHeader, NackPacket, ProbePacket, RsFecParityHeader, UdpEnvelopeHeader, UdpPacketType,
 };
