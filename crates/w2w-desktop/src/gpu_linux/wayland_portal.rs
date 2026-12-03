@@ -410,10 +410,8 @@ impl WaylandScreenCastSession {
             api.append_dict_u32(&mut dict, "types", 1)?; // 1 = MONITOR
             api.append_dict_u32(&mut dict, "cursor_mode", 2)?; // 2 = Embedded
             api.append_dict_u32(&mut dict, "persist_mode", 2)?; // 2 = Persist until explicitly revoked
-            if let Some(tok) = restore_token {
-                if !tok.is_empty() {
-                    api.append_dict_string(&mut dict, "restore_token", tok)?;
-                }
+            if let Some(tok) = restore_token.filter(|t| !t.is_empty()) {
+                api.append_dict_string(&mut dict, "restore_token", tok)?;
             }
             (api.iter_close_container)(iter, &mut dict);
             Ok(())
@@ -635,35 +633,34 @@ impl WaylandScreenCastSession {
             while (api.iter_get_arg_type)(&mut dict) == DBUS_TYPE_DICT_ENTRY {
                 let mut entry = DBusMessageIterBuf([0u8; 128]);
                 (api.iter_recurse)(&mut dict, &mut entry);
-                if let Some(key) = api.read_string(&mut entry) {
-                    if (api.iter_next)(&mut entry) != 0
+                if let Some(key) = api.read_string(&mut entry).filter(|_| {
+                    (api.iter_next)(&mut entry) != 0
                         && (api.iter_get_arg_type)(&mut entry) == DBUS_TYPE_VARIANT
-                    {
-                        let mut var = DBusMessageIterBuf([0u8; 128]);
-                        (api.iter_recurse)(&mut entry, &mut var);
-                        match key.as_str() {
-                            "session_handle" => out.session_handle = api.read_string(&mut var),
-                            "restore_token" => out.restore_token = api.read_string(&mut var),
-                            "streams" => {
-                                if (api.iter_get_arg_type)(&mut var) == DBUS_TYPE_ARRAY {
-                                    let mut arr = DBusMessageIterBuf([0u8; 128]);
-                                    (api.iter_recurse)(&mut var, &mut arr);
-                                    if (api.iter_get_arg_type)(&mut arr) == DBUS_TYPE_STRUCT {
-                                        let mut st = DBusMessageIterBuf([0u8; 128]);
-                                        (api.iter_recurse)(&mut arr, &mut st);
-                                        if (api.iter_get_arg_type)(&mut st) == DBUS_TYPE_UINT32 {
-                                            let mut nid: u32 = 0;
-                                            (api.iter_get_basic)(
-                                                &mut st,
-                                                (&mut nid as *mut u32).cast(),
-                                            );
-                                            out.node_id = Some(nid);
-                                        }
+                }) {
+                    let mut var = DBusMessageIterBuf([0u8; 128]);
+                    (api.iter_recurse)(&mut entry, &mut var);
+                    match key.as_str() {
+                        "session_handle" => out.session_handle = api.read_string(&mut var),
+                        "restore_token" => out.restore_token = api.read_string(&mut var),
+                        "streams" => {
+                            if (api.iter_get_arg_type)(&mut var) == DBUS_TYPE_ARRAY {
+                                let mut arr = DBusMessageIterBuf([0u8; 128]);
+                                (api.iter_recurse)(&mut var, &mut arr);
+                                if (api.iter_get_arg_type)(&mut arr) == DBUS_TYPE_STRUCT {
+                                    let mut st = DBusMessageIterBuf([0u8; 128]);
+                                    (api.iter_recurse)(&mut arr, &mut st);
+                                    if (api.iter_get_arg_type)(&mut st) == DBUS_TYPE_UINT32 {
+                                        let mut nid: u32 = 0;
+                                        (api.iter_get_basic)(
+                                            &mut st,
+                                            (&mut nid as *mut u32).cast(),
+                                        );
+                                        out.node_id = Some(nid);
                                     }
                                 }
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 }
                 if (api.iter_next)(&mut dict) == 0 {

@@ -44,9 +44,7 @@ extern "C" {
 /// Detect whether the current Linux desktop session is Wayland.
 pub fn is_wayland_session() -> bool {
     env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty())
-        || env::var("XDG_SESSION_TYPE")
-            .map(|v| v.eq_ignore_ascii_case("wayland"))
-            .unwrap_or(false)
+        || env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
 }
 
 /// Platform environment notice for Linux Wayland sessions regarding Portal / XWayland.
@@ -73,10 +71,8 @@ pub fn detect_os_locale() -> Option<String> {
 
 /// Return `$XDG_CONFIG_HOME/w2w` or `~/.config/w2w`.
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("w2w"));
-        }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("w2w"));
     }
     env::var_os("HOME").map(|p| PathBuf::from(p).join(".config").join("w2w"))
 }
@@ -288,7 +284,7 @@ impl X11ShmBuffer {
                 return None;
             }
             let addr = shmat(shmid, null(), 0);
-            if addr == (-1isize) as *mut c_void || addr.is_null() {
+            if addr == std::ptr::without_provenance_mut(usize::MAX) || addr.is_null() {
                 let _ = shmctl(shmid, IPC_RMID, null_mut());
                 return None;
             }
@@ -459,11 +455,7 @@ impl X11CaptureState {
 
         // Reallocate MIT-SHM buffer cleanly if display resolution grew.
         if self.shm_supported {
-            let needs_realloc = self
-                .shm_buf
-                .as_ref()
-                .map(|b| b.capacity < expected)
-                .unwrap_or(true);
+            let needs_realloc = self.shm_buf.as_ref().is_none_or(|b| b.capacity < expected);
             if needs_realloc {
                 if let Some(old) = self.shm_buf.take() {
                     old.detach(&self.conn);
@@ -569,10 +561,10 @@ impl Drop for X11CaptureState {
 }
 
 enum LinuxCaptureBackend {
-    X11(X11CaptureState),
+    X11(Box<X11CaptureState>),
     #[cfg(not(target_env = "musl"))]
     WaylandPipeWire {
-        receiver: crate::gpu_linux::pipewire::PipeWireVideoReceiver,
+        receiver: Box<crate::gpu_linux::pipewire::PipeWireVideoReceiver>,
         last_frame: Option<ScreenFrame>,
     },
 }
@@ -587,7 +579,7 @@ impl LinuxScreenCapturer {
     pub fn new() -> Result<Self, PlatformError> {
         match X11CaptureState::connect() {
             Ok(x11) => Ok(Self {
-                backend: LinuxCaptureBackend::X11(x11),
+                backend: LinuxCaptureBackend::X11(Box::new(x11)),
             }),
             Err(err) => {
                 if is_wayland_session() {
@@ -599,26 +591,22 @@ impl LinuxScreenCapturer {
                                 match crate::gpu_linux::pipewire::PipeWireVideoReceiver::connect(
                                     handle, 1920, 1080,
                                 ) {
-                                    Ok(receiver) => {
-                                        return Ok(Self {
-                                            backend: LinuxCaptureBackend::WaylandPipeWire {
-                                                receiver,
-                                                last_frame: None,
-                                            },
-                                        });
-                                    }
-                                    Err(pw_err) => {
-                                        return Err(PlatformError::WaylandPortalRequired(format!(
+                                    Ok(receiver) => Ok(Self {
+                                        backend: LinuxCaptureBackend::WaylandPipeWire {
+                                            receiver: Box::new(receiver),
+                                            last_frame: None,
+                                        },
+                                    }),
+                                    Err(pw_err) => Err(PlatformError::WaylandPortalRequired(
+                                        format!(
                                             "X11 unavailable ({err}) and PipeWire video connect failed ({pw_err}). Ensure PipeWire and xdg-desktop-portal are running."
-                                        )));
-                                    }
+                                        ),
+                                    )),
                                 }
                             }
-                            Err(portal_err) => {
-                                return Err(PlatformError::WaylandPortalRequired(format!(
-                                    "X11 unavailable under Wayland ({err}); xdg-desktop-portal ScreenCast failed ({portal_err})."
-                                )));
-                            }
+                            Err(portal_err) => Err(PlatformError::WaylandPortalRequired(format!(
+                                "X11 unavailable under Wayland ({err}); xdg-desktop-portal ScreenCast failed ({portal_err})."
+                            ))),
                         }
                     }
                     #[cfg(target_env = "musl")]
@@ -800,19 +788,22 @@ impl LinuxInputInjector {
             return;
         }
         self.last_dim_refresh = Instant::now();
-        if let Ok(cookie) = self.conn.get_geometry(self.root) {
-            if let Ok(geom) = cookie.reply() {
-                if geom.width > 0 && geom.height > 0 {
-                    let updated = clamp_monitor_rect_to_root(
-                        query_primary_monitor_rect(&self.conn, self.root),
-                        geom.width,
-                        geom.height,
-                    );
-                    if let Ok(mut w) = self.shared_rect.write() {
-                        *w = updated;
-                    }
-                }
-            }
+        let Some(geom) = self
+            .conn
+            .get_geometry(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|g| g.width > 0 && g.height > 0)
+        else {
+            return;
+        };
+        let updated = clamp_monitor_rect_to_root(
+            query_primary_monitor_rect(&self.conn, self.root),
+            geom.width,
+            geom.height,
+        );
+        if let Ok(mut w) = self.shared_rect.write() {
+            *w = updated;
         }
     }
 

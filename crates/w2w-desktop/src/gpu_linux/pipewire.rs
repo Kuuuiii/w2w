@@ -367,7 +367,7 @@ unsafe extern "C" fn on_video_process(userdata: *mut c_void) {
             };
             if row_bytes >= 16 && size >= row_bytes {
                 let w = (row_bytes / 4) as u32;
-                let h = ((size / row_bytes) as u32).max(1).min(st.height.max(4320));
+                let h = ((size / row_bytes) as u32).clamp(1, st.height.max(4320));
                 let total = (w as usize) * (h as usize) * 4;
                 if total > 0 && raw.len() >= offset + total {
                     let mut bgra = Vec::with_capacity(total);
@@ -395,7 +395,7 @@ unsafe extern "C" fn on_video_process(userdata: *mut c_void) {
                 d.fd as c_int,
                 d.mapoffset as isize,
             );
-            if ptr != (-1isize) as *mut c_void && !ptr.is_null() {
+            if ptr != std::ptr::without_provenance_mut(usize::MAX) && !ptr.is_null() {
                 let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), d.maxsize as usize);
                 copy_slice(slice);
                 let _ = munmap(ptr, d.maxsize as usize);
@@ -614,7 +614,7 @@ unsafe extern "C" fn on_audio_playback_process(userdata: *mut c_void) {
                 240 // 5ms @ 48 kHz
             };
             let max_frames = (d.maxsize as usize) / 4;
-            let frames = req_frames.min(max_frames).max(1);
+            let frames = req_frames.clamp(1, max_frames.max(1));
             let samples = frames * 2;
             let dst = std::slice::from_raw_parts_mut(d.data.cast::<i16>(), samples);
             if let Ok(mut q) = st.ring.lock() {

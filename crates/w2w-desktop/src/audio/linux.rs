@@ -79,7 +79,7 @@ impl Drop for ParecCapturer {
 
 enum LinuxCaptureInner {
     #[cfg(not(target_env = "musl"))]
-    PipeWire(crate::gpu_linux::pipewire::PipeWireAudioCapture),
+    PipeWire(Box<crate::gpu_linux::pipewire::PipeWireAudioCapture>),
     Parec(ParecCapturer),
 }
 
@@ -93,7 +93,7 @@ impl LinuxPulseAudioCapturer {
         #[cfg(not(target_env = "musl"))]
         if let Ok(pw) = crate::gpu_linux::pipewire::PipeWireAudioCapture::new() {
             return Ok(Self {
-                inner: LinuxCaptureInner::PipeWire(pw),
+                inner: LinuxCaptureInner::PipeWire(Box::new(pw)),
             });
         }
         Ok(Self {
@@ -220,7 +220,7 @@ impl Drop for PacatPlayer {
 
 enum LinuxPlaybackInner {
     #[cfg(not(target_env = "musl"))]
-    PipeWire(crate::gpu_linux::pipewire::PipeWireAudioPlayback),
+    PipeWire(Box<crate::gpu_linux::pipewire::PipeWireAudioPlayback>),
     Pacat(PacatPlayer),
 }
 
@@ -237,7 +237,7 @@ impl LinuxPulseAudioPlayer {
         #[cfg(not(target_env = "musl"))]
         if let Ok(pw) = crate::gpu_linux::pipewire::PipeWireAudioPlayback::new() {
             return Ok(Self {
-                inner: LinuxPlaybackInner::PipeWire(pw),
+                inner: LinuxPlaybackInner::PipeWire(Box::new(pw)),
                 muted: false,
                 silence_buf: Vec::new(),
             });
