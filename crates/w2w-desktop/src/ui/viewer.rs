@@ -332,6 +332,9 @@ impl W2wDesktopApp {
             if let Some(p) = ctrl.remote_platform {
                 badge(ui, p.as_str(), Color32::from_rgb(51, 65, 85));
             }
+            if !ctrl.is_encrypted {
+                badge(ui, s.badge_unencrypted, Color32::from_rgb(217, 119, 6));
+            }
 
             // Compact telemetry badge with full metrics on hover
             let mode_tag = lang.gaming_mode_badge(ctrl.gaming_mode);

@@ -115,6 +115,19 @@ impl W2wDesktopApp {
                     if !host.hw_pipeline_label.is_empty() {
                         badge(ui, &host.hw_pipeline_label, Color32::from_rgb(21, 128, 61));
                     }
+
+                    ui.separator();
+                    let mut legacy_plain = self.engine.allow_legacy_plaintext();
+                    if ui
+                        .checkbox(&mut legacy_plain, s.allow_legacy_plaintext_toggle)
+                        .on_hover_text(s.allow_legacy_plaintext_hint)
+                        .changed()
+                    {
+                        self.engine.set_allow_legacy_plaintext(legacy_plain);
+                    }
+                    if !host.is_encrypted {
+                        badge(ui, s.badge_unencrypted, Color32::from_rgb(217, 119, 6));
+                    }
                 });
 
                 if let Some(notice_kind) = platform_host_notice() {

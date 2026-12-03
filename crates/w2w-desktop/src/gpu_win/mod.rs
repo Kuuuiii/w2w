@@ -15,7 +15,7 @@ pub mod mf_pipeline;
 
 pub use capabilities::{probe_hw_video_capabilities, HwVideoCapabilities};
 pub use capture::{create_test_nv12_texture, CapturedNv12Frame, ZeroCopyDxgiCapturer};
-pub use d3d11_viewer::{D3d11GamingViewer, ViewerEncodedFrame};
+pub use d3d11_viewer::{D3d11GamingViewer, HudTelemetrySnapshot, ViewerEncodedFrame};
 pub use mf_decoder::{DecodedVramFrame, MfHwDecoder};
 pub use mf_encoder::{MfEncoderConfig, MfHwEncoder};
 

@@ -17,12 +17,16 @@ pub struct HostUdpTelemetry {
     pub rtt_us: u64,
 }
 
-/// Live link telemetry from the Controller Gaming UDP channel.
+/// Live link & Host stage telemetry from the Controller Gaming UDP channel.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CtrlUdpTelemetry {
     pub rtt_ms: Option<u32>,
     pub bitrate_kbps: f32,
     pub loss_permille: u16,
+    pub host_capture_us: u16,
+    pub host_encode_us: u16,
+    pub host_queue_us: u16,
+    pub host_enc_bitrate_kbps: u32,
 }
 
 /// Current Unix wall-clock timestamp in microseconds (retained for compatibility with legacy callers;
@@ -266,7 +270,47 @@ mod tests {
         assert_eq!(decoded_pcm[0], pcm_in[0]);
         assert_eq!(decoded_pcm[1], pcm_in[1]);
 
-        // 5. Periodic 500ms ProbePing -> ProbePong RTT refresh updates controller telemetry.
+        // 5. W2U 0x08 Cauchy RS-FEC + W2U 0x0C FrameTelemetry roundtrip!
+        host_chan.set_use_rs_fec(true);
+        host_chan.set_fec_ratio_x1000_for_test(200); // 20% Cauchy RS-FEC parity
+        let payload2: Vec<u8> = (0..18_000).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        host_chan
+            .send_encoded_frame(
+                2,
+                VideoCodec::Hevc.as_u8(),
+                FRAME_FLAG_KEYFRAME | FRAME_FLAG_GAMING_MODE,
+                1920,
+                1080,
+                0,
+                &payload2,
+            )
+            .unwrap();
+        let (meta2, got_bytes2) = frame_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("expected reassembled W2U frame with Cauchy RS-FEC");
+        assert_eq!(meta2.frame_seq, 2);
+        assert_eq!(got_bytes2, payload2);
+
+        host_chan
+            .send_frame_telemetry(w2w_proto::FrameTelemetryPacket {
+                frame_seq: 2,
+                capture_us: 420,
+                encode_us: 1_150,
+                host_queue_us: 65,
+                enc_bitrate_kbps: 38_500,
+            })
+            .unwrap();
+        let tel_deadline = Instant::now() + Duration::from_secs(1);
+        while ctrl_chan.telemetry().host_encode_us != 1_150 && Instant::now() < tel_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let tel = ctrl_chan.telemetry();
+        assert_eq!(tel.host_capture_us, 420);
+        assert_eq!(tel.host_encode_us, 1_150);
+        assert_eq!(tel.host_queue_us, 65);
+        assert_eq!(tel.host_enc_bitrate_kbps, 38_500);
+
+        // 6. Periodic 500ms ProbePing -> ProbePong RTT refresh updates controller telemetry.
         ctrl_chan.update_rtt_us(60_000);
         assert_eq!(ctrl_chan.telemetry().rtt_ms, Some(60));
         let rtt_deadline = Instant::now() + Duration::from_millis(1_500);

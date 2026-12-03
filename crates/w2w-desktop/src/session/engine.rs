@@ -125,6 +125,24 @@ impl DesktopEngine {
             .store(enabled && is_h264_compiled(), Ordering::Relaxed);
     }
 
+    /// Returns `true` when the user has explicitly opted into legacy v1.3.2 plaintext TCP interop.
+    /// Defaults to `false` (Fail-Closed `"WE"` AES-128-GCM).
+    pub fn allow_legacy_plaintext(&self) -> bool {
+        self.shared.allow_legacy_plaintext.load(Ordering::Acquire)
+    }
+
+    /// Explicitly toggle legacy v1.3.2 unencrypted DirectStream TCP fallback (trusted LAN/Overlay only).
+    pub fn set_allow_legacy_plaintext(&self, allow: bool) {
+        self.shared
+            .allow_legacy_plaintext
+            .store(allow, Ordering::Release);
+        log_info(
+            "security",
+            format!("Legacy plaintext DirectStream TCP opt-in changed: allow={allow}"),
+        );
+        self.shared.request_ui_repaint();
+    }
+
     /// Returns `true` if real-time audio sharing / playback is enabled (unmuted).
     pub fn audio_enabled(&self) -> bool {
         self.shared.audio_enabled.load(Ordering::Acquire)

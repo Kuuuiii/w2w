@@ -17,7 +17,7 @@ use w2w_core::{
 };
 use w2w_proto::{
     compute_sas_code, AudioCodec, AudioFrame, ControlMessage, ImaAdpcmEncoder, MediaFrame,
-    Platform, CAP_DISPLAY_INFO, FRAME_FLAG_GAMING_MODE, LOCAL_CAPABILITIES,
+    Platform, CAP_DISPLAY_INFO, CAP_TCP_AEAD, FRAME_FLAG_GAMING_MODE,
 };
 
 use self::gaming::{
@@ -28,18 +28,21 @@ use self::transport::{
     authorize_and_inject_input, send_host_control, send_host_control_ref, send_host_disconnect,
     spawn_host_direct_threads, HostOutboundQueue, HostReaderEvent, HostTransport,
 };
-use crate::audio::{create_native_audio_capturer, AUDIO_10MS_STEREO_SAMPLES};
+use crate::audio::{
+    create_native_audio_capturer, AUDIO_10MS_STEREO_SAMPLES, AUDIO_5MS_STEREO_SAMPLES,
+};
 use crate::codec::{create_preferred_encoder, VideoEncoder, MIN_H264_BITRATE_BPS};
 use crate::direct_stream::{AcceptedHostPeer, DualProtocolHostListener};
 use crate::gaming_transport::{now_unix_us, HostGamingUdpChannel};
 use crate::logger::{log_error, log_info, log_warn};
 use crate::platform::{
-    create_native_capturer, create_native_injector, fast_frame_hash, set_gaming_thread_priority,
-    CaptureOutcome, InputInjector, NoopInputInjector, ScreenCapturer, SyntheticCapturer,
+    create_native_capturer, create_native_injector, enter_gaming_mmcss, fast_frame_hash,
+    set_gaming_thread_priority, CaptureOutcome, InputInjector, NoopInputInjector, ScreenCapturer,
+    SyntheticCapturer,
 };
-use crate::session::codec_display_name;
 use crate::session::network::{build_host_direct_qr_code, now_unix_ms, random_hex};
 use crate::session::state::{HostPhase, PendingHostApproval, SessionStore};
+use crate::session::{codec_display_name, local_capabilities};
 
 /// Periodic keepalive frame interval when screen is completely static.
 const HOST_STATIC_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -65,6 +68,7 @@ pub(crate) enum HostCommand {
 struct HostAudioHandle {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    use_5ms: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -75,12 +79,15 @@ impl HostAudioHandle {
         udp_channel: Arc<Mutex<Option<HostGamingUdpChannel>>>,
         direct_outbound: Arc<Mutex<Option<Arc<HostOutboundQueue>>>>,
         initially_enabled: bool,
+        initial_use_5ms: bool,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(!initially_enabled));
+        let use_5ms = Arc::new(AtomicBool::new(initial_use_5ms));
 
         let t_stop = Arc::clone(&stop);
         let t_paused = Arc::clone(&paused);
+        let t_use_5ms = Arc::clone(&use_5ms);
         let t_shared = Arc::clone(&shared);
 
         let thread = thread::Builder::new()
@@ -102,6 +109,7 @@ impl HostAudioHandle {
                 let sample_rate = capturer.sample_rate();
                 let channels = capturer.channels().clamp(1, 2);
                 let backend_name = capturer.backend_name().to_string();
+                let cap_supports_5ms = capturer.supports_5ms();
                 let mut encoder = match ImaAdpcmEncoder::new(channels) {
                     Ok(e) => e,
                     Err(err) => {
@@ -116,15 +124,22 @@ impl HostAudioHandle {
                     h.audio_active = !t_paused.load(Ordering::Acquire);
                 }
                 t_shared.request_ui_repaint();
+                let mode_ms = if t_use_5ms.load(Ordering::Acquire) && cap_supports_5ms {
+                    5
+                } else {
+                    10
+                };
                 log_info(
                     "audio",
                     format!(
-                        "Host audio capture started (backend='{backend_name}', {sample_rate}Hz, {channels}ch, IMA-ADPCM 10ms)"
+                        "Host audio capture started (backend='{backend_name}', {sample_rate}Hz, {channels}ch, IMA-ADPCM {mode_ms}ms, supports_5ms={cap_supports_5ms})"
                     ),
                 );
 
-                let frame_samples_total = AUDIO_10MS_STEREO_SAMPLES / 2 * (channels as usize);
-                let mut pcm_buf = vec![0i16; frame_samples_total];
+                let frame_samples_5ms = AUDIO_5MS_STEREO_SAMPLES / 2 * (channels as usize);
+                let frame_samples_10ms = AUDIO_10MS_STEREO_SAMPLES / 2 * (channels as usize);
+                let mut pcm_5ms = vec![0i16; frame_samples_5ms];
+                let mut pcm_10ms = vec![0i16; frame_samples_10ms];
                 let audio_pacer = HighResPacer::new();
                 let mut seq: u32 = 1;
 
@@ -137,10 +152,18 @@ impl HostAudioHandle {
                         continue;
                     }
 
-                    match capturer.capture_10ms_pcm(&mut pcm_buf) {
+                    let want_5ms = cap_supports_5ms && t_use_5ms.load(Ordering::Acquire);
+                    let cap_res = if want_5ms {
+                        capturer.capture_5ms_pcm(&mut pcm_5ms)
+                    } else {
+                        capturer.capture_10ms_pcm(&mut pcm_10ms)
+                    };
+
+                    match cap_res {
                         Ok(true) => {
-                            let samples_per_ch = (pcm_buf.len() / (channels as usize)) as u16;
-                            let Ok(payload) = encoder.encode_block(&pcm_buf) else {
+                            let pcm_slice: &[i16] = if want_5ms { &pcm_5ms } else { &pcm_10ms };
+                            let samples_per_ch = (pcm_slice.len() / (channels as usize)) as u16;
+                            let Ok(payload) = encoder.encode_block(pcm_slice) else {
                                 continue;
                             };
                             let Ok(frame) = AudioFrame::new(
@@ -173,7 +196,7 @@ impl HostAudioHandle {
                             }
                         }
                         Ok(false) => {
-                            audio_pacer.sleep_us(2_000);
+                            audio_pacer.sleep_us(if want_5ms { 1_000 } else { 2_000 });
                         }
                         Err(err) => {
                             log_warn("audio", format!("Host audio capture error: {err}"));
@@ -192,6 +215,7 @@ impl HostAudioHandle {
         Self {
             stop,
             paused,
+            use_5ms,
             thread,
         }
     }
@@ -202,6 +226,10 @@ impl HostAudioHandle {
             h.audio_active = !is_paused && h.phase == HostPhase::Sharing;
         }
         shared.request_ui_repaint();
+    }
+
+    fn set_use_5ms(&self, enabled_5ms: bool) {
+        self.use_5ms.store(enabled_5ms, Ordering::Release);
     }
 
     fn stop_and_join(&mut self) {
@@ -235,11 +263,14 @@ struct HostSessionCtx {
     active_transport_label: String,
     active_remote_addr: String,
     active_peer_platform: Option<Platform>,
+    active_is_encrypted: bool,
+    we_peer_caps: Option<u32>,
     effective_caps: u32,
     gaming: HostGamingState,
     audio_handle: Option<HostAudioHandle>,
     host_audio_enabled: bool,
     peer_audio_enabled: bool,
+    peer_audio_5ms: bool,
     capturer: Option<Box<dyn ScreenCapturer>>,
     encoder: Option<Box<dyn VideoEncoder>>,
     last_capture_backend: String,
@@ -280,11 +311,14 @@ impl HostSessionCtx {
             active_transport_label: String::new(),
             active_remote_addr: String::new(),
             active_peer_platform: None,
+            active_is_encrypted: true,
+            we_peer_caps: None,
             effective_caps: 0,
             gaming: HostGamingState::new(gaming_enabled),
             audio_handle: None,
             host_audio_enabled: audio_enabled,
             peer_audio_enabled: true,
+            peer_audio_5ms: false,
             capturer: None,
             encoder: None,
             last_capture_backend: String::new(),
@@ -325,8 +359,11 @@ impl HostSessionCtx {
         self.encoder = None;
         self.last_capture_backend.clear();
         self.active_peer_platform = None;
+        self.active_is_encrypted = true;
+        self.we_peer_caps = None;
         self.effective_caps = 0;
         self.peer_audio_enabled = true;
+        self.peer_audio_5ms = false;
 
         {
             let mut g = self.guard.lock().unwrap();
@@ -347,6 +384,7 @@ impl HostSessionCtx {
         h.loss_permille = 0;
         h.udp_active = false;
         h.audio_active = false;
+        h.is_encrypted = true;
         h.hw_pipeline_label.clear();
         h.resolution = (0, 0);
         h.status_text = status.to_string();
@@ -507,6 +545,7 @@ impl HostSessionCtx {
                 h.hw_pipeline_label = "DXGI+MF HW".into();
             }
             h.audio_enabled = self.host_audio_enabled;
+            h.is_encrypted = self.active_is_encrypted;
         }
 
         // Start dedicated Host system audio loopback TX thread!
@@ -514,12 +553,14 @@ impl HostSessionCtx {
             prev.stop_and_join();
         }
         let initially_active = self.host_audio_enabled && self.peer_audio_enabled;
+        let initial_use_5ms = self.peer_audio_5ms || (self.effective_caps & CAP_TCP_AEAD) != 0;
         self.audio_handle = Some(HostAudioHandle::start(
             Arc::clone(&self.shared),
             Arc::clone(&self.authorized_fast),
             Arc::clone(&self.gaming.udp_channel),
             Arc::clone(&self.direct_outbound_slot),
             initially_active,
+            initial_use_5ms,
         ));
 
         self.shared.update_lan_discovery_pause();
@@ -758,7 +799,13 @@ pub(crate) fn run_host_worker(
     preferred_port: u16,
     prefer_h264: bool,
 ) {
-    let listener = match DualProtocolHostListener::bind(preferred_port) {
+    let _mmcss = enter_gaming_mmcss();
+    let local_caps = local_capabilities();
+    let listener = match DualProtocolHostListener::bind_with_options(
+        preferred_port,
+        local_caps,
+        Arc::clone(&shared.allow_legacy_plaintext),
+    ) {
         Ok(l) => l,
         Err(e) => {
             log_error("host", format!("Failed to bind host listener: {e}"));
@@ -899,6 +946,8 @@ pub(crate) fn run_host_worker(
                 })) => {
                     ctx.active_session_id = offer.session_id.clone();
                     ctx.active_sas_expected = Some(compute_sas_code(&offer.sas_nonce, &host_nonce));
+                    ctx.active_is_encrypted = true;
+                    ctx.we_peer_caps = None;
                     ctx.active_transport_label = if peer_addr.is_ipv6() {
                         "WebRTC IPv6 (DTLS-SRTP)".into()
                     } else {
@@ -908,23 +957,33 @@ pub(crate) fn run_host_worker(
                     ctx.gaming.peer_ip = Some(peer_addr.ip());
                     *ctx.direct_outbound_slot.lock().unwrap() = None;
                     ctx.active_transport = Some(HostTransport::WebRtc(Box::new(session)));
-                    ctx.shared.host.lock().unwrap().status_text = format!(
-                        "Establishing encrypted WebRTC channel with {}…",
-                        offer.device_name
-                    );
+                    {
+                        let mut h = ctx.shared.host.lock().unwrap();
+                        h.is_encrypted = true;
+                        h.status_text = format!(
+                            "Establishing encrypted WebRTC channel with {}…",
+                            offer.device_name
+                        );
+                    }
                     ctx.shared.request_ui_repaint();
                 }
                 Ok(Some(AcceptedHostPeer::DirectStream {
                     writer,
                     reader,
                     peer_addr,
+                    is_encrypted,
+                    we_sas_code,
+                    we_peer_caps,
                 })) => {
                     ctx.active_session_id = format!("direct-{}", random_hex(4));
-                    ctx.active_sas_expected = None;
-                    ctx.active_transport_label = if peer_addr.is_ipv6() {
-                        "IPv6 Direct Stream".into()
-                    } else {
-                        "LAN/Overlay Direct Stream".into()
+                    ctx.active_sas_expected = we_sas_code;
+                    ctx.active_is_encrypted = is_encrypted;
+                    ctx.we_peer_caps = we_peer_caps;
+                    ctx.active_transport_label = match (peer_addr.is_ipv6(), is_encrypted) {
+                        (true, true) => "IPv6 Direct Stream (WE AEAD)".into(),
+                        (false, true) => "LAN/Overlay Direct Stream (WE AEAD)".into(),
+                        (true, false) => "IPv6 Direct Stream (Unencrypted Legacy)".into(),
+                        (false, false) => "LAN/Overlay Direct Stream (Unencrypted Legacy)".into(),
                     };
                     ctx.active_remote_addr = peer_addr.to_string();
                     ctx.gaming.peer_ip = Some(peer_addr.ip());
@@ -938,8 +997,15 @@ pub(crate) fn run_host_worker(
                     *ctx.direct_outbound_slot.lock().unwrap() =
                         Some(Arc::clone(&direct_handle.outbound));
                     ctx.active_transport = Some(HostTransport::Direct(direct_handle));
-                    ctx.shared.host.lock().unwrap().status_text =
-                        format!("Incoming direct stream from {peer_addr}…");
+                    {
+                        let mut h = ctx.shared.host.lock().unwrap();
+                        h.is_encrypted = is_encrypted;
+                        h.status_text = if is_encrypted {
+                            format!("Incoming encrypted WE stream from {peer_addr}…")
+                        } else {
+                            format!("Incoming UNENCRYPTED legacy stream from {peer_addr}…")
+                        };
+                    }
                     ctx.shared.request_ui_repaint();
                 }
                 Ok(None) => {}
@@ -956,7 +1022,7 @@ pub(crate) fn run_host_worker(
         let mut peer_disconnected: Option<String> = None;
         let mut pending_auth_requests: Vec<(String, Platform, String, u32)> = Vec::new();
         let mut pending_gaming_offers: Vec<PendingGamingOffer> = Vec::new();
-        let mut pending_audio_toggle: Option<bool> = None;
+        let mut pending_audio_config: Option<(bool, bool)> = None;
         let mut webrtc_controls: Vec<ControlMessage> = Vec::new();
 
         if let Some(transport) = ctx.active_transport.as_mut() {
@@ -984,6 +1050,8 @@ pub(crate) fn run_host_worker(
                                 supports_hevc,
                                 supports_hdr10,
                             } => {
+                                ctx.gaming.peer_max_width = max_width;
+                                ctx.gaming.peer_max_height = max_height;
                                 ctx.gaming.peer_max_refresh_hz = max_refresh_hz.clamp(30, 360);
                                 ctx.gaming.peer_supports_hevc = supports_hevc;
                                 ctx.gaming.target_fps = ctx.gaming.effective_target_fps();
@@ -1037,14 +1105,17 @@ pub(crate) fn run_host_worker(
                                 channels,
                                 codec,
                                 frame_duration_ms,
+                                frame_duration_us,
                             } => {
+                                let wants_5ms =
+                                    frame_duration_us == Some(5_000) || frame_duration_ms == 5;
                                 log_info(
                                     "audio",
                                     format!(
-                                        "Peer AudioConfig: enabled={enabled} ({sample_rate_hz}Hz, {channels}ch, {codec:?}, {frame_duration_ms}ms)"
+                                        "Peer AudioConfig: enabled={enabled} ({sample_rate_hz}Hz, {channels}ch, {codec:?}, {frame_duration_ms}ms, us={frame_duration_us:?} -> use_5ms={wants_5ms})"
                                     ),
                                 );
-                                pending_audio_toggle = Some(enabled);
+                                pending_audio_config = Some((enabled, wants_5ms));
                             }
                             HostReaderEvent::Disconnected(reason) => {
                                 peer_disconnected = Some(reason);
@@ -1109,10 +1180,14 @@ pub(crate) fn run_host_worker(
                     authorize_and_inject_input(&ctx.guard, &ctx.injector, input_msg);
                 }
                 ControlMessage::DisplayCapabilities {
+                    max_width,
+                    max_height,
                     max_refresh_hz,
                     supports_hevc,
                     ..
                 } => {
+                    ctx.gaming.peer_max_width = max_width;
+                    ctx.gaming.peer_max_height = max_height;
                     ctx.gaming.peer_max_refresh_hz = max_refresh_hz.clamp(30, 360);
                     ctx.gaming.peer_supports_hevc = supports_hevc;
                     ctx.gaming.target_fps = ctx.gaming.effective_target_fps();
@@ -1152,15 +1227,25 @@ pub(crate) fn run_host_worker(
                         preferred_codec,
                     );
                 }
-                ControlMessage::AudioConfig { enabled, .. } => {
-                    pending_audio_toggle = Some(enabled);
+                ControlMessage::AudioConfig {
+                    enabled,
+                    frame_duration_ms,
+                    frame_duration_us,
+                    ..
+                } => {
+                    let wants_5ms = frame_duration_us == Some(5_000) || frame_duration_ms == 5;
+                    pending_audio_config = Some((enabled, wants_5ms));
                 }
                 _ => {}
             }
         }
 
-        if let Some(enabled) = pending_audio_toggle {
+        if let Some((enabled, wants_5ms)) = pending_audio_config {
             ctx.peer_audio_enabled = enabled;
+            ctx.peer_audio_5ms = wants_5ms;
+            if let Some(handle) = ctx.audio_handle.as_ref() {
+                handle.set_use_5ms(wants_5ms);
+            }
             ctx.update_audio_streaming_state();
         }
 
@@ -1171,7 +1256,11 @@ pub(crate) fn run_host_worker(
                 ctx.active_session_id = format!("sess-{}", random_hex(4));
             }
             ctx.active_peer_platform = Some(controller_platform);
-            ctx.effective_caps = LOCAL_CAPABILITIES & peer_caps;
+            let combined_peer_caps = match ctx.we_peer_caps {
+                Some(we_caps) => we_caps & peer_caps,
+                None => peer_caps,
+            };
+            ctx.effective_caps = local_caps & combined_peer_caps;
 
             let req_res = ctx.guard.lock().unwrap().submit_remote_request(
                 &ctx.active_session_id,
@@ -1221,7 +1310,7 @@ pub(crate) fn run_host_worker(
                         &ControlMessage::AuthDecision {
                             accepted: false,
                             reason: Some(e.to_string()),
-                            caps: LOCAL_CAPABILITIES,
+                            caps: local_caps,
                         },
                     );
                 }
@@ -1258,7 +1347,7 @@ pub(crate) fn run_host_worker(
         let can_send_media = ctx.authorized_fast.load(Ordering::Acquire);
         let active_target_fps = ctx.gaming.active_target_fps().max(30);
         let target_interval =
-            Duration::from_micros((1_000_000u64 / (active_target_fps as u64)).max(4_000));
+            Duration::from_micros((1_000_000u64 / (active_target_fps as u64)).max(2_700));
 
         if can_send_media && Instant::now() >= ctx.next_capture_at {
             ctx.next_capture_at = Instant::now() + target_interval;

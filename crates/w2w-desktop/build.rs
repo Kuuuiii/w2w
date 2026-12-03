@@ -11,6 +11,10 @@ fn main() {
         embed_windows_resources(&target_env);
     }
 
+    if target_os == "macos" {
+        compile_macos_bridge();
+    }
+
     // On Windows GNU toolchains, stage static `libstdc++.a` in OUT_DIR (without `libstdc++.dll.a`)
     // and prepend it to the native link search path. This ensures `-lstdc++` emitted by `openh264-sys2`
     // links statically into `w2w-desktop.exe` with zero runtime dependency on `libstdc++-6.dll`.
@@ -246,4 +250,77 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn compile_macos_bridge() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR missing"));
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "aarch64".into());
+    let apple_arch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => panic!("unsupported macOS target architecture: {other}"),
+    };
+
+    let bridge_src = PathBuf::from(&manifest_dir)
+        .join("src")
+        .join("gpu_macos")
+        .join("bridge.m");
+    let obj_path = out_dir.join("bridge.o");
+    let lib_path = out_dir.join("libw2w_macos_bridge.a");
+
+    println!("cargo:rerun-if-changed=src/gpu_macos/bridge.m");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+
+    let clang_status = Command::new("clang")
+        .args([
+            "-fobjc-arc",
+            "-arch",
+            apple_arch,
+            "-mmacosx-version-min=12.3",
+            "-O2",
+            "-Wall",
+            "-Wno-unguarded-availability-new",
+            "-c",
+        ])
+        .arg(&bridge_src)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .expect("failed to execute clang for macOS bridge.m");
+    assert!(
+        clang_status.success(),
+        "clang failed compiling {} for arch {apple_arch}",
+        bridge_src.display()
+    );
+
+    let ar_status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("failed to execute ar for libw2w_macos_bridge.a");
+    assert!(
+        ar_status.success(),
+        "ar failed creating {}",
+        lib_path.display()
+    );
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=w2w_macos_bridge");
+    println!("cargo:rustc-link-arg=-mmacosx-version-min=12.3");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    for framework in [
+        "Foundation",
+        "CoreGraphics",
+        "CoreMedia",
+        "CoreVideo",
+        "VideoToolbox",
+        "CoreAudio",
+        "AudioToolbox",
+        "CoreFoundation",
+        "ApplicationServices",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use w2w_core::{HighResPacer, RtcSessionEvent, W2wRtcSession};
-use w2w_proto::{ControlMessage, Platform, LOCAL_CAPABILITIES};
+use w2w_proto::{ControlMessage, Platform};
 
 use self::dialer::ProbedDirectConnection;
 use self::protocol::{
@@ -25,6 +25,7 @@ use crate::direct_stream::{DirectPacket, DirectStreamWriter};
 use crate::gaming_transport::CtrlGamingUdpChannel;
 use crate::logger::{log_info, log_warn};
 use crate::platform::detect_local_display_capabilities;
+use crate::session::local_capabilities;
 use crate::session::network::now_unix_ms;
 use crate::session::state::{ControllerPhase, SessionStore};
 
@@ -73,6 +74,7 @@ pub(crate) fn drive_controller_direct_session(
     let peer_ip = probed.target.ip();
     let remote_addr = probed.target.to_string();
     let sas_code = probed.sas_code;
+    let is_encrypted = probed.is_encrypted;
     let writer = probed.writer;
     let mut reader = probed.reader;
     let first_packet = probed.first_packet;
@@ -88,6 +90,7 @@ pub(crate) fn drive_controller_direct_session(
         c.remote_display_info = None;
         c.gaming_mode = shared.gaming.enabled.load(Ordering::Relaxed);
         c.audio_enabled = shared.audio_enabled.load(Ordering::Acquire);
+        c.is_encrypted = is_encrypted;
         c.udp_active = false;
         c.bitrate_kbps = 0.0;
         c.loss_permille = 0;
@@ -250,7 +253,7 @@ pub(crate) fn drive_controller_direct_session(
                     let (_w, _h, local_hz) = detect_local_display_capabilities();
                     let _ = writer.send_control(&ControlMessage::GamingModeConfig {
                         enabled,
-                        target_fps: local_hz.clamp(60, 240),
+                        target_fps: local_hz.clamp(60, 360),
                         target_bitrate_kbps: if enabled { 30_000 } else { 4_500 },
                         preferred_codec: local_preferred_gaming_codec(),
                     });
@@ -270,14 +273,39 @@ pub(crate) fn drive_controller_direct_session(
             if let Ok(guard_udp) = udp_channel_holder.lock() {
                 if let Some(ch) = guard_udp.as_ref() {
                     let tel = ch.telemetry();
-                    let mut c = shared.controller.lock().unwrap();
-                    c.loss_permille = tel.loss_permille;
-                    if tel.bitrate_kbps > 0.0 {
-                        c.bitrate_kbps = tel.bitrate_kbps;
+                    let rtt_ms = {
+                        let mut c = shared.controller.lock().unwrap();
+                        c.loss_permille = tel.loss_permille;
+                        if tel.bitrate_kbps > 0.0 {
+                            c.bitrate_kbps = tel.bitrate_kbps;
+                        }
+                        if let Some(ms) = tel.rtt_ms {
+                            c.rtt_ms = Some(ms);
+                        }
+                        c.rtt_ms.unwrap_or(0)
+                    };
+                    #[cfg(target_os = "windows")]
+                    if shared.gaming.d3d11_viewer_active.load(Ordering::Acquire) {
+                        if let Ok(vguard) = shared.gaming.d3d11_viewer.read() {
+                            if let Some(viewer) = vguard.as_ref() {
+                                let kbps = if tel.bitrate_kbps > 0.0 {
+                                    tel.bitrate_kbps as u32
+                                } else {
+                                    tel.host_enc_bitrate_kbps
+                                };
+                                viewer.update_link_telemetry(
+                                    tel.host_capture_us,
+                                    tel.host_encode_us,
+                                    tel.host_queue_us,
+                                    rtt_ms,
+                                    kbps,
+                                    tel.loss_permille,
+                                );
+                            }
+                        }
                     }
-                    if let Some(ms) = tel.rtt_ms {
-                        c.rtt_ms = Some(ms);
-                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = rtt_ms;
                 }
             }
             if last_ping.elapsed() >= CONTROLLER_PING_INTERVAL {
@@ -349,6 +377,7 @@ pub(crate) fn drive_controller_webrtc_session(
         c.sas_code = sas_code.clone();
         c.remote_display_info = None;
         c.audio_enabled = shared.audio_enabled.load(Ordering::Acquire);
+        c.is_encrypted = true;
         c.status_text = format!(
             "Connected to {remote_name} — verify SAS {sas_code} on host and wait for Accept"
         );
@@ -393,7 +422,7 @@ pub(crate) fn drive_controller_webrtc_session(
                     controller_name: local_name.clone(),
                     controller_platform: local_platform,
                     sas_code: sas_code.clone(),
-                    caps: LOCAL_CAPABILITIES,
+                    caps: local_capabilities(),
                 };
                 if let Err(e) = rtc.send_control(&req) {
                     set_controller_failure(&shared, remote_platform, &remote_addr, &e.to_string());
@@ -437,7 +466,7 @@ pub(crate) fn drive_controller_webrtc_session(
                         let (_w, _h, local_hz) = detect_local_display_capabilities();
                         let _ = rtc.send_control(&ControlMessage::GamingModeConfig {
                             enabled,
-                            target_fps: local_hz.clamp(60, 240),
+                            target_fps: local_hz.clamp(60, 360),
                             target_bitrate_kbps: if enabled { 30_000 } else { 4_500 },
                             preferred_codec: local_preferred_gaming_codec(),
                         });
@@ -459,7 +488,7 @@ pub(crate) fn drive_controller_webrtc_session(
         if let Ok(guard_udp) = udp_channel_holder.lock() {
             if let Some(ch) = guard_udp.as_ref() {
                 let tel = ch.telemetry();
-                if let Ok(mut c) = shared.controller.lock() {
+                let rtt_ms = if let Ok(mut c) = shared.controller.lock() {
                     c.loss_permille = tel.loss_permille;
                     if tel.bitrate_kbps > 0.0 {
                         c.bitrate_kbps = tel.bitrate_kbps;
@@ -467,7 +496,32 @@ pub(crate) fn drive_controller_webrtc_session(
                     if let Some(ms) = tel.rtt_ms {
                         c.rtt_ms = Some(ms);
                     }
+                    c.rtt_ms.unwrap_or(0)
+                } else {
+                    0
+                };
+                #[cfg(target_os = "windows")]
+                if shared.gaming.d3d11_viewer_active.load(Ordering::Acquire) {
+                    if let Ok(vguard) = shared.gaming.d3d11_viewer.read() {
+                        if let Some(viewer) = vguard.as_ref() {
+                            let kbps = if tel.bitrate_kbps > 0.0 {
+                                tel.bitrate_kbps as u32
+                            } else {
+                                tel.host_enc_bitrate_kbps
+                            };
+                            viewer.update_link_telemetry(
+                                tel.host_capture_us,
+                                tel.host_encode_us,
+                                tel.host_queue_us,
+                                rtt_ms,
+                                kbps,
+                                tel.loss_permille,
+                            );
+                        }
+                    }
                 }
+                #[cfg(not(target_os = "windows"))]
+                let _ = rtt_ms;
             }
         }
 

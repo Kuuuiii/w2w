@@ -6,7 +6,7 @@
 use eframe::egui::{self, Color32, FontId, Margin, RichText, Rounding, Stroke, Vec2};
 
 use super::app::{ActiveTab, W2wDesktopApp};
-use super::theme::{looks_like_ip_or_endpoint, mask_ip_or_endpoint, tab_button};
+use super::theme::{badge, looks_like_ip_or_endpoint, mask_ip_or_endpoint, tab_button};
 use crate::i18n::Language;
 use crate::session::{ControllerSnapshot, HostPhase, HostSnapshot, NetworkSnapshot};
 
@@ -37,6 +37,9 @@ impl W2wDesktopApp {
                             .color(Color32::WHITE)
                             .size(14.0),
                     );
+                    if !host.is_encrypted {
+                        badge(ui, s.badge_unencrypted, Color32::from_rgb(217, 119, 6));
+                    }
                     ui.separator();
                     let raw_peer = host
                         .active_peer_name
@@ -253,7 +256,12 @@ impl W2wDesktopApp {
                         ui.label(format!("{}: {}", s.label_device, req.controller_name));
                         ui.label(format!("{}: {}", s.label_platform, req.controller_platform));
                         ui.label(format!("{}: {addr_display}", s.label_address));
-                        ui.label(format!("{}: {}", s.label_channel, req.transport_label));
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}: {}", s.label_channel, req.transport_label));
+                            if !host.is_encrypted {
+                                badge(ui, s.badge_unencrypted, Color32::from_rgb(217, 119, 6));
+                            }
+                        });
                         ui.add_space(10.0);
                         ui.vertical_centered(|ui| {
                             ui.label(

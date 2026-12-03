@@ -398,6 +398,22 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Cross-platform RAII guard registering the current thread for low-jitter Gaming scheduling
+/// (Windows MMCSS `"Games"` via dynamically loaded `avrt.dll`, zero `timeBeginPeriod(1)`;
+/// zero-cost no-op on Linux/macOS).
+pub struct GamingMmcssGuard {
+    #[cfg(target_os = "windows")]
+    _inner: windows::MmcssGuard,
+}
+
+/// Register the current thread under Windows MMCSS `"Games"` scheduling (no-op on non-Windows).
+pub fn enter_gaming_mmcss() -> GamingMmcssGuard {
+    GamingMmcssGuard {
+        #[cfg(target_os = "windows")]
+        _inner: windows::MmcssGuard::enter_games(),
+    }
+}
+
 /// Elevate the current Gaming Mode worker thread priority on Windows:
 /// - `is_input = true`: `THREAD_PRIORITY_HIGHEST` (+2) for sub-millisecond `W2I` input receive.
 /// - `is_input = false`: `THREAD_PRIORITY_ABOVE_NORMAL` (+1) for capture/encode/tx.

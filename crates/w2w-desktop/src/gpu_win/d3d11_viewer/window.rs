@@ -43,6 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::presenter::PresentedViewport;
 use crate::logger::{log_info, log_warn};
+use crate::platform::windows::MouseRelCoalescer;
 
 pub(super) const WM_APP_NEW_FRAME: u32 = WM_APP + 1;
 pub(super) const WM_APP_CLOSE_VIEWER: u32 = WM_APP + 2;
@@ -60,7 +61,7 @@ pub(super) fn format_viewer_window_title(base_title: &str, locked: bool) -> Stri
 }
 
 pub(super) const SHORTCUT_OSD_TEXT: &str =
-    "Ctrl+Alt+Shift+G: Pointer Lock   ·   Ctrl+Alt+Shift+Q: Exit Fullscreen";
+    "Ctrl+Alt+Shift+G: Pointer Lock · Ctrl+Alt+Shift+O: HUD · Ctrl+Alt+Shift+Q: Exit";
 
 /// RAII pointer-lock guard guaranteeing `ClipCursor(NULL)` + `ShowCursor(TRUE)` on drop.
 struct PointerLockGuard {
@@ -151,7 +152,9 @@ pub(super) struct ViewerWindowState {
     shared_viewport: Rc<Cell<PresentedViewport>>,
     pub(super) should_close: bool,
     pub(super) resized: Option<(u32, u32)>,
+    pub(super) hud_visible: bool,
     on_input: Arc<dyn Fn(GamingInputPacket) + Send + Sync>,
+    mouse_coalescer: MouseRelCoalescer,
     start_instant: Instant,
     input_seq: u32,
     buttons_mask: u8,
@@ -177,7 +180,9 @@ impl ViewerWindowState {
             shared_viewport,
             should_close: false,
             resized: None,
+            hud_visible: false,
             on_input,
+            mouse_coalescer: MouseRelCoalescer::new(),
             start_instant: Instant::now(),
             input_seq: 0,
             buttons_mask: 0,
@@ -201,11 +206,24 @@ impl ViewerWindowState {
     }
 
     pub(super) fn release_pointer_lock(&mut self) {
+        if let Some(flushed) = self.mouse_coalescer.flush_now() {
+            (self.on_input)(flushed);
+        }
         let was_locked = self.pointer_lock.is_locked();
         self.abs_drag_buttons = 0;
         self.pointer_lock.set(self.hwnd, false);
         if was_locked {
             self.update_window_title();
+        }
+    }
+
+    pub(super) fn has_pending_mouse_delta(&self) -> bool {
+        self.mouse_coalescer.has_pending()
+    }
+
+    pub(super) fn poll_mouse_coalescer(&mut self) {
+        if let Some(flushed) = self.mouse_coalescer.poll_flush(Instant::now()) {
+            (self.on_input)(flushed);
         }
     }
 
@@ -303,7 +321,10 @@ impl ViewerWindowState {
             wheel_v,
             wheel_h,
         };
-        (self.on_input)(pkt);
+        let emitted = self.mouse_coalescer.push(pkt, Instant::now());
+        for p in emitted.into_iter().flatten() {
+            (self.on_input)(p);
+        }
     }
 
     fn handle_abs_mouse_move(&mut self, cx: f32, cy: f32) {
@@ -434,11 +455,27 @@ impl ViewerWindowState {
 
         // Local hotkeys (never forwarded to remote host):
         // - Ctrl+Alt+Shift+G: toggle Pointer Lock
+        // - Ctrl+Alt+Shift+O: toggle Zero-DWM Embedded Telemetry HUD
         // - Ctrl+Alt+Shift+Q or Alt+F4: close fullscreen D3D11 gaming viewer
         let ctrl_alt_shift = (self.modifiers_mask & 0x07) == 0x07;
         if pressed && ctrl_alt_shift && vkey == b'G' as u16 {
             let next = !self.pointer_lock.is_locked();
             self.set_pointer_lock(next);
+            return;
+        }
+        if pressed && ctrl_alt_shift && vkey == b'O' as u16 {
+            self.hud_visible = !self.hud_visible;
+            log_info(
+                "gpu_win",
+                format!(
+                    "D3D11 Zero-DWM Telemetry HUD {} (Ctrl+Alt+Shift+O)",
+                    if self.hud_visible {
+                        "ENABLED"
+                    } else {
+                        "HIDDEN"
+                    }
+                ),
+            );
             return;
         }
         if pressed
@@ -469,7 +506,11 @@ impl ViewerWindowState {
             active_count: self.active_count,
             active_keys: self.active_keys,
         };
-        (self.on_input)(pkt);
+        // KeyScan acts as an immediate zero-latency flush barrier for any buffered relative mouse delta!
+        let emitted = self.mouse_coalescer.push(pkt, Instant::now());
+        for p in emitted.into_iter().flatten() {
+            (self.on_input)(p);
+        }
     }
 }
 

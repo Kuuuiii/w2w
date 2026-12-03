@@ -51,6 +51,10 @@ impl W2wDesktopApp {
                                 Color32::from_rgb(30, 58, 138),
                             );
                         }
+                        if !ctrl.is_encrypted {
+                            ui.add_space(6.0);
+                            badge(ui, s.badge_unencrypted, Color32::from_rgb(217, 119, 6));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(s.btn_cancel_disconnect).clicked() {
                                 self.engine.disconnect_controller("user_cancelled");
@@ -95,6 +99,15 @@ impl W2wDesktopApp {
                                     lang.transport_option(TransportMode::DirectStream),
                                 );
                             });
+                        ui.add_space(8.0);
+                        let mut legacy_plain = self.engine.allow_legacy_plaintext();
+                        if ui
+                            .checkbox(&mut legacy_plain, s.allow_legacy_plaintext_toggle)
+                            .on_hover_text(s.allow_legacy_plaintext_hint)
+                            .changed()
+                        {
+                            self.engine.set_allow_legacy_plaintext(legacy_plain);
+                        }
                     });
                 });
                 ui.add_space(8.0);

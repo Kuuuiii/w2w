@@ -86,6 +86,9 @@ pub struct HostSnapshot {
     pub audio_active: bool,
     /// Active audio capture backend label (e.g. `"wasapi-loopback"` / `"pulseaudio-parec"`).
     pub audio_backend: String,
+    /// True when the active session transport is end-to-end encrypted (`"WE"` AEAD or DTLS-SRTP).
+    /// False ONLY when an explicit user opt-in legacy plaintext TCP connection is active.
+    pub is_encrypted: bool,
 }
 
 impl Default for HostSnapshot {
@@ -119,6 +122,7 @@ impl Default for HostSnapshot {
             audio_enabled: true,
             audio_active: false,
             audio_backend: String::new(),
+            is_encrypted: true,
         }
     }
 }
@@ -193,6 +197,9 @@ pub struct ControllerSnapshot {
     pub audio_active: bool,
     /// Active audio playback backend label (e.g. `"wasapi-render"` / `"pulseaudio-pacat"`).
     pub audio_backend: String,
+    /// `true` when the active control/media transport is E2E encrypted (`"WE"` AEAD or WebRTC DTLS).
+    /// `false` ONLY when explicit legacy v1.3.2 plaintext TCP opt-in is active (amber UI warning).
+    pub is_encrypted: bool,
 }
 
 impl Default for ControllerSnapshot {
@@ -222,6 +229,7 @@ impl Default for ControllerSnapshot {
             audio_enabled: true,
             audio_active: false,
             audio_backend: String::new(),
+            is_encrypted: true,
         }
     }
 }
@@ -306,6 +314,8 @@ pub(crate) struct SessionStore {
     pub repaint_notifier: RwLock<Option<RepaintNotifier>>,
     pub lan_discovery_paused: Arc<AtomicBool>,
     pub audio_enabled: Arc<AtomicBool>,
+    /// Explicit opt-in for legacy v1.3.2 unencrypted DirectStream TCP (`false` = Fail-Closed default).
+    pub allow_legacy_plaintext: Arc<AtomicBool>,
     pub gaming: GamingFastPath,
     pub shutdown_flag: AtomicBool,
 }
@@ -321,6 +331,7 @@ impl SessionStore {
             repaint_notifier: RwLock::new(None),
             lan_discovery_paused: Arc::new(AtomicBool::new(false)),
             audio_enabled: Arc::new(AtomicBool::new(true)),
+            allow_legacy_plaintext: Arc::new(AtomicBool::new(false)),
             gaming: GamingFastPath::new(),
             shutdown_flag: AtomicBool::new(false),
         }

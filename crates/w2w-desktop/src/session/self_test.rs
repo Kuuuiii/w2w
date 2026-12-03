@@ -5,10 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use w2w_core::{DirectSignalClient, HostConsentGuard, RtcSessionEvent, W2wRtcSession};
-use w2w_proto::{
-    compute_sas_code, ControlMessage, MediaFrame, Platform, VideoCodec, LOCAL_CAPABILITIES,
-};
+use w2w_proto::{compute_sas_code, ControlMessage, MediaFrame, Platform, VideoCodec};
 
+use super::local_capabilities;
 use super::network::{now_unix_ms, random_hex};
 use crate::codec::{create_preferred_encoder, is_h264_compiled, AutoVideoDecoder, VideoDecoder};
 use crate::direct_stream::{AcceptedHostPeer, DualProtocolHostListener};
@@ -164,7 +163,7 @@ pub fn run_headless_self_test() -> Result<SelfTestReport, String> {
             controller_name: "SelfTest-Controller".into(),
             controller_platform: Platform::current(),
             sas_code: sas_code.clone(),
-            caps: LOCAL_CAPABILITIES,
+            caps: local_capabilities(),
         })
         .map_err(|e| e.to_string())?;
 

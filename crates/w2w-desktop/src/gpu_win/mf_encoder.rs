@@ -15,6 +15,7 @@ const LIVE_BITRATE_MIN_DELTA_BPS: u32 = 500_000;
 /// GPU driver lock contention from 50 Hz UDP congestion feedback.
 const LIVE_BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
+use super::capabilities::CODECAPI_AV_ENC_VIDEO_GRADUAL_INTRA_REFRESH;
 use super::mf_pipeline::{
     unlock_mft_if_async, MfPipelineInit, MfStreamPipeline, StreamChangeAction,
 };
@@ -78,7 +79,7 @@ impl MfHwEncoder {
             codec: cfg.codec,
             width: (cfg.width.max(64)) & !1,
             height: (cfg.height.max(64)) & !1,
-            fps: cfg.fps.clamp(15, 240),
+            fps: cfg.fps.clamp(15, 360),
             bitrate_bps: cfg.bitrate_bps.clamp(1_000_000, 120_000_000),
         };
 
@@ -247,6 +248,32 @@ impl MfHwEncoder {
 
     pub fn current_bitrate_bps(&self) -> u32 {
         self.bitrate_bps
+    }
+
+    /// Optional Gradual Decoding Refresh (GDR / Intra-Refresh) configuration hook via `ICodecAPI`.
+    /// Call ONLY when `probe_hw_video_capabilities().supports_gdr_enc` and peer `CAP_INTRA_REFRESH`
+    /// are both true. Returns `true` if the driver accepted the setting.
+    pub fn configure_gdr(&mut self, wave_frames: u32) -> bool {
+        let Some(api) = &self.codec_api else {
+            return false;
+        };
+        let period = wave_frames.clamp(0, 120);
+        let ok = api
+            .set_value(
+                &CODECAPI_AV_ENC_VIDEO_GRADUAL_INTRA_REFRESH,
+                PropVariant::from_u32(period),
+            )
+            .is_ok();
+        if ok && period > 0 {
+            log_info(
+                "gpu_win",
+                format!(
+                    "MfHwEncoder '{}' enabled Gradual Intra-Refresh (wave={period} frames)",
+                    self.mft_name
+                ),
+            );
+        }
+        ok
     }
 
     /// Update encoder target bitrate in-place via `ICodecAPI` WITHOUT restarting the MFT.

@@ -14,9 +14,10 @@ use w2w_core::{
     derive_gaming_keys, diagnose_connection, probe_udp_peer, GamingKeypair, GamingUdpSocket,
 };
 use w2w_proto::{
-    AudioCodec, AudioFrame, ControlMessage, ImaAdpcmDecoder, MediaFrame, MediaFrameHeader, NatType,
-    NetworkProfile, Platform, VideoCodec, CAP_AUDIO, CAP_KEYFRAME_REQUEST, CAP_UDP_MEDIA,
-    DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_SAMPLE_RATE, FRAME_FLAG_KEYFRAME, LOCAL_CAPABILITIES,
+    AudioCodec, AudioFrame, AudioPlc, ControlMessage, ImaAdpcmDecoder, MediaFrame,
+    MediaFrameHeader, NatType, NetworkProfile, Platform, VideoCodec, CAP_AUDIO,
+    CAP_KEYFRAME_REQUEST, CAP_UDP_MEDIA, DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_SAMPLE_RATE,
+    FRAME_FLAG_KEYFRAME,
 };
 
 use crate::audio::{create_native_audio_player, AudioPlaybackBackend, NullAudioPlayer};
@@ -24,13 +25,16 @@ use crate::codec::{is_encoded_keyframe, AutoVideoDecoder, VideoDecoder};
 use crate::gaming_transport::CtrlGamingUdpChannel;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::platform::detect_local_display_capabilities;
-use crate::session::codec_display_name;
 use crate::session::host::gaming::local_display_capabilities_msg;
 use crate::session::network::now_unix_ms;
 use crate::session::state::{ControllerPhase, DecodedRemoteFrame, RemoteDisplayInfo, SessionStore};
+use crate::session::{codec_display_name, local_capabilities};
 
-/// Maximum buffered incoming audio frames before dropping stale audio (6 * 10ms = 60ms ceiling).
-const CTRL_AUDIO_QUEUE_CAPACITY: usize = 6;
+/// Maximum buffered incoming audio frames before dropping stale audio (8 * 5ms = 40ms / 8 * 10ms = 80ms).
+const CTRL_AUDIO_QUEUE_CAPACITY: usize = 8;
+
+/// Rate limit for decode/playback error logs in `w2w-ctrl-audio-rx`.
+const AUDIO_ERR_LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bounded FIFO video decode queue capacity decoupling RX threads from CPU/MF decoding.
 const CTRL_VIDEO_DECODE_QUEUE_CAPACITY: usize = 6;
@@ -49,17 +53,29 @@ pub(crate) trait ControllerControlSink {
     fn send_control(&mut self, msg: &ControlMessage) -> Result<(), String>;
 }
 
+/// Upmix mono PCM (`[s0, s1, ...]`) to interleaved stereo (`[s0, s0, s1, s1, ...]`) so
+/// 48 kHz stereo output backends (e.g. WASAPI) never play mono streams at 2x speed.
+pub(crate) fn upmix_mono_to_stereo(mono: &[i16], stereo_out: &mut Vec<i16>) {
+    stereo_out.clear();
+    stereo_out.reserve(mono.len().saturating_mul(2));
+    for &sample in mono {
+        stereo_out.push(sample);
+        stereo_out.push(sample);
+    }
+}
+
 /// Cloneable, non-blocking handle for feeding decoded/received [`AudioFrame`]s (from either
 /// `"WA"` DirectStream TCP or `W2U 0x07` Gaming UDP) into the single `w2w-ctrl-audio-rx` thread.
 #[derive(Clone)]
 pub(crate) struct ControllerAudioTx {
     tx: SyncSender<AudioFrame>,
     audio_enabled: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl ControllerAudioTx {
     pub fn push(&self, frame: AudioFrame) {
-        if !self.audio_enabled.load(Ordering::Acquire) {
+        if self.stop_flag.load(Ordering::Acquire) || !self.audio_enabled.load(Ordering::Acquire) {
             return;
         }
         match self.tx.try_send(frame) {
@@ -71,7 +87,8 @@ impl ControllerAudioTx {
 /// Dedicated Controller real-time audio decode + playback thread (`w2w-ctrl-audio-rx`).
 pub(crate) struct ControllerAudioSink {
     tx: Option<SyncSender<AudioFrame>>,
-    audio_enabled: Arc<AtomicBool>,
+    /// Session-private shutdown flag. NEVER mutate `shared.audio_enabled` on disconnect!
+    stop_flag: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -79,13 +96,16 @@ impl ControllerAudioSink {
     pub fn start(shared: Arc<SessionStore>) -> (Self, ControllerAudioTx) {
         let (tx, rx) = mpsc::sync_channel::<AudioFrame>(CTRL_AUDIO_QUEUE_CAPACITY);
         let audio_enabled = Arc::clone(&shared.audio_enabled);
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let tx_handle = ControllerAudioTx {
             tx: tx.clone(),
             audio_enabled: Arc::clone(&audio_enabled),
+            stop_flag: Arc::clone(&stop_flag),
         };
 
         let t_shared = Arc::clone(&shared);
         let t_enabled = Arc::clone(&audio_enabled);
+        let t_stop = Arc::clone(&stop_flag);
 
         let thread = thread::Builder::new()
             .name("w2w-ctrl-audio-rx".into())
@@ -114,17 +134,30 @@ impl ControllerAudioSink {
                 );
 
                 let adpcm_dec = ImaAdpcmDecoder::new();
+                let mut plc = AudioPlc::new();
+                let mut last_audio_seq: Option<u32> = None;
                 let mut pcm_buf: Vec<i16> = Vec::with_capacity(2048);
+                let mut stereo_buf: Vec<i16> = Vec::with_capacity(2048);
+                let mut plc_buf: Vec<i16> = Vec::with_capacity(960);
                 let mut marked_active = false;
+                let mut logged_first_frame = false;
+                let mut last_decode_err_log: Option<Instant> = None;
+                let mut last_play_err_log: Option<Instant> = None;
 
                 while let Ok(frame) = rx.recv() {
-                    if t_shared.shutdown_flag.load(Ordering::Relaxed) {
+                    if t_stop.load(Ordering::Acquire)
+                        || t_shared.shutdown_flag.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     let muted = !t_enabled.load(Ordering::Acquire);
                     if muted != last_muted {
                         player.set_muted(muted);
                         last_muted = muted;
+                        if muted {
+                            plc.reset();
+                            last_audio_seq = None;
+                        }
                         if let Ok(mut c) = t_shared.controller.lock() {
                             c.audio_active = !muted && marked_active;
                         }
@@ -140,7 +173,7 @@ impl ControllerAudioSink {
                         continue;
                     }
 
-                    let decoded_ok = match frame.header.codec {
+                    let decode_res: Result<(), String> = match frame.header.codec {
                         AudioCodec::Adpcm => {
                             if pcm_buf.len() < total_samples {
                                 pcm_buf.resize(total_samples, 0);
@@ -152,7 +185,8 @@ impl ControllerAudioSink {
                                     &frame.payload,
                                     &mut pcm_buf[..total_samples],
                                 )
-                                .is_ok()
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
                         }
                         AudioCodec::Pcm16 => {
                             let needed_bytes = total_samples * 2;
@@ -161,24 +195,103 @@ impl ControllerAudioSink {
                                 for chunk in frame.payload[..needed_bytes].as_chunks::<2>().0 {
                                     pcm_buf.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                                 }
-                                true
+                                Ok(())
                             } else {
-                                false
+                                Err(format!(
+                                    "PCM16 payload truncated: need {needed_bytes}B, got {}B",
+                                    frame.payload.len()
+                                ))
                             }
                         }
-                        AudioCodec::Opus => false,
+                        AudioCodec::Opus => Err("Opus codec is unsupported in v1.4".into()),
                     };
 
-                    if decoded_ok {
-                        if !marked_active {
-                            marked_active = true;
-                            if let Ok(mut c) = t_shared.controller.lock() {
-                                c.audio_active = true;
+                    match decode_res {
+                        Ok(()) => {
+                            if !logged_first_frame {
+                                logged_first_frame = true;
+                                log_info(
+                                    "audio",
+                                    format!(
+                                        "First decoded audio frame: seq={} codec={:?} rate={}Hz ch={} samples_per_ch={} backend='{}'",
+                                        frame.header.seq,
+                                        frame.header.codec,
+                                        frame.header.sample_rate_hz,
+                                        channels,
+                                        samples_per_ch,
+                                        backend_name
+                                    ),
+                                );
                             }
-                            t_shared.request_ui_repaint();
+                            if !marked_active {
+                                marked_active = true;
+                                if let Ok(mut c) = t_shared.controller.lock() {
+                                    c.audio_active = true;
+                                }
+                                t_shared.request_ui_repaint();
+                            }
+
+                            // Upmix mono -> stereo so 48 kHz stereo playback backends (e.g. WASAPI)
+                            // never render mono at 2x speed.
+                            let play_slice: &[i16] = if channels == 1 {
+                                upmix_mono_to_stereo(&pcm_buf[..total_samples], &mut stereo_buf);
+                                &stereo_buf
+                            } else {
+                                &pcm_buf[..total_samples]
+                            };
+
+                            // Seamless Packet Loss Concealment (PLC) for 1..=3 missing packets.
+                            if let Some(prev_seq) = last_audio_seq {
+                                let seq_delta = frame.header.seq.wrapping_sub(prev_seq);
+                                if (2..=4).contains(&seq_delta) {
+                                    let missing = (seq_delta - 1) as usize;
+                                    let plc_len = play_slice.len().min(w2w_proto::AUDIO_PLC_MAX_SAMPLES);
+                                    if plc_len > 0 {
+                                        if plc_buf.len() != plc_len {
+                                            plc_buf.resize(plc_len, 0);
+                                        }
+                                        for _ in 0..missing {
+                                            plc.conceal_into(&mut plc_buf[..plc_len]);
+                                            let _ = player.play_pcm(&plc_buf[..plc_len]);
+                                        }
+                                    }
+                                } else if seq_delta > 4 {
+                                    plc.reset();
+                                }
+                            }
+                            last_audio_seq = Some(frame.header.seq);
+                            plc.record_good_frame(play_slice);
+
+                            if let Err(err) = player.play_pcm(play_slice) {
+                                let should_log = last_play_err_log
+                                    .is_none_or(|t| t.elapsed() >= AUDIO_ERR_LOG_INTERVAL);
+                                if should_log {
+                                    last_play_err_log = Some(Instant::now());
+                                    log_warn(
+                                        "audio",
+                                        format!(
+                                            "Controller audio playback error (backend='{backend_name}'): {err}"
+                                        ),
+                                    );
+                                }
+                            }
                         }
-                        if let Err(err) = player.play_pcm(&pcm_buf[..total_samples]) {
-                            log_warn("audio", format!("Controller audio playback error: {err}"));
+                        Err(err) => {
+                            let should_log = last_decode_err_log
+                                .is_none_or(|t| t.elapsed() >= AUDIO_ERR_LOG_INTERVAL);
+                            if should_log {
+                                last_decode_err_log = Some(Instant::now());
+                                log_warn(
+                                    "audio",
+                                    format!(
+                                        "Controller audio decode error (seq={}, codec={:?}, ch={}, samples={}): {err}",
+                                        frame.header.seq,
+                                        frame.header.codec,
+                                        channels,
+                                        samples_per_ch
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -193,7 +306,7 @@ impl ControllerAudioSink {
         (
             Self {
                 tx: Some(tx),
-                audio_enabled,
+                stop_flag,
                 thread,
             },
             tx_handle,
@@ -201,7 +314,7 @@ impl ControllerAudioSink {
     }
 
     pub fn shutdown(&mut self) {
-        self.audio_enabled.store(false, Ordering::Release);
+        self.stop_flag.store(true, Ordering::Release);
         // Drop our held sender clone; once all ControllerAudioTx clones drop, recv() returns Err.
         let _ = self.tx.take();
         if let Some(h) = self.thread.take() {
@@ -212,6 +325,7 @@ impl ControllerAudioSink {
 
 impl Drop for ControllerAudioSink {
     fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
         let _ = self.tx.take();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
@@ -220,6 +334,10 @@ impl Drop for ControllerAudioSink {
 }
 
 /// Build an `AudioConfig` control message reflecting the Controller's current audio preference.
+///
+/// Sets `frame_duration_ms: 10` (for full v1.3.2 Android compatibility) AND
+/// `frame_duration_us: Some(5_000)` when enabled so v1.4.0 Hosts switch to ultra-low-latency 5 ms
+/// (`240 samples/ch = 247 B` ADPCM) packets.
 pub(crate) fn build_audio_config_msg(enabled: bool) -> ControlMessage {
     ControlMessage::AudioConfig {
         enabled,
@@ -227,6 +345,7 @@ pub(crate) fn build_audio_config_msg(enabled: bool) -> ControlMessage {
         channels: DEFAULT_AUDIO_CHANNELS,
         codec: AudioCodec::Adpcm,
         frame_duration_ms: 10,
+        frame_duration_us: if enabled { Some(5_000) } else { None },
     }
 }
 
@@ -617,7 +736,7 @@ pub(crate) fn prepare_ctrl_gaming_offer(
         udp_port,
         pubkey_sec1_b64: keypair.public_key_sec1_b64(),
         preferred_codec: local_preferred_gaming_codec(),
-        target_fps: local_hz.clamp(60, 240),
+        target_fps: local_hz.clamp(60, 360),
         target_bitrate_kbps: 30_000,
         gaming_mode: shared.gaming.enabled.load(Ordering::Relaxed),
     };
@@ -811,7 +930,7 @@ impl ControllerSessionCore {
                 caps,
             } => {
                 if accepted {
-                    let effective_caps = LOCAL_CAPABILITIES & caps;
+                    let effective_caps = local_capabilities() & caps;
                     log_info(
                         "connect",
                         format!(
@@ -1031,5 +1150,86 @@ mod tests {
             VideoQueuePush::Enqueued
         );
         assert_eq!(q.queue.pop_front().unwrap().payload, vec![11]);
+    }
+
+    #[test]
+    fn controller_audio_sink_shutdown_preserves_shared_audio_enabled() {
+        use crate::session::state::NetworkSnapshot;
+        let profile = NetworkProfile {
+            platform: Platform::current(),
+            has_lan_ipv4: true,
+            has_global_ipv6: false,
+            overlay_ips: Vec::new(),
+            nat_type: NatType::Unknown,
+            is_cellular: false,
+            public_endpoints: Vec::new(),
+        };
+        let preflight = w2w_core::diagnose_single_endpoint(&profile);
+        let shared = Arc::new(SessionStore::new(NetworkSnapshot {
+            device_id: "test-dev".into(),
+            device_name: "test".into(),
+            platform: Platform::current(),
+            interfaces: Vec::new(),
+            profile,
+            preflight_diagnostic: preflight,
+            peers: Vec::new(),
+            stun_probing: false,
+        }));
+        assert!(shared.audio_enabled.load(Ordering::Acquire));
+
+        let (mut sink, tx) = ControllerAudioSink::start(Arc::clone(&shared));
+        drop(tx);
+        sink.shutdown();
+
+        // Regression test for Bug A: disconnecting a Controller session MUST NOT
+        // permanently mute future sessions!
+        assert!(
+            shared.audio_enabled.load(Ordering::Acquire),
+            "ControllerAudioSink::shutdown must NOT clear shared.audio_enabled"
+        );
+    }
+
+    #[test]
+    fn mono_to_stereo_upmix_duplicates_each_sample() {
+        let mono = [100i16, -200, 32767, -32768];
+        let mut stereo = Vec::new();
+        upmix_mono_to_stereo(&mono, &mut stereo);
+        assert_eq!(
+            stereo,
+            vec![100, 100, -200, -200, 32767, 32767, -32768, -32768]
+        );
+    }
+
+    #[test]
+    fn build_audio_config_advertises_5ms_and_keeps_v13_compat() {
+        let on = build_audio_config_msg(true);
+        assert!(on.validate().is_ok());
+        match on {
+            ControlMessage::AudioConfig {
+                enabled,
+                frame_duration_ms,
+                frame_duration_us,
+                ..
+            } => {
+                assert!(enabled);
+                assert_eq!(frame_duration_ms, 10);
+                assert_eq!(frame_duration_us, Some(5_000));
+            }
+            other => panic!("expected AudioConfig, got {other:?}"),
+        }
+
+        let off = build_audio_config_msg(false);
+        assert!(off.validate().is_ok());
+        match off {
+            ControlMessage::AudioConfig {
+                enabled,
+                frame_duration_us,
+                ..
+            } => {
+                assert!(!enabled);
+                assert_eq!(frame_duration_us, None);
+            }
+            other => panic!("expected AudioConfig, got {other:?}"),
+        }
     }
 }

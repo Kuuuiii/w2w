@@ -252,6 +252,7 @@ def check_macos_plist(repo_root: Path) -> list[str]:
         "CFBundleIdentifier",
         "CFBundleShortVersionString",
         "NSScreenCaptureUsageDescription",
+        "NSAudioCaptureUsageDescription",
         "NSLocalNetworkUsageDescription",
         "NSAccessibilityUsageDescription",
     ]

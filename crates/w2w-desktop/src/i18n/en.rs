@@ -27,6 +27,11 @@ pub static EN: Strings = Strings {
     audio_muted: "Muted",
     audio_badge: "Audio",
 
+    // Transport Encryption & Legacy Interop
+    allow_legacy_plaintext_toggle: "Allow legacy unencrypted TCP (v1.3.2)",
+    allow_legacy_plaintext_hint: "Default is Fail-Closed WE AES-128-GCM encryption. Only enable for legacy v1.3.2 interop on a trusted LAN or Overlay VPN.",
+    badge_unencrypted: "⚠ UNENCRYPTED",
+
     // Active Sharing Banner
     banner_sharing_active: "● SCREEN SHARING ACTIVE",
     remote_controller_fallback: "Remote Controller",

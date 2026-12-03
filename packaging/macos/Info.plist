@@ -25,9 +25,9 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>1.4.0</string>
   <key>CFBundleVersion</key>
-  <string>1.0.0</string>
+  <string>1.4.0</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>
@@ -40,6 +40,8 @@
   <string>Copyright (c) 2026 w2w Contributors. Licensed under GNU AGPL-3.0.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>w2w requires Screen Recording permission only when you explicitly start hosting a remote session and physically confirm the incoming SAS verification code. No background or unattended screen capture is ever performed.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>w2w captures system audio via ScreenCaptureKit only when you explicitly start hosting a remote session with audio sharing enabled and physically confirm the incoming SAS verification code.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>w2w uses the local network (UDP 47820) to automatically discover your other w2w devices on the same LAN and establish direct peer-to-peer connections without any cloud server.</string>
   <key>NSAccessibilityUsageDescription</key>

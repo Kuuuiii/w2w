@@ -7,10 +7,15 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use w2w_proto::{DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_SAMPLE_RATE};
 
-use super::{AudioCaptureBackend, AudioError, AudioPlaybackBackend, AUDIO_10MS_STEREO_SAMPLES};
+use super::{
+    AudioCaptureBackend, AudioError, AudioPlaybackBackend, AUDIO_10MS_STEREO_SAMPLES,
+    AUDIO_5MS_STEREO_SAMPLES,
+};
+use crate::logger::{log_info, log_warn};
 use crate::win_com::loaders::load_ole32;
 use crate::win_com::unknown::{CoInitGuard, Guid, HResult, Unknown, CLSCTX_ALL, S_OK};
 
@@ -55,14 +60,28 @@ const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
 const WAVE_FORMAT_PCM: u16 = 1;
 
-/// Buffer duration: 20 ms for capture (in 100-ns ReferenceTime units).
-const CAPTURE_BUFFER_HNS: i64 = 200_000;
-/// Buffer duration: 40 ms for playback (in 100-ns ReferenceTime units).
-const PLAYBACK_BUFFER_HNS: i64 = 400_000;
-/// Maximum tolerated playback backlog (35 ms @ 48 kHz = 1680 stereo frames) before dropping frames.
-const MAX_PLAYBACK_PADDING_FRAMES: u32 = 1680;
-/// Maximum queued capture samples (40 ms stereo = 3840 i16 samples) to avoid latency buildup.
-const MAX_CAPTURE_QUEUE_SAMPLES: usize = AUDIO_10MS_STEREO_SAMPLES * 4;
+/// WASAPI error codes indicating the audio render endpoint was invalidated (e.g. headphones
+/// plugged/unplugged, default output switched) or the Windows Audio service restarted.
+const AUDCLNT_E_DEVICE_INVALIDATED: u32 = 0x8889_0004;
+const AUDCLNT_E_SERVICE_NOT_RUNNING: u32 = 0x8889_0010;
+
+/// Minimum interval between automatic WASAPI render device re-initialization attempts.
+const WASAPI_REINIT_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Buffer duration: 10 ms for low-latency 5ms/10ms capture (in 100-ns ReferenceTime units).
+const CAPTURE_BUFFER_HNS: i64 = 100_000;
+/// Buffer duration: 25 ms for low-latency 5ms/10ms playback (in 100-ns ReferenceTime units).
+const PLAYBACK_BUFFER_HNS: i64 = 250_000;
+/// Maximum tolerated playback backlog (25 ms @ 48 kHz = 1200 stereo frames) before dropping frames.
+const MAX_PLAYBACK_PADDING_FRAMES: u32 = 1200;
+/// Maximum queued capture samples (30 ms stereo = 2880 i16 samples) to avoid latency buildup.
+const MAX_CAPTURE_QUEUE_SAMPLES: usize = AUDIO_5MS_STEREO_SAMPLES * 6;
+
+#[inline]
+fn is_wasapi_device_lost(hr: HResult) -> bool {
+    let code = hr as u32;
+    code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+}
 
 /// Windows `WAVEFORMATEX` (`#include <pshpack1.h>` -> exact 18-byte packed C ABI layout).
 #[repr(C, packed)]
@@ -229,7 +248,7 @@ fn audio_client_get_buffer_size(client: &Unknown) -> Result<u32, AudioError> {
     Ok(frames)
 }
 
-fn audio_client_get_current_padding(client: &Unknown) -> Result<u32, AudioError> {
+fn audio_client_get_current_padding_hr(client: &Unknown) -> Result<u32, HResult> {
     let mut padding: u32 = 0;
     // SAFETY: `IAudioClient::GetCurrentPadding` is at vtable slot 6.
     let hr = unsafe {
@@ -240,10 +259,7 @@ fn audio_client_get_current_padding(client: &Unknown) -> Result<u32, AudioError>
         f(client.as_ptr(), &mut padding)
     };
     if hr < S_OK {
-        return Err(AudioError::IoFailed(format!(
-            "IAudioClient::GetCurrentPadding failed: 0x{:08X}",
-            hr as u32
-        )));
+        return Err(hr);
     }
     Ok(padding)
 }
@@ -424,23 +440,40 @@ impl Drop for WasapiLoopbackCapturer {
     }
 }
 
-impl AudioCaptureBackend for WasapiLoopbackCapturer {
-    fn capture_10ms_pcm(&mut self, out_pcm: &mut [i16]) -> Result<bool, AudioError> {
-        if out_pcm.len() < AUDIO_10MS_STEREO_SAMPLES {
+impl WasapiLoopbackCapturer {
+    fn capture_n_samples(
+        &mut self,
+        out_pcm: &mut [i16],
+        needed: usize,
+    ) -> Result<bool, AudioError> {
+        if out_pcm.len() < needed {
             return Err(AudioError::IoFailed(format!(
-                "output PCM buffer too small: {} < {}",
-                out_pcm.len(),
-                AUDIO_10MS_STEREO_SAMPLES
+                "output PCM buffer too small: {} < {needed}",
+                out_pcm.len()
             )));
         }
         self.drain_wasapi_packets()?;
-        if self.queue.len() < AUDIO_10MS_STEREO_SAMPLES {
+        if self.queue.len() < needed {
             return Ok(false);
         }
-        for slot in out_pcm.iter_mut().take(AUDIO_10MS_STEREO_SAMPLES) {
+        for slot in out_pcm.iter_mut().take(needed) {
             *slot = self.queue.pop_front().unwrap_or(0);
         }
         Ok(true)
+    }
+}
+
+impl AudioCaptureBackend for WasapiLoopbackCapturer {
+    fn capture_10ms_pcm(&mut self, out_pcm: &mut [i16]) -> Result<bool, AudioError> {
+        self.capture_n_samples(out_pcm, AUDIO_10MS_STEREO_SAMPLES)
+    }
+
+    fn capture_5ms_pcm(&mut self, out_pcm: &mut [i16]) -> Result<bool, AudioError> {
+        self.capture_n_samples(out_pcm, AUDIO_5MS_STEREO_SAMPLES)
+    }
+
+    fn supports_5ms(&self) -> bool {
+        true
     }
 
     fn sample_rate(&self) -> u16 {
@@ -463,12 +496,12 @@ pub struct WasapiAudioPlayer {
     audio_client: Unknown,
     buffer_frames: u32,
     muted: bool,
+    last_reinit_attempt: Option<Instant>,
     _co: CoInitGuard,
 }
 
 impl WasapiAudioPlayer {
-    pub fn new() -> Result<Self, AudioError> {
-        let co = CoInitGuard::init_multithreaded().map_err(AudioError::InitFailed)?;
+    fn open_render_stream() -> Result<(Unknown, Unknown, u32), AudioError> {
         let audio_client = activate_default_render_audio_client()?;
         let wfx = pcm_48k_stereo_wfx();
         let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -476,33 +509,70 @@ impl WasapiAudioPlayer {
         let buffer_frames = audio_client_get_buffer_size(&audio_client)?;
         let render_client = audio_client_get_service(&audio_client, &IID_IAUDIO_RENDER_CLIENT)?;
         audio_client_start(&audio_client)?;
+        Ok((render_client, audio_client, buffer_frames))
+    }
+
+    pub fn new() -> Result<Self, AudioError> {
+        let co = CoInitGuard::init_multithreaded().map_err(AudioError::InitFailed)?;
+        let (render_client, audio_client, buffer_frames) = Self::open_render_stream()?;
 
         Ok(Self {
             render_client,
             audio_client,
             buffer_frames,
             muted: false,
+            last_reinit_attempt: None,
             _co: co,
         })
     }
-}
 
-impl Drop for WasapiAudioPlayer {
-    fn drop(&mut self) {
+    /// Re-bind WASAPI to the current default render endpoint after `AUDCLNT_E_DEVICE_INVALIDATED`
+    /// or `AUDCLNT_E_SERVICE_NOT_RUNNING` (rate-limited to avoid tight retry loops).
+    fn try_reinitialize(&mut self) -> Result<bool, AudioError> {
+        let now = Instant::now();
+        if let Some(last) = self.last_reinit_attempt {
+            if now.duration_since(last) < WASAPI_REINIT_COOLDOWN {
+                return Ok(false);
+            }
+        }
+        self.last_reinit_attempt = Some(now);
         audio_client_stop(&self.audio_client);
-    }
-}
 
-impl AudioPlaybackBackend for WasapiAudioPlayer {
-    fn play_pcm(&mut self, pcm: &[i16]) -> Result<(), AudioError> {
+        match Self::open_render_stream() {
+            Ok((render_client, audio_client, buffer_frames)) => {
+                self.render_client = render_client;
+                self.audio_client = audio_client;
+                self.buffer_frames = buffer_frames;
+                log_info(
+                    "audio",
+                    format!(
+                        "WASAPI audio player recovered on new default render endpoint (buffer_frames={buffer_frames})"
+                    ),
+                );
+                Ok(true)
+            }
+            Err(err) => {
+                log_warn(
+                    "audio",
+                    format!("WASAPI audio player re-init after device change failed: {err}"),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Attempt to write `pcm` to the current WASAPI render client, returning raw HRESULT on failure
+    /// so `play_pcm` can detect `AUDCLNT_E_DEVICE_INVALIDATED` / `AUDCLNT_E_SERVICE_NOT_RUNNING`.
+    fn write_pcm_once(&mut self, pcm: &[i16]) -> Result<(), (&'static str, HResult)> {
         let ch = usize::from(DEFAULT_AUDIO_CHANNELS);
         let req_frames = (pcm.len() / ch) as u32;
         if req_frames == 0 {
             return Ok(());
         }
 
-        let padding = audio_client_get_current_padding(&self.audio_client)?;
-        // Drop excess backlog if latency exceeds 35ms to keep A/V tightly synchronized.
+        let padding = audio_client_get_current_padding_hr(&self.audio_client)
+            .map_err(|hr| ("IAudioClient::GetCurrentPadding", hr))?;
+        // Drop excess backlog if latency exceeds 25ms to keep A/V tightly synchronized.
         if padding > MAX_PLAYBACK_PADDING_FRAMES {
             return Ok(());
         }
@@ -523,10 +593,7 @@ impl AudioPlaybackBackend for WasapiAudioPlayer {
             f(self.render_client.as_ptr(), frames_to_write, &mut dst_ptr)
         };
         if hr_get < S_OK || dst_ptr.is_null() {
-            return Err(AudioError::IoFailed(format!(
-                "IAudioRenderClient::GetBuffer failed: 0x{:08X}",
-                hr_get as u32
-            )));
+            return Err(("IAudioRenderClient::GetBuffer", hr_get));
         }
 
         let sample_count = (frames_to_write as usize) * ch;
@@ -556,12 +623,40 @@ impl AudioPlaybackBackend for WasapiAudioPlayer {
             f(self.render_client.as_ptr(), frames_to_write, rel_flags)
         };
         if hr_rel < S_OK {
-            return Err(AudioError::IoFailed(format!(
-                "IAudioRenderClient::ReleaseBuffer failed: 0x{:08X}",
-                hr_rel as u32
-            )));
+            return Err(("IAudioRenderClient::ReleaseBuffer", hr_rel));
         }
         Ok(())
+    }
+}
+
+impl Drop for WasapiAudioPlayer {
+    fn drop(&mut self) {
+        audio_client_stop(&self.audio_client);
+    }
+}
+
+impl AudioPlaybackBackend for WasapiAudioPlayer {
+    fn play_pcm(&mut self, pcm: &[i16]) -> Result<(), AudioError> {
+        match self.write_pcm_once(pcm) {
+            Ok(()) => Ok(()),
+            Err((_op, hr)) if is_wasapi_device_lost(hr) => {
+                if self.try_reinitialize()? {
+                    self.write_pcm_once(pcm).map_err(|(op2, hr2)| {
+                        AudioError::IoFailed(format!(
+                            "{op2} failed after WASAPI recovery: 0x{:08X}",
+                            hr2 as u32
+                        ))
+                    })
+                } else {
+                    // Cooldown active: drop this audio packet silently until next retry window.
+                    Ok(())
+                }
+            }
+            Err((op, hr)) => Err(AudioError::IoFailed(format!(
+                "{op} failed: 0x{:08X}",
+                hr as u32
+            ))),
+        }
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -582,6 +677,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wasapi_device_lost_error_detection() {
+        assert!(is_wasapi_device_lost(AUDCLNT_E_DEVICE_INVALIDATED as i32));
+        assert!(is_wasapi_device_lost(AUDCLNT_E_SERVICE_NOT_RUNNING as i32));
+        assert!(!is_wasapi_device_lost(S_OK));
+        assert!(!is_wasapi_device_lost(0x8007_0057u32 as i32));
+    }
+
+    #[test]
     fn wasapi_loopback_capturer_and_player_init_and_process_silence() {
         // Initialize WASAPI loopback capturer (skip gracefully only if headless CI lacks endpoints).
         let mut cap = match WasapiLoopbackCapturer::new() {
@@ -592,13 +695,19 @@ mod tests {
         assert_eq!(cap.sample_rate(), 48_000);
         assert_eq!(cap.channels(), 2);
         assert_eq!(cap.backend_name(), "wasapi-loopback");
+        assert!(cap.supports_5ms());
+
+        let mut pcm_5ms = [0i16; AUDIO_5MS_STEREO_SAMPLES];
+        let _got5 = cap
+            .capture_5ms_pcm(&mut pcm_5ms)
+            .expect("capture_5ms_pcm should not error");
 
         let mut pcm_in = [0i16; AUDIO_10MS_STEREO_SAMPLES];
         let _got = cap
             .capture_10ms_pcm(&mut pcm_in)
             .expect("capture_10ms_pcm should not error");
 
-        // Initialize WASAPI player and submit a silent 10ms frame.
+        // Initialize WASAPI player and submit silent 5ms & 10ms frames.
         let mut player = match WasapiAudioPlayer::new() {
             Ok(p) => p,
             Err(AudioError::Unavailable(_)) => return,
@@ -609,11 +718,14 @@ mod tests {
         player.set_muted(true);
         assert!(player.is_muted());
         player
-            .play_pcm(&[0i16; AUDIO_10MS_STEREO_SAMPLES])
-            .expect("muted play_pcm should succeed");
+            .play_pcm(&[0i16; AUDIO_5MS_STEREO_SAMPLES])
+            .expect("muted 5ms play_pcm should succeed");
         player.set_muted(false);
         player
+            .play_pcm(&[0i16; AUDIO_5MS_STEREO_SAMPLES])
+            .expect("unmuted silent 5ms play_pcm should succeed");
+        player
             .play_pcm(&[0i16; AUDIO_10MS_STEREO_SAMPLES])
-            .expect("unmuted silent play_pcm should succeed");
+            .expect("unmuted silent 10ms play_pcm should succeed");
     }
 }

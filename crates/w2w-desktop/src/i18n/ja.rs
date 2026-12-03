@@ -27,6 +27,11 @@ pub static JA: Strings = Strings {
     audio_muted: "ミュート中",
     audio_badge: "音声",
 
+    // Transport Encryption & Legacy Interop
+    allow_legacy_plaintext_toggle: "旧版非暗号化 TCP を許可 (v1.3.2)",
+    allow_legacy_plaintext_hint: "既定では WE AES-128-GCM 暗号化が必須です。信頼できる LAN / Overlay での v1.3.2 互換時のみ有効にしてください。",
+    badge_unencrypted: "⚠ 非暗号化",
+
     // Active Sharing Banner
     banner_sharing_active: "● 画面共有中",
     remote_controller_fallback: "リモート操作側",

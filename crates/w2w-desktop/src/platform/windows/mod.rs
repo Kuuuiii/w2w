@@ -5,13 +5,17 @@ mod dxgi_capture;
 mod gdi_capture;
 mod input;
 
-use std::mem::size_of;
+use std::ffi::c_void;
+use std::mem::{size_of, transmute};
 use std::path::PathBuf;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
 };
@@ -22,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub use dxgi_capture::DxgiScreenCapturer;
 pub use gdi_capture::FastGdiScreenCapturer;
-pub use input::WinInputInjector;
+pub use input::{MouseRelCoalescer, WinInputInjector};
 
 use crate::logger::{log_info, log_warn};
 use crate::platform::{CaptureOutcome, PlatformError, ScreenCapturer, ScreenFrame};
@@ -146,6 +150,98 @@ impl ScreenCapturer for WinScreenCapturer {
     }
 }
 
+type AvSetMmThreadCharacteristicsWFn = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
+type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+struct AvrtApi {
+    set_characteristics: AvSetMmThreadCharacteristicsWFn,
+    revert_characteristics: AvRevertMmThreadCharacteristicsFn,
+}
+
+fn load_avrt() -> Option<&'static AvrtApi> {
+    static AVRT: OnceLock<Option<AvrtApi>> = OnceLock::new();
+    AVRT.get_or_init(|| {
+        let dll_wide: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+        // SAFETY: Loading OS system DLL `avrt.dll` and resolving documented MMCSS exports.
+        unsafe {
+            let module = LoadLibraryW(dll_wide.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let set_ptr = GetProcAddress(
+                module,
+                c"AvSetMmThreadCharacteristicsW".as_ptr().cast::<u8>(),
+            );
+            let rev_ptr = GetProcAddress(
+                module,
+                c"AvRevertMmThreadCharacteristics".as_ptr().cast::<u8>(),
+            );
+            match (set_ptr, rev_ptr) {
+                (Some(s), Some(r)) => Some(AvrtApi {
+                    set_characteristics: transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        AvSetMmThreadCharacteristicsWFn,
+                    >(s),
+                    revert_characteristics: transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        AvRevertMmThreadCharacteristicsFn,
+                    >(r),
+                }),
+                _ => None,
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// RAII Multimedia Class Scheduler Service (MMCSS) thread registration guard (`"Games"`).
+///
+/// Dynamically loads `avrt.dll` without linking `.lib` and strictly avoids `timeBeginPeriod(1)`
+/// (ADR-0002). Reverts the thread characteristic cleanly on drop.
+pub struct MmcssGuard {
+    handle: *mut c_void,
+}
+
+impl MmcssGuard {
+    /// Register the current thread under the Windows MMCSS `"Games"` scheduling profile.
+    pub fn enter_games() -> Self {
+        let Some(api) = load_avrt() else {
+            return Self { handle: null_mut() };
+        };
+        let task_name: [u16; 6] = [
+            b'G' as u16,
+            b'a' as u16,
+            b'm' as u16,
+            b'e' as u16,
+            b's' as u16,
+            0,
+        ];
+        let mut task_index: u32 = 0;
+        // SAFETY: `task_name` is NUL-terminated UTF-16 and `task_index` is a valid out-pointer.
+        let handle = unsafe { (api.set_characteristics)(task_name.as_ptr(), &mut task_index) };
+        Self { handle }
+    }
+
+    /// True if MMCSS `"Games"` registration succeeded on this thread.
+    pub fn is_active(&self) -> bool {
+        !self.handle.is_null()
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            if let Some(api) = load_avrt() {
+                // SAFETY: `self.handle` was returned by `AvSetMmThreadCharacteristicsW` on this thread.
+                unsafe {
+                    let _ = (api.revert_characteristics)(self.handle);
+                }
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
 /// Elevate the current Windows thread priority for Gaming Mode workers via `windows-sys`.
 pub fn set_gaming_thread_priority(is_input: bool) {
     let prio = if is_input {
@@ -228,5 +324,13 @@ mod tests {
         assert!(w >= 320);
         assert!(h >= 240);
         assert!(hz >= 24);
+    }
+
+    #[test]
+    fn mmcss_games_guard_enters_and_reverts_cleanly() {
+        let guard = MmcssGuard::enter_games();
+        // On desktop Windows avrt.dll is present; verify drop reverts cleanly without panicking.
+        let _active = guard.is_active();
+        drop(guard);
     }
 }

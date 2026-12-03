@@ -1,11 +1,13 @@
-//! Android-compatible LAN/Overlay direct TCP framed stream (`"W2"` media + `"WA"` audio + `"WK"` control)
-//! and dual-protocol host listener.
+//! Direct TCP framed stream (`"WE"` 1-RTT 32 KiB AES-128-GCM encrypted by default, with explicit
+//! opt-in legacy `"W2"` / `"WA"` / `"WK"` cleartext fallback) and dual-protocol host listener.
 
 pub mod framing;
 pub mod listener;
 
 pub use framing::{
-    connect_direct_stream, split_direct_stream, DirectStreamReader, DirectStreamWriter,
+    connect_direct_stream, connect_direct_stream_legacy, connect_direct_stream_with_options,
+    split_direct_stream, split_encrypted_direct_stream, ConnectedDirectStream, DirectStreamReader,
+    DirectStreamWriter,
 };
 pub use listener::{AcceptedHostPeer, DualProtocolHostListener};
 
@@ -13,7 +15,7 @@ use thiserror::Error;
 use w2w_core::CoreError;
 use w2w_proto::{AudioFrame, ControlMessage, MediaFrame};
 
-/// Two-byte magic prefix for JSON control frames on Android `P2pTransport.kt` TCP streams.
+/// Two-byte magic prefix for legacy JSON control frames on Android `P2pTransport.kt` TCP streams.
 pub const CONTROL_STREAM_MAGIC: [u8; 2] = *b"WK";
 
 /// Maximum accepted JSON control frame length (256 KiB, matching Android `W2wProtocol.kt`).
@@ -34,7 +36,7 @@ pub enum StreamError {
     Core(#[from] CoreError),
 }
 
-/// Incoming packet read from an Android-compatible direct TCP stream.
+/// Incoming packet read from a direct TCP stream.
 #[derive(Debug)]
 pub enum DirectPacket {
     Control(ControlMessage),
@@ -46,46 +48,60 @@ pub enum DirectPacket {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
     use w2w_core::{DirectSignalClient, W2wRtcSession};
     use w2w_proto::{
         AudioCodec, Platform, VideoCodec, DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_FRAME_SAMPLES,
-        DEFAULT_AUDIO_SAMPLE_RATE, LOCAL_CAPABILITIES,
+        DEFAULT_AUDIO_FRAME_SAMPLES_5MS, DEFAULT_AUDIO_SAMPLE_RATE, LOCAL_CAPABILITIES,
     };
 
     #[test]
-    fn dual_protocol_listener_accepts_android_direct_stream_with_video_and_audio() {
+    fn dual_protocol_listener_encrypted_we_loopback_with_200kib_chunked_video_audio_and_sas() {
         let host = DualProtocolHostListener::bind(0).unwrap();
+        assert!(!host.allow_legacy_plaintext());
         let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), host.local_addr().port());
+
+        // 200 KiB Media frame -> 7 encrypted 32 KiB WE chunks!
+        let big_payload: Vec<u8> = (0..204_800).map(|i| ((i * 31 + 13) % 251) as u8).collect();
+        let big_payload_expected = big_payload.clone();
 
         let expected_audio = AudioFrame::new(
             AudioCodec::Adpcm,
             DEFAULT_AUDIO_CHANNELS,
             DEFAULT_AUDIO_SAMPLE_RATE,
-            DEFAULT_AUDIO_FRAME_SAMPLES,
+            DEFAULT_AUDIO_FRAME_SAMPLES_5MS,
             42,
             123_456,
-            vec![0xAA; 487],
+            vec![0xAA; 247],
         )
         .unwrap();
         let expected_audio_clone = expected_audio.clone();
 
         let client_handle = thread::spawn(move || {
-            let (writer, mut reader) =
+            let mut conn =
                 connect_direct_stream(addr, Duration::from_secs(3), Some(Duration::from_secs(3)))
                     .unwrap();
-            writer
+            assert!(conn.is_encrypted);
+            assert!(conn.writer.is_encrypted());
+            assert!(conn.reader.is_encrypted());
+            let ctrl_sas = conn.we_sas_code.clone().expect("WE SAS must be present");
+            assert_eq!(ctrl_sas.len(), 4);
+            assert_eq!(conn.we_peer_caps, Some(LOCAL_CAPABILITIES));
+
+            conn.writer
                 .send_control(&ControlMessage::AuthRequest {
-                    controller_name: "Pixel-Test".into(),
+                    controller_name: "Pixel-v14".into(),
                     controller_platform: Platform::Android,
-                    sas_code: "4829".into(),
+                    sas_code: ctrl_sas.clone(),
                     caps: LOCAL_CAPABILITIES,
                 })
                 .unwrap();
 
-            let pkt = reader
+            let pkt = conn
+                .reader
                 .read_packet()
                 .unwrap()
                 .expect("expected AuthDecision");
@@ -96,27 +112,33 @@ mod tests {
                 other => panic!("unexpected packet: {other:?}"),
             }
 
-            let media_pkt = reader.read_packet().unwrap().expect("expected MediaFrame");
-            match media_pkt {
-                DirectPacket::Media(frame) => {
-                    assert_eq!(frame.header.codec, VideoCodec::Jpeg);
-                    assert_eq!(frame.payload, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+            // Collect 1 large 200 KiB video frame + 1 Audio frame + 1 Control Ping (may interleave!)
+            let mut got_media = false;
+            let mut got_audio = false;
+            let mut got_ping = false;
+            while !(got_media && got_audio && got_ping) {
+                match conn.reader.read_packet().unwrap().expect("expected packet") {
+                    DirectPacket::Media(frame) => {
+                        assert_eq!(frame.header.codec, VideoCodec::Hevc);
+                        assert_eq!(frame.payload, big_payload_expected);
+                        got_media = true;
+                    }
+                    DirectPacket::Audio(audio) => {
+                        assert_eq!(audio, expected_audio_clone);
+                        got_audio = true;
+                    }
+                    DirectPacket::Control(ControlMessage::Ping { seq: 77, .. }) => {
+                        got_ping = true;
+                    }
+                    other => panic!("unexpected packet: {other:?}"),
                 }
-                other => panic!("unexpected packet: {other:?}"),
             }
-
-            let audio_pkt = reader.read_packet().unwrap().expect("expected AudioFrame");
-            match audio_pkt {
-                DirectPacket::Audio(audio) => {
-                    assert_eq!(audio, expected_audio_clone);
-                }
-                other => panic!("unexpected audio packet: {other:?}"),
-            }
+            ctrl_sas
         });
 
         let accepted = loop {
             if let Some(peer) = host
-                .try_accept(|_| unreachable!("should take direct stream branch"))
+                .try_accept(|_| unreachable!("should take encrypted DirectStream branch"))
                 .unwrap()
             {
                 break peer;
@@ -124,10 +146,19 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
 
-        match accepted {
+        let host_sas = match accepted {
             AcceptedHostPeer::DirectStream {
-                writer, mut reader, ..
+                writer,
+                mut reader,
+                is_encrypted,
+                we_sas_code,
+                we_peer_caps,
+                ..
             } => {
+                assert!(is_encrypted);
+                let hsas = we_sas_code.expect("Host WE SAS expected");
+                assert_eq!(we_peer_caps, Some(LOCAL_CAPABILITIES));
+
                 let first = reader.read_packet().unwrap().expect("AuthRequest expected");
                 match first {
                     DirectPacket::Control(ControlMessage::AuthRequest {
@@ -136,9 +167,9 @@ mod tests {
                         sas_code,
                         caps,
                     }) => {
-                        assert_eq!(controller_name, "Pixel-Test");
+                        assert_eq!(controller_name, "Pixel-v14");
                         assert_eq!(controller_platform, Platform::Android);
-                        assert_eq!(sas_code, "4829");
+                        assert_eq!(sas_code, hsas);
                         assert_eq!(caps, LOCAL_CAPABILITIES);
                     }
                     other => panic!("unexpected first packet: {other:?}"),
@@ -151,23 +182,166 @@ mod tests {
                         caps: LOCAL_CAPABILITIES,
                     })
                     .unwrap();
-                let frame = MediaFrame::new(
-                    VideoCodec::Jpeg,
-                    true,
-                    64,
-                    64,
-                    1,
-                    1234,
-                    vec![0xFF, 0xD8, 0xFF, 0xD9],
-                )
-                .unwrap();
+
+                // Concurrently send 200 KiB Media frame while interleaving Audio + Control Ping!
+                let frame =
+                    MediaFrame::new(VideoCodec::Hevc, true, 1920, 1080, 1, 1234, big_payload)
+                        .unwrap();
+                let w_ctrl = writer.clone();
+                let audio_copy = expected_audio.clone();
+                let side_sender = thread::spawn(move || {
+                    w_ctrl.send_audio_frame(&audio_copy).unwrap();
+                    w_ctrl
+                        .send_control(&ControlMessage::Ping {
+                            seq: 77,
+                            sent_ms: 9999,
+                        })
+                        .unwrap();
+                });
                 writer.send_media_frame(&frame).unwrap();
-                writer.send_audio_frame(&expected_audio).unwrap();
+                side_sender.join().unwrap();
+                hsas
             }
             AcceptedHostPeer::WebRtc { .. } => panic!("expected DirectStream"),
+        };
+
+        let ctrl_sas = client_handle.join().unwrap();
+        assert_eq!(host_sas, ctrl_sas, "Transcript-bound WE SAS must match");
+    }
+
+    #[test]
+    fn fail_closed_rejects_legacy_plaintext_by_default_and_allows_when_opted_in() {
+        let host = DualProtocolHostListener::bind(0).unwrap();
+        let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), host.local_addr().port());
+
+        // 1. Default Fail-Closed: legacy plaintext "WK" client MUST be rejected!
+        let legacy_client = thread::spawn(move || {
+            let (writer, mut reader) = connect_direct_stream_legacy(
+                addr,
+                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+            let _ = writer.send_control(&ControlMessage::Ping { seq: 1, sent_ms: 1 });
+            // Host closes socket immediately -> read returns Err
+            assert!(reader.read_packet().is_err());
+        });
+
+        let rej = loop {
+            match host.try_accept(|_| unreachable!()) {
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                res => break res,
+            }
+        };
+        assert!(
+            rej.is_err(),
+            "Fail-Closed host must reject unencrypted legacy WK connection"
+        );
+        legacy_client.join().unwrap();
+
+        // 2. Explicit user opt-in: legacy plaintext succeeds and marks is_encrypted = false
+        host.set_allow_legacy_plaintext(true);
+        assert!(host.allow_legacy_plaintext());
+
+        let legacy_ok_client = thread::spawn(move || {
+            let (writer, mut reader) = connect_direct_stream_legacy(
+                addr,
+                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+            )
+            .unwrap();
+            writer
+                .send_control(&ControlMessage::Ping {
+                    seq: 2,
+                    sent_ms: 42,
+                })
+                .unwrap();
+            let pong = reader.read_packet().unwrap().expect("expected Pong");
+            assert!(matches!(
+                pong,
+                DirectPacket::Control(ControlMessage::Pong { seq: 2, .. })
+            ));
+        });
+
+        let accepted = loop {
+            if let Some(peer) = host.try_accept(|_| unreachable!()).unwrap() {
+                break peer;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        match accepted {
+            AcceptedHostPeer::DirectStream {
+                writer,
+                mut reader,
+                is_encrypted,
+                we_sas_code,
+                ..
+            } => {
+                assert!(!is_encrypted);
+                assert!(we_sas_code.is_none());
+                let ping = reader.read_packet().unwrap().expect("Ping expected");
+                assert!(matches!(
+                    ping,
+                    DirectPacket::Control(ControlMessage::Ping { seq: 2, .. })
+                ));
+                writer
+                    .send_control(&ControlMessage::Pong {
+                        seq: 2,
+                        echoed_ms: 42,
+                    })
+                    .unwrap();
+            }
+            AcceptedHostPeer::WebRtc { .. } => panic!("expected legacy DirectStream"),
+        }
+        legacy_ok_client.join().unwrap();
+    }
+
+    #[test]
+    fn rate_limiter_triggers_30s_cooldown_after_3_bad_we_handshakes() {
+        let host = DualProtocolHostListener::bind(0).unwrap();
+        let addr = SocketAddr::new("127.0.0.1".parse().unwrap(), host.local_addr().port());
+
+        // Send 3 bogus WE Hellos (invalid version=99) -> triggers 30s cooldown!
+        for _ in 0..3 {
+            let t = thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                let mut bogus = [0u8; 89];
+                bogus[0] = b'W';
+                bogus[1] = b'E';
+                bogus[2] = 99; // invalid version
+                let _ = s.write_all(&bogus);
+                let _ = s.flush();
+            });
+            let res = loop {
+                match host.try_accept(|_| unreachable!()) {
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    r => break r,
+                }
+            };
+            assert!(res.is_err());
+            t.join().unwrap();
         }
 
-        client_handle.join().unwrap();
+        // 4th attempt from the same IP (even a valid client) MUST be rate-limited immediately!
+        let blocked_client = thread::spawn(move || {
+            let _ =
+                connect_direct_stream(addr, Duration::from_secs(2), Some(Duration::from_secs(1)));
+        });
+        let blocked_res = loop {
+            match host.try_accept(|_| unreachable!()) {
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                r => break r,
+            }
+        };
+        let err_msg = blocked_res
+            .err()
+            .expect("4th attempt must be rate-limited")
+            .to_string();
+        assert!(
+            err_msg.contains("cooldown") || err_msg.contains("rate-limited"),
+            "unexpected rate-limiter error: {err_msg}"
+        );
+        blocked_client.join().unwrap();
     }
 
     #[test]
@@ -228,21 +402,26 @@ mod tests {
 
         let v4_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let v4_client = thread::spawn(move || {
-            let (writer, mut reader) = connect_direct_stream(
+            let mut conn = connect_direct_stream(
                 v4_addr,
                 Duration::from_secs(3),
                 Some(Duration::from_secs(3)),
             )
             .unwrap();
-            writer
+            assert!(conn.is_encrypted);
+            conn.writer
                 .send_control(&ControlMessage::AuthRequest {
                     controller_name: "IPv4-Peer".into(),
                     controller_platform: Platform::Windows,
-                    sas_code: "1234".into(),
+                    sas_code: conn.we_sas_code.unwrap_or_else(|| "1234".into()),
                     caps: LOCAL_CAPABILITIES,
                 })
                 .unwrap();
-            let pkt = reader.read_packet().unwrap().expect("expected decision");
+            let pkt = conn
+                .reader
+                .read_packet()
+                .unwrap()
+                .expect("expected decision");
             assert!(matches!(
                 pkt,
                 DirectPacket::Control(ControlMessage::AuthDecision { accepted: true, .. })
@@ -263,7 +442,10 @@ mod tests {
                 writer,
                 mut reader,
                 peer_addr,
+                is_encrypted,
+                ..
             } => {
+                assert!(is_encrypted);
                 assert!(peer_addr.is_ipv4());
                 let req = reader.read_packet().unwrap().expect("AuthRequest");
                 assert!(matches!(
@@ -285,21 +467,26 @@ mod tests {
         if host.is_ipv6_enabled() {
             let v6_addr: SocketAddr = format!("[::1]:{port}").parse().unwrap();
             let v6_client = thread::spawn(move || {
-                let (writer, mut reader) = connect_direct_stream(
+                let mut conn = connect_direct_stream(
                     v6_addr,
                     Duration::from_secs(3),
                     Some(Duration::from_secs(3)),
                 )
                 .unwrap();
-                writer
+                assert!(conn.is_encrypted);
+                conn.writer
                     .send_control(&ControlMessage::AuthRequest {
                         controller_name: "IPv6-Peer".into(),
                         controller_platform: Platform::Linux,
-                        sas_code: "5678".into(),
+                        sas_code: conn.we_sas_code.unwrap_or_else(|| "5678".into()),
                         caps: LOCAL_CAPABILITIES,
                     })
                     .unwrap();
-                let pkt = reader.read_packet().unwrap().expect("expected decision");
+                let pkt = conn
+                    .reader
+                    .read_packet()
+                    .unwrap()
+                    .expect("expected decision");
                 assert!(matches!(
                     pkt,
                     DirectPacket::Control(ControlMessage::AuthDecision { accepted: true, .. })
@@ -320,7 +507,10 @@ mod tests {
                     writer,
                     mut reader,
                     peer_addr,
+                    is_encrypted,
+                    ..
                 } => {
+                    assert!(is_encrypted);
                     assert!(peer_addr.is_ipv6());
                     let req = reader.read_packet().unwrap().expect("AuthRequest");
                     assert!(matches!(
@@ -384,7 +574,7 @@ mod tests {
             sock.flush().unwrap();
         });
 
-        let (_writer, mut reader) = connect_direct_stream(
+        let (_writer, mut reader) = connect_direct_stream_legacy(
             addr,
             Duration::from_secs(2),
             Some(Duration::from_millis(40)),
@@ -419,6 +609,51 @@ mod tests {
             })
         ));
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn controller_opt_in_legacy_plaintext_falls_back_against_legacy_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_audio = AudioFrame::new(
+            AudioCodec::Adpcm,
+            DEFAULT_AUDIO_CHANNELS,
+            DEFAULT_AUDIO_SAMPLE_RATE,
+            DEFAULT_AUDIO_FRAME_SAMPLES,
+            1,
+            100,
+            vec![0x55; 487],
+        )
+        .unwrap();
+        let expected_audio_clone = Arc::new(expected_audio.clone());
+
+        let server = thread::spawn(move || {
+            // Connection 1: controller probes WE -> legacy server drops it!
+            let (sock1, _) = listener.accept().unwrap();
+            drop(sock1);
+            // Connection 2: controller reconnects legacy plaintext -> send audio frame!
+            let (sock2, _) = listener.accept().unwrap();
+            let (w, _r) = split_direct_stream(sock2, None, None).unwrap();
+            w.send_audio_frame(&expected_audio_clone).unwrap();
+        });
+
+        // With allow_legacy_plaintext = true, controller reconnects cleanly and marks is_encrypted = false
+        let mut conn = connect_direct_stream_with_options(
+            addr,
+            LOCAL_CAPABILITIES,
+            true,
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        assert!(!conn.is_encrypted);
+        assert!(conn.we_sas_code.is_none());
+        let pkt = conn.reader.read_packet().unwrap().expect("expected audio");
+        match pkt {
+            DirectPacket::Audio(a) => assert_eq!(a, expected_audio),
+            other => panic!("unexpected packet: {other:?}"),
+        }
         server.join().unwrap();
     }
 }

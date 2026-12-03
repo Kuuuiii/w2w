@@ -60,6 +60,11 @@ pub struct Strings {
     pub audio_muted: &'static str,
     pub audio_badge: &'static str,
 
+    // Transport Encryption & Legacy Interop
+    pub allow_legacy_plaintext_toggle: &'static str,
+    pub allow_legacy_plaintext_hint: &'static str,
+    pub badge_unencrypted: &'static str,
+
     // Active Sharing Banner
     pub banner_sharing_active: &'static str,
     pub remote_controller_fallback: &'static str,

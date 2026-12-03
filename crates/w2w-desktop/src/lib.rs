@@ -4,6 +4,11 @@ pub mod audio;
 pub mod codec;
 pub mod direct_stream;
 pub mod gaming_transport;
+pub mod gpu;
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+pub mod gpu_linux;
+#[cfg(target_os = "macos")]
+pub mod gpu_macos;
 #[cfg(target_os = "windows")]
 pub mod gpu_win;
 pub mod i18n;

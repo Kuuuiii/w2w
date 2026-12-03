@@ -11,15 +11,16 @@ use w2w_core::{
     UdpMediaReassembler,
 };
 use w2w_proto::{
-    AudioFrame, FecParityHeader, FeedbackPacket, GamingInputPacket, MediaDataHeader, ProbePacket,
-    UdpPacketType, FEEDBACK_FLAG_REQUEST_IDR, UDP_ENVELOPE_HEADER_LEN, UDP_FEC_HEADER_LEN,
-    UDP_FEEDBACK_LEN, UDP_GCM_TAG_LEN, UDP_INPUT_MAGIC, UDP_INPUT_PAYLOAD_LEN,
-    UDP_MAX_DATAGRAM_LEN, UDP_MEDIA_DATA_HEADER_LEN, UDP_MEDIA_MAGIC, UDP_PROBE_LEN,
+    AudioFrame, FecParityHeader, FeedbackPacket, FrameTelemetryPacket, GamingInputPacket,
+    MediaDataHeader, ProbePacket, RsFecParityHeader, UdpPacketType, FEEDBACK_FLAG_REQUEST_IDR,
+    UDP_ENVELOPE_HEADER_LEN, UDP_FEC_HEADER_LEN, UDP_FEEDBACK_LEN, UDP_GCM_TAG_LEN,
+    UDP_INPUT_MAGIC, UDP_INPUT_PAYLOAD_LEN, UDP_MAX_DATAGRAM_LEN, UDP_MEDIA_DATA_HEADER_LEN,
+    UDP_MEDIA_MAGIC, UDP_PROBE_LEN, UDP_RS_FEC_HEADER_LEN,
 };
 
 use super::CtrlUdpTelemetry;
-use crate::logger::log_info;
-use crate::platform::set_gaming_thread_priority;
+use crate::logger::{log_info, log_warn};
+use crate::platform::{enter_gaming_mmcss, set_gaming_thread_priority};
 
 /// EWMA smoothing factor for receiver-side inter-frame delay delta (`0.85 * prev + 0.15 * sample`).
 const RECV_DELTA_EWMA_OLD: f64 = 0.85;
@@ -103,6 +104,10 @@ struct SharedCtrlTelemetry {
     rtt_us: AtomicU64,
     bitrate_kbps_x10: AtomicU32,
     loss_permille: AtomicU16,
+    host_capture_us: AtomicU16,
+    host_encode_us: AtomicU16,
+    host_queue_us: AtomicU16,
+    host_enc_bitrate_kbps: AtomicU32,
 }
 
 /// Controller-side encrypted Gaming Mode UDP channel:
@@ -150,6 +155,10 @@ impl CtrlGamingUdpChannel {
             rtt_us: AtomicU64::new(initial_rtt_us),
             bitrate_kbps_x10: AtomicU32::new(0),
             loss_permille: AtomicU16::new(0),
+            host_capture_us: AtomicU16::new(0),
+            host_encode_us: AtomicU16::new(0),
+            host_queue_us: AtomicU16::new(0),
+            host_enc_bitrate_kbps: AtomicU32::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -160,6 +169,7 @@ impl CtrlGamingUdpChannel {
         let rx_thread = thread::Builder::new()
             .name("w2w-ctrl-udp-rx".into())
             .spawn(move || {
+                let _mmcss = enter_gaming_mmcss();
                 set_gaming_thread_priority(false);
                 let session_start = Instant::now();
                 let mut reasm = UdpMediaReassembler::new();
@@ -168,6 +178,7 @@ impl CtrlGamingUdpChannel {
                 let mut fb_buf = [0u8; UDP_FEEDBACK_LEN];
                 let mut nack_buf = [0u8; 6 + 64];
                 let mut probe_buf = [0u8; UDP_PROBE_LEN];
+                let mut last_unknown_warn: Option<Instant> = None;
 
                 let mut last_fb = Instant::now();
                 let mut fb_tick_count: u32 = 0;
@@ -262,6 +273,37 @@ impl CtrlGamingUdpChannel {
                                                 );
                                             }
                                         }
+                                        UdpPacketType::RsFecParity => {
+                                            if let Ok(hdr) = RsFecParityHeader::decode(pt) {
+                                                let parity = &pt[UDP_RS_FEC_HEADER_LEN..];
+                                                let action = reasm.push_rs_fec_parity(&hdr, parity);
+                                                handle_reasm_action(
+                                                    action,
+                                                    &mut reasm,
+                                                    &mut last_frame_seq,
+                                                    &mut pending_idr,
+                                                    &t_tx,
+                                                    &mut nack_buf,
+                                                    &mut on_frame,
+                                                );
+                                            }
+                                        }
+                                        UdpPacketType::FrameTelemetry => {
+                                            if let Ok(ft) = FrameTelemetryPacket::decode(pt) {
+                                                t_tel
+                                                    .host_capture_us
+                                                    .store(ft.capture_us, Ordering::Relaxed);
+                                                t_tel
+                                                    .host_encode_us
+                                                    .store(ft.encode_us, Ordering::Relaxed);
+                                                t_tel
+                                                    .host_queue_us
+                                                    .store(ft.host_queue_us, Ordering::Relaxed);
+                                                t_tel
+                                                    .host_enc_bitrate_kbps
+                                                    .store(ft.enc_bitrate_kbps, Ordering::Relaxed);
+                                            }
+                                        }
                                         UdpPacketType::AudioData => {
                                             if let Ok(audio_frame) = AudioFrame::decode(pt) {
                                                 on_audio_frame(audio_frame);
@@ -302,7 +344,36 @@ impl CtrlGamingUdpChannel {
                                                 }
                                             }
                                         }
-                                        _ => {}
+                                        other => {
+                                            // Silently drop unnegotiated W2U packet types (rate-limited log; NEVER disconnect).
+                                            let allow_log = last_unknown_warn.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_secs(5)
+                                            });
+                                            if allow_log {
+                                                last_unknown_warn = Some(Instant::now());
+                                                log_warn(
+                                                    "gaming_udp",
+                                                    format!(
+                                                        "Dropping unhandled W2U packet type {other:?} (0x{:02X})",
+                                                        env.packet_type
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Silently drop unknown future W2U packet types (rate-limited log; NEVER disconnect).
+                                    let allow_log = last_unknown_warn
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                                    if allow_log {
+                                        last_unknown_warn = Some(Instant::now());
+                                        log_warn(
+                                            "gaming_udp",
+                                            format!(
+                                                "Dropping unknown W2U packet type 0x{:02X}",
+                                                env.packet_type
+                                            ),
+                                        );
                                     }
                                 }
                             }
@@ -400,6 +471,10 @@ impl CtrlGamingUdpChannel {
             },
             bitrate_kbps: self.telemetry.bitrate_kbps_x10.load(Ordering::Relaxed) as f32 / 10.0,
             loss_permille: self.telemetry.loss_permille.load(Ordering::Relaxed),
+            host_capture_us: self.telemetry.host_capture_us.load(Ordering::Relaxed),
+            host_encode_us: self.telemetry.host_encode_us.load(Ordering::Relaxed),
+            host_queue_us: self.telemetry.host_queue_us.load(Ordering::Relaxed),
+            host_enc_bitrate_kbps: self.telemetry.host_enc_bitrate_kbps.load(Ordering::Relaxed),
         }
     }
 

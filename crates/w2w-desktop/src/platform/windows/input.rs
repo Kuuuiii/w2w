@@ -1,6 +1,7 @@
 //! Win32 `SendInput` mouse & keyboard injector with zero-allocation 6-KRO Gaming Mode fast path.
 
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use w2w_proto::{
     hid_usage_to_win_scancode, AndroidNavButton, GamingInputPacket, KeyState6Kro, PointerAction,
@@ -49,6 +50,171 @@ pub(crate) fn norm_to_virtual_abs_with_metrics(
         (y * 65535.0).round() as i32
     };
     (abs_x, abs_y)
+}
+
+/// Maximum coalescing window (`1000 µs` = 1 ms) for 1000Hz–8000Hz raw relative mouse reports.
+pub const MOUSE_REL_COALESCE_WINDOW: Duration = Duration::from_micros(1_000);
+
+/// Absolute per-axis delta threshold above which a relative mouse report bypasses coalescing
+/// and flushes immediately (`|dx| > 500 || |dy| > 500`).
+pub const MOUSE_REL_FLICK_BARRIER: i32 = 500;
+
+/// Zero-allocation 1000Hz+ raw mouse coalescer with immediate flush barriers on button edges,
+/// scroll wheel events, keyboard (`KeyScan`) events, or large flick deltas (`|dx| > 500 || |dy| > 500`).
+#[derive(Debug, Clone)]
+pub struct MouseRelCoalescer {
+    pending: Option<PendingMouseRel>,
+    window: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMouseRel {
+    first_at: Instant,
+    input_seq: u32,
+    ts_us_low: u32,
+    dx: i32,
+    dy: i32,
+    buttons_mask: u8,
+}
+
+impl Default for MouseRelCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MouseRelCoalescer {
+    /// Create a coalescer with the canonical `1000 µs` window.
+    pub const fn new() -> Self {
+        Self {
+            pending: None,
+            window: MOUSE_REL_COALESCE_WINDOW,
+        }
+    }
+
+    /// True if there is an unflushed pure-relative mouse delta buffered.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Immediately flush and return any pending relative mouse delta (used as a zero-latency
+    /// ordering barrier before `KeyScan`, focus loss, or pointer-lock release).
+    pub fn flush_now(&mut self) -> Option<GamingInputPacket> {
+        let p = self.pending.take()?;
+        if p.dx == 0 && p.dy == 0 {
+            return None;
+        }
+        Some(GamingInputPacket::MouseRel {
+            input_seq: p.input_seq,
+            ts_us_low: p.ts_us_low,
+            dx: p.dx,
+            dy: p.dy,
+            buttons_mask: p.buttons_mask,
+            changed_mask: 0,
+            wheel_v: 0,
+            wheel_h: 0,
+        })
+    }
+
+    /// Flush pending relative motion if the `1000 µs` coalescing window has elapsed by `now`.
+    pub fn poll_flush(&mut self, now: Instant) -> Option<GamingInputPacket> {
+        let due = self
+            .pending
+            .is_some_and(|p| now.saturating_duration_since(p.first_at) >= self.window);
+        if due {
+            self.flush_now()
+        } else {
+            None
+        }
+    }
+
+    /// Ingest one `GamingInputPacket` (typically `MouseRel` or `KeyScan`) at timestamp `now`.
+    ///
+    /// Returns `[first, second]` zero-alloc packets ready to transmit immediately:
+    /// - Pure relative moves (`changed_mask == 0 && wheel_v == 0 && wheel_h == 0 && |dx| <= 500 && |dy| <= 500`)
+    ///   accumulate inside the `1000 µs` window and emit once the window expires.
+    /// - Any button change, scroll wheel, flick (`|dx| > 500 || |dy| > 500`), or non-`MouseRel`
+    ///   packet (`KeyScan`, `MouseAbs`, `GamepadState`) acts as a **zero-latency flush barrier**,
+    ///   immediately emitting any pending relative motion and the barrier event!
+    pub fn push(&mut self, pkt: GamingInputPacket, now: Instant) -> [Option<GamingInputPacket>; 2] {
+        match pkt {
+            GamingInputPacket::MouseRel {
+                input_seq,
+                ts_us_low,
+                dx,
+                dy,
+                buttons_mask,
+                changed_mask,
+                wheel_v,
+                wheel_h,
+            } => {
+                let is_barrier = changed_mask != 0
+                    || wheel_v != 0
+                    || wheel_h != 0
+                    || dx.abs() > MOUSE_REL_FLICK_BARRIER
+                    || dy.abs() > MOUSE_REL_FLICK_BARRIER;
+
+                if is_barrier {
+                    // Merge any buffered pure-relative delta directly into this barrier MouseRel
+                    // packet if total stays within i32 bounds, preserving exact causality with 1 packet!
+                    if let Some(p) = self.pending.take() {
+                        let merged = GamingInputPacket::MouseRel {
+                            input_seq,
+                            ts_us_low,
+                            dx: p.dx.saturating_add(dx),
+                            dy: p.dy.saturating_add(dy),
+                            buttons_mask,
+                            changed_mask,
+                            wheel_v,
+                            wheel_h,
+                        };
+                        return [Some(merged), None];
+                    }
+                    return [Some(pkt), None];
+                }
+
+                // Pure relative move
+                if dx == 0 && dy == 0 {
+                    return [self.poll_flush(now), None];
+                }
+
+                if let Some(p) = self.pending.as_mut() {
+                    let combined_dx = p.dx.saturating_add(dx);
+                    let combined_dy = p.dy.saturating_add(dy);
+                    let elapsed_due = now.saturating_duration_since(p.first_at) >= self.window;
+                    let flick_due = combined_dx.abs() > MOUSE_REL_FLICK_BARRIER
+                        || combined_dy.abs() > MOUSE_REL_FLICK_BARRIER;
+                    p.dx = combined_dx;
+                    p.dy = combined_dy;
+                    p.input_seq = input_seq;
+                    p.ts_us_low = ts_us_low;
+                    p.buttons_mask = buttons_mask;
+                    if elapsed_due || flick_due {
+                        return [self.flush_now(), None];
+                    }
+                    [None, None]
+                } else {
+                    self.pending = Some(PendingMouseRel {
+                        first_at: now,
+                        input_seq,
+                        ts_us_low,
+                        dx,
+                        dy,
+                        buttons_mask,
+                    });
+                    [None, None]
+                }
+            }
+            other => {
+                // KeyScan / MouseAbs / GamepadState: flush pending relative delta first!
+                if let Some(flushed) = self.flush_now() {
+                    [Some(flushed), Some(other)]
+                } else {
+                    [Some(other), None]
+                }
+            }
+        }
+    }
 }
 
 /// Win32 `SendInput`-based mouse and keyboard injector with zero-allocation Gaming Mode fast path.
@@ -572,5 +738,133 @@ mod tests {
         let (x1, y1) = norm_to_virtual_abs_with_metrics(1.0, 1.0, primary, virtual_desk);
         assert_eq!(x1, 65535);
         assert_eq!(y1, 65535);
+    }
+
+    #[test]
+    fn mouse_rel_coalescer_batches_1000us_window_and_flushes_barriers_immediately() {
+        let mut c = MouseRelCoalescer::new();
+        let t0 = Instant::now();
+
+        let mk_move = |seq: u32, dx: i32, dy: i32| GamingInputPacket::MouseRel {
+            input_seq: seq,
+            ts_us_low: seq * 250,
+            dx,
+            dy,
+            buttons_mask: 0,
+            changed_mask: 0,
+            wheel_v: 0,
+            wheel_h: 0,
+        };
+
+        // 1. Pure relative moves within < 1000us coalesce silently
+        assert_eq!(c.push(mk_move(1, 5, -3), t0), [None, None]);
+        assert!(c.has_pending());
+        assert_eq!(
+            c.push(mk_move(2, 7, 10), t0 + Duration::from_micros(300)),
+            [None, None]
+        );
+        assert_eq!(c.poll_flush(t0 + Duration::from_micros(900)), None);
+
+        // At >= 1000us, accumulated delta (12, 7) flushes cleanly
+        let flushed = c
+            .poll_flush(t0 + Duration::from_micros(1_000))
+            .expect("must flush after 1000us window");
+        assert!(!c.has_pending());
+        assert_eq!(
+            flushed,
+            GamingInputPacket::MouseRel {
+                input_seq: 2,
+                ts_us_low: 500,
+                dx: 12,
+                dy: 7,
+                buttons_mask: 0,
+                changed_mask: 0,
+                wheel_v: 0,
+                wheel_h: 0,
+            }
+        );
+
+        // 2. Button state change barrier flushes pending motion immediately with zero lag
+        let t1 = t0 + Duration::from_millis(5);
+        assert_eq!(c.push(mk_move(3, 4, -2), t1), [None, None]);
+        let btn_pkt = GamingInputPacket::MouseRel {
+            input_seq: 4,
+            ts_us_low: 1_000,
+            dx: 1,
+            dy: 1,
+            buttons_mask: 1,
+            changed_mask: 1,
+            wheel_v: 0,
+            wheel_h: 0,
+        };
+        let out_btn = c.push(btn_pkt, t1 + Duration::from_micros(100));
+        assert!(!c.has_pending());
+        assert_eq!(
+            out_btn,
+            [
+                Some(GamingInputPacket::MouseRel {
+                    input_seq: 4,
+                    ts_us_low: 1_000,
+                    dx: 5,
+                    dy: -1,
+                    buttons_mask: 1,
+                    changed_mask: 1,
+                    wheel_v: 0,
+                    wheel_h: 0,
+                }),
+                None
+            ]
+        );
+
+        // 3. Wheel barrier flushes immediately
+        let t2 = t1 + Duration::from_millis(5);
+        assert_eq!(c.push(mk_move(5, 2, 3), t2), [None, None]);
+        let wheel_pkt = GamingInputPacket::MouseRel {
+            input_seq: 6,
+            ts_us_low: 1_500,
+            dx: 0,
+            dy: 0,
+            buttons_mask: 0,
+            changed_mask: 0,
+            wheel_v: 120,
+            wheel_h: 0,
+        };
+        let out_wheel = c.push(wheel_pkt, t2 + Duration::from_micros(50));
+        assert!(!c.has_pending());
+        assert!(matches!(
+            out_wheel,
+            [
+                Some(GamingInputPacket::MouseRel {
+                    dx: 2,
+                    dy: 3,
+                    wheel_v: 120,
+                    ..
+                }),
+                None
+            ]
+        ));
+
+        // 4. KeyScan barrier flushes pending mouse move FIRST, then emits KeyScan
+        let t3 = t2 + Duration::from_millis(5);
+        assert_eq!(c.push(mk_move(7, -8, 6), t3), [None, None]);
+        let key_pkt = GamingInputPacket::KeyScan {
+            input_seq: 8,
+            ts_us_low: 2_000,
+            hid_usage: 0x1A,
+            pressed: true,
+            modifiers: 0,
+            active_count: 1,
+            active_keys: [0x1A, 0, 0, 0, 0, 0],
+        };
+        let out_key = c.push(key_pkt, t3 + Duration::from_micros(100));
+        assert!(!c.has_pending());
+        assert_eq!(out_key[0], Some(mk_move(7, -8, 6)));
+        assert_eq!(out_key[1], Some(key_pkt));
+
+        // 5. Large flick (|dx| > 500 or |dy| > 500) bypasses coalescing immediately
+        let t4 = t3 + Duration::from_millis(5);
+        let flick = mk_move(9, 501, 0);
+        assert_eq!(c.push(flick, t4), [Some(flick), None]);
+        assert!(!c.has_pending());
     }
 }

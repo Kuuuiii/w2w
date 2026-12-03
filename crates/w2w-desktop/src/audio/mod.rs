@@ -13,11 +13,18 @@ pub mod macos;
 pub mod windows;
 
 use thiserror::Error;
-use w2w_proto::{DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_SAMPLE_RATE};
+use w2w_proto::{
+    DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_FRAME_SAMPLES, DEFAULT_AUDIO_FRAME_SAMPLES_5MS,
+    DEFAULT_AUDIO_SAMPLE_RATE,
+};
 
 /// Default interleaved `i16` samples per 10ms stereo frame (`480 * 2 = 960`).
 pub const AUDIO_10MS_STEREO_SAMPLES: usize =
     (DEFAULT_AUDIO_FRAME_SAMPLES as usize) * (DEFAULT_AUDIO_CHANNELS as usize);
+
+/// Ultra-low-latency interleaved `i16` samples per 5ms stereo frame (`240 * 2 = 480`).
+pub const AUDIO_5MS_STEREO_SAMPLES: usize =
+    (DEFAULT_AUDIO_FRAME_SAMPLES_5MS as usize) * (DEFAULT_AUDIO_CHANNELS as usize);
 
 /// Audio subsystem errors.
 #[derive(Debug, Error)]
@@ -32,11 +39,24 @@ pub enum AudioError {
     IoFailed(String),
 }
 
-/// Unified system audio loopback capture trait (48 kHz stereo 16-bit interleaved PCM, 10ms frames).
+/// Unified system audio loopback capture trait (48 kHz stereo 16-bit interleaved PCM, 5ms or 10ms frames).
 pub trait AudioCaptureBackend: Send {
     /// Capture one 10ms PCM frame (`960` interleaved `i16` samples for 48kHz stereo) into `out_pcm`.
     /// Returns `Ok(true)` if a full frame was written, or `Ok(false)` if insufficient audio is queued yet.
     fn capture_10ms_pcm(&mut self, out_pcm: &mut [i16]) -> Result<bool, AudioError>;
+
+    /// Capture one 5ms PCM frame (`480` interleaved `i16` samples for 48kHz stereo) into `out_pcm`.
+    /// Backends that only support 10ms frames return `Err(AudioError::Unavailable(...))`.
+    fn capture_5ms_pcm(&mut self, _out_pcm: &mut [i16]) -> Result<bool, AudioError> {
+        Err(AudioError::Unavailable(
+            "5ms audio capture not supported by this backend".into(),
+        ))
+    }
+
+    /// True if this backend natively supports 5ms (`240` samples/ch) low-latency capture frames.
+    fn supports_5ms(&self) -> bool {
+        false
+    }
 
     fn sample_rate(&self) -> u16;
     fn channels(&self) -> u8;

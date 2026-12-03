@@ -1,7 +1,10 @@
-//! Dedicated Pure-D3D11 Flip-Model 240Hz Fullscreen Gaming Window + Win32 Raw Input + Pointer Lock.
+//! Dedicated Pure-D3D11 Flip-Model 360Hz Fullscreen Gaming Window + Win32 Raw Input + Pointer Lock
+//! + Zero-DWM Embedded Telemetry HUD (`Ctrl+Alt+Shift+O`).
 //!
-//! Runs on its own dedicated native Win32 thread while `egui` repainting is suspended to 0 Hz.
+//! Runs on its own dedicated native Win32 thread (registered with Windows MMCSS `"Games"`) while
+//! `egui` repainting is suspended to 0 Hz.
 
+mod hud;
 mod presenter;
 mod window;
 
@@ -9,7 +12,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjects, PostMessageW, QS_ALLINPUT,
 };
 
+pub use self::hud::{HudTelemetrySnapshot, HUD_VRAM_BYTES};
 use self::presenter::{D3d11Presenter, PresentedViewport};
 use self::window::{
     attach_state_and_register_raw_input, create_borderless_window, create_shortcut_osd_window,
@@ -28,8 +32,9 @@ use self::window::{
     SHORTCUT_OSD_TEXT, WM_APP_CLOSE_VIEWER, WM_APP_NEW_FRAME,
 };
 use crate::codec::is_encoded_keyframe;
-use crate::gpu_win::mf_decoder::MfHwDecoder;
+use crate::gpu_win::mf_decoder::{DecodedVramFrame, MfHwDecoder};
 use crate::logger::{log_error, log_info, log_warn};
+use crate::platform::enter_gaming_mmcss;
 use crate::win_com::d3d11::create_d3d11_video_device;
 
 /// Bounded FIFO capacity for encoded frames queued into the D3D11 Flip-Model viewer thread.
@@ -40,6 +45,33 @@ const D3D11_KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(300);
 
 /// Callback invoked when the D3D11 viewer drops non-keyframes due to queue overflow and needs an IDR.
 pub type KeyframeRequestCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Lock-free shared telemetry atomics feeding the Zero-DWM Embedded D3D11 HUD.
+#[derive(Default)]
+struct SharedViewerTelemetry {
+    host_cap_us: AtomicU16,
+    host_enc_us: AtomicU16,
+    host_queue_us: AtomicU16,
+    net_rtt_ms: AtomicU32,
+    bitrate_kbps: AtomicU32,
+    loss_permille: AtomicU16,
+}
+
+impl SharedViewerTelemetry {
+    fn snapshot(&self, dec_us: u16, pres_us: u16, fps_x10: u32) -> HudTelemetrySnapshot {
+        HudTelemetrySnapshot {
+            cap_us: self.host_cap_us.load(Ordering::Relaxed),
+            enc_us: self.host_enc_us.load(Ordering::Relaxed),
+            host_queue_us: self.host_queue_us.load(Ordering::Relaxed),
+            net_rtt_ms: self.net_rtt_ms.load(Ordering::Relaxed),
+            dec_us,
+            pres_us,
+            fps_x10,
+            bitrate_kbps: self.bitrate_kbps.load(Ordering::Relaxed),
+            loss_permille: self.loss_permille.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// RAII Win32 auto-reset Event handle for sub-millisecond wakeup of `MsgWaitForMultipleObjects`.
 struct WinEventHandle {
@@ -166,12 +198,16 @@ impl ViewerFrameQueue {
         }
     }
 
-    fn pop_front(&mut self) -> Option<ViewerEncodedFrame> {
-        self.frames.pop_front()
+    /// Drain all currently queued frames in FIFO order for Decode-All / Present-Latest.
+    fn drain_batch(&mut self, dst: &mut Vec<ViewerEncodedFrame>) {
+        dst.clear();
+        while let Some(f) = self.frames.pop_front() {
+            dst.push(f);
+        }
     }
 }
 
-/// Thread-safe (`Send + Sync`) handle to a running Pure-D3D11 240Hz Fullscreen Gaming Viewer.
+/// Thread-safe (`Send + Sync`) handle to a running Pure-D3D11 360Hz Fullscreen Gaming Viewer.
 /// Holds zero COM pointers; communicates with the dedicated Win32 thread via lock-free atomics
 /// and a DPB-safe bounded FIFO queue + Win32 auto-reset Event.
 pub struct D3d11GamingViewer {
@@ -185,14 +221,15 @@ pub struct D3d11GamingViewer {
     shared_active: Arc<AtomicBool>,
     pointer_locked: Arc<AtomicBool>,
     presented_fps_x10: Arc<AtomicU32>,
+    telemetry: Arc<SharedViewerTelemetry>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl D3d11GamingViewer {
-    /// Launch a dedicated borderless fullscreen D3D11 Flip-Model 240Hz viewer window on its own thread.
+    /// Launch a dedicated borderless fullscreen D3D11 Flip-Model 360Hz viewer window on its own thread.
     ///
     /// - Sets `active_flag` to `true` while open (`egui` suspends repainting to 0 Hz).
-    /// - Dispatches 500-1000Hz Win32 Raw Input directly through `on_input`.
+    /// - Dispatches 1000Hz+ coalesced Win32 Raw Input directly through `on_input`.
     pub fn spawn<F>(
         title: String,
         active_flag: Arc<AtomicBool>,
@@ -209,6 +246,7 @@ impl D3d11GamingViewer {
         let instance_active = Arc::new(AtomicBool::new(true));
         let pointer_locked = Arc::new(AtomicBool::new(false));
         let presented_fps_x10 = Arc::new(AtomicU32::new(0));
+        let telemetry = Arc::new(SharedViewerTelemetry::default());
 
         active_flag.store(true, Ordering::Release);
 
@@ -219,11 +257,13 @@ impl D3d11GamingViewer {
         let t_shared_active = Arc::clone(&active_flag);
         let t_locked = Arc::clone(&pointer_locked);
         let t_fps = Arc::clone(&presented_fps_x10);
+        let t_tel = Arc::clone(&telemetry);
         let input_cb: Arc<dyn Fn(GamingInputPacket) + Send + Sync> = Arc::new(on_input);
 
         let handle = thread::Builder::new()
             .name("w2w-d3d11-viewer".into())
             .spawn(move || {
+                let _mmcss = enter_gaming_mmcss();
                 crate::platform::set_gaming_thread_priority(false);
                 if let Err(err) = run_d3d11_viewer_thread(
                     &title,
@@ -233,6 +273,7 @@ impl D3d11GamingViewer {
                     Arc::clone(&t_instance_active),
                     t_locked,
                     t_fps,
+                    t_tel,
                     input_cb,
                 ) {
                     log_error(
@@ -255,6 +296,7 @@ impl D3d11GamingViewer {
             shared_active: active_flag,
             pointer_locked,
             presented_fps_x10,
+            telemetry,
             thread: Some(handle),
         })
     }
@@ -264,6 +306,36 @@ impl D3d11GamingViewer {
         if let Ok(mut guard) = self.on_request_keyframe.write() {
             *guard = Some(cb);
         }
+    }
+
+    /// Update live Host & link telemetry displayed by the Zero-DWM Embedded HUD (`Ctrl+Alt+Shift+O`).
+    pub fn update_link_telemetry(
+        &self,
+        host_cap_us: u16,
+        host_enc_us: u16,
+        host_queue_us: u16,
+        net_rtt_ms: u32,
+        bitrate_kbps: u32,
+        loss_permille: u16,
+    ) {
+        self.telemetry
+            .host_cap_us
+            .store(host_cap_us, Ordering::Relaxed);
+        self.telemetry
+            .host_enc_us
+            .store(host_enc_us, Ordering::Relaxed);
+        self.telemetry
+            .host_queue_us
+            .store(host_queue_us, Ordering::Relaxed);
+        self.telemetry
+            .net_rtt_ms
+            .store(net_rtt_ms, Ordering::Relaxed);
+        self.telemetry
+            .bitrate_kbps
+            .store(bitrate_kbps, Ordering::Relaxed);
+        self.telemetry
+            .loss_permille
+            .store(loss_permille, Ordering::Relaxed);
     }
 
     pub fn is_active(&self) -> bool {
@@ -351,6 +423,7 @@ fn run_d3d11_viewer_thread(
     active: Arc<AtomicBool>,
     pointer_locked_atomic: Arc<AtomicBool>,
     presented_fps_x10: Arc<AtomicU32>,
+    telemetry: Arc<SharedViewerTelemetry>,
     on_input: Arc<dyn Fn(GamingInputPacket) + Send + Sync>,
 ) -> Result<(), String> {
     let (hwnd, screen_w, screen_h, mon_rc) = create_borderless_window(title)?;
@@ -386,7 +459,7 @@ fn run_d3d11_viewer_thread(
     log_info(
         "gpu_win",
         format!(
-            "D3D11 Flip-Model Gaming Viewer active ({screen_w}x{screen_h} @ ({},{}), tearing={}, Ctrl+Alt+Shift+G Pointer Lock, Ctrl+Alt+Shift+Q Exit)",
+            "D3D11 3-Buffer Flip-Model Gaming Viewer active ({screen_w}x{screen_h} @ ({},{}), tearing={}, Ctrl+Alt+Shift+G Pointer Lock, Ctrl+Alt+Shift+O HUD, Ctrl+Alt+Shift+Q Exit)",
             mon_rc.left,
             mon_rc.top,
             presenter.allow_tearing()
@@ -395,6 +468,8 @@ fn run_d3d11_viewer_thread(
 
     let mut fps_window = Instant::now();
     let mut fps_count: u32 = 0;
+    let mut last_pres_us: u16 = 0;
+    let mut batch: Vec<ViewerEncodedFrame> = Vec::with_capacity(D3D11_VIEWER_QUEUE_CAPACITY);
 
     while active.load(Ordering::Acquire) && !wnd_state.should_close {
         if !osd_hwnd.is_null() && Instant::now() >= osd_deadline {
@@ -404,73 +479,109 @@ fn run_d3d11_viewer_thread(
         if pump_messages() || wnd_state.should_close {
             break;
         }
+        wnd_state.poll_mouse_coalescer();
 
         if let Some((rw, rh)) = wnd_state.resized.take() {
             let _ = presenter.resize(rw, rh);
         }
 
-        let next_frame = frame_queue.lock().ok().and_then(|mut g| g.pop_front());
-        if let Some(frame) = next_frame {
-            if decoder.is_none() || decoder_codec != Some(frame.codec) {
-                match MfHwDecoder::with_device(
-                    device.clone(),
-                    context.clone(),
-                    frame.codec,
-                    frame.width as u32,
-                    frame.height as u32,
-                ) {
-                    Ok(dec) => {
-                        decoder = Some(dec);
-                        decoder_codec = Some(frame.codec);
+        // Drain ALL queued frames for Decode-All / Present-Latest:
+        // When queue backlog >= 2 frames, decode every frame in order to preserve H.264/HEVC DPB
+        // reference integrity, and present ONLY the latest decoded VRAM NV12 surface!
+        if let Ok(mut g) = frame_queue.lock() {
+            g.drain_batch(&mut batch);
+        } else {
+            batch.clear();
+        }
+
+        if !batch.is_empty() {
+            let mut latest_decoded: Option<(DecodedVramFrame, u16, [f32; 4])> = None;
+            let dec_start = Instant::now();
+
+            for frame in batch.drain(..) {
+                if decoder.is_none() || decoder_codec != Some(frame.codec) {
+                    match MfHwDecoder::with_device(
+                        device.clone(),
+                        context.clone(),
+                        frame.codec,
+                        frame.width as u32,
+                        frame.height as u32,
+                    ) {
+                        Ok(dec) => {
+                            decoder = Some(dec);
+                            decoder_codec = Some(frame.codec);
+                        }
+                        Err(e) => {
+                            log_warn(
+                                "gpu_win",
+                                format!("D3D11 viewer HW decoder init failed: {e}"),
+                            );
+                        }
                     }
-                    Err(e) => {
-                        log_warn(
-                            "gpu_win",
-                            format!("D3D11 viewer HW decoder init failed: {e}"),
-                        );
+                }
+                if let Some(dec) = decoder.as_mut() {
+                    if let Ok(Some(vram_frame)) = dec.decode_to_vram_nv12(&frame.payload) {
+                        latest_decoded = Some((vram_frame, frame.rotation_deg, frame.content_rect));
                     }
                 }
             }
-            if let Some(dec) = decoder.as_mut() {
-                if let Ok(Some(vram_frame)) = dec.decode_to_vram_nv12(&frame.payload) {
-                    if presenter
-                        .present_nv12(
-                            &vram_frame.texture,
-                            vram_frame.width,
-                            vram_frame.height,
-                            frame.rotation_deg,
-                            frame.content_rect,
-                        )
-                        .is_ok()
-                    {
-                        fps_count += 1;
-                        let elapsed = fps_window.elapsed().as_secs_f32();
-                        if elapsed >= 0.5 {
-                            let fps_x10 = ((fps_count as f32 / elapsed) * 10.0).round() as u32;
-                            presented_fps_x10.store(fps_x10, Ordering::Relaxed);
-                            fps_count = 0;
-                            fps_window = Instant::now();
-                        }
+
+            if let Some((vram_frame, rot_deg, content_rect)) = latest_decoded {
+                let last_dec_us = dec_start.elapsed().as_micros().min(u16::MAX as u128) as u16;
+                let hud_lines = if wnd_state.hud_visible {
+                    let fps_x10 = presented_fps_x10.load(Ordering::Relaxed);
+                    let snap = telemetry.snapshot(last_dec_us, last_pres_us, fps_x10);
+                    Some(snap.format_lines())
+                } else {
+                    None
+                };
+
+                let pres_start = Instant::now();
+                if presenter
+                    .present_nv12(
+                        &vram_frame.texture,
+                        vram_frame.width,
+                        vram_frame.height,
+                        rot_deg,
+                        content_rect,
+                        hud_lines.as_ref(),
+                    )
+                    .is_ok()
+                {
+                    last_pres_us = pres_start.elapsed().as_micros().min(u16::MAX as u128) as u16;
+                    fps_count += 1;
+                    let elapsed = fps_window.elapsed().as_secs_f32();
+                    if elapsed >= 0.5 {
+                        let fps_x10 = ((fps_count as f32 / elapsed) * 10.0).round() as u32;
+                        presented_fps_x10.store(fps_x10, Ordering::Relaxed);
+                        fps_count = 0;
+                        fps_window = Instant::now();
                     }
                 }
             }
         } else {
-            // Event-driven wait: wakes in microseconds on either new-frame `SetEvent` or any
-            // Win32 input/window message (`QS_ALLINPUT`), eliminating the 15.625 ms `thread::sleep`
-            // ceiling on Windows!
+            // Unified event-driven wait: simultaneously monitors `new_frame_event`,
+            // DXGI `latency_waitable`, and all Win32 input/window messages (`QS_ALLINPUT`).
+            let mut handles: [HANDLE; 2] = [null_mut(), null_mut()];
+            let mut count: u32 = 0;
             if let Some(ev) = new_frame_event.as_ref() {
-                let handles = [ev.raw()];
-                // SAFETY: `handles[0]` is a valid live kernel Event `HANDLE` owned by `ev` for the
-                // duration of this call; `MsgWaitForMultipleObjects` is called on the window thread.
-                unsafe {
-                    let _ = MsgWaitForMultipleObjects(1, handles.as_ptr(), 0, 2, QS_ALLINPUT);
-                }
+                handles[count as usize] = ev.raw();
+                count += 1;
+            }
+            if let Some(lat) = presenter.latency_waitable_raw() {
+                handles[count as usize] = lat;
+                count += 1;
+            }
+            let wait_ms = if wnd_state.has_pending_mouse_delta() {
+                1
             } else {
-                // SAFETY: Passing `nCount = 0` and `pHandles = null()` waits solely for Win32
-                // queue messages (`QS_ALLINPUT`) up to 2 ms.
-                unsafe {
-                    let _ = MsgWaitForMultipleObjects(0, null(), 0, 2, QS_ALLINPUT);
-                }
+                2
+            };
+            // SAFETY: `handles[..count]` holds valid live Win32 waitable handles owned by `ev`
+            // and `presenter` for the duration of this call on the window thread.
+            unsafe {
+                let ptr = if count > 0 { handles.as_ptr() } else { null() };
+                let _ = MsgWaitForMultipleObjects(count, ptr, 0, wait_ms, QS_ALLINPUT);
             }
         }
     }
@@ -500,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_frame_queue_preserves_dpb_on_overflow_and_recovers_on_idr() {
+    fn viewer_frame_queue_preserves_dpb_on_overflow_and_drains_fifo_batch_for_present_latest() {
         let mut q = ViewerFrameQueue::new();
         let t0 = Instant::now();
 
@@ -530,20 +641,26 @@ mod tests {
             ViewerQueuePush::DroppedRequestKeyframe
         );
 
-        // Fresh IDR clears awaiting_idr and resumes FIFO delivery cleanly.
+        // Fresh IDR + 2 P-frames drain together in FIFO order so decoder preserves DPB and presents latest!
         assert_eq!(
             q.push(make_frame(true, 10), t0 + Duration::from_millis(360)),
             ViewerQueuePush::Enqueued
         );
-        assert!(!q.awaiting_idr);
-        assert_eq!(q.pop_front().unwrap().payload, vec![10]);
-
-        // Subsequent P-frame after IDR is accepted normally.
         assert_eq!(
             q.push(make_frame(false, 11), t0 + Duration::from_millis(365)),
             ViewerQueuePush::Enqueued
         );
-        assert_eq!(q.pop_front().unwrap().payload, vec![11]);
+        assert_eq!(
+            q.push(make_frame(false, 12), t0 + Duration::from_millis(370)),
+            ViewerQueuePush::Enqueued
+        );
+        assert!(!q.awaiting_idr);
+
+        let mut batch = Vec::new();
+        q.drain_batch(&mut batch);
+        let tags: Vec<u8> = batch.iter().map(|f| f.payload[0]).collect();
+        assert_eq!(tags, vec![10, 11, 12]);
+        assert!(q.frames.is_empty());
     }
 
     #[test]
@@ -559,6 +676,7 @@ mod tests {
             shared_active: Arc::clone(&shared_active),
             pointer_locked: Arc::new(AtomicBool::new(false)),
             presented_fps_x10: Arc::new(AtomicU32::new(0)),
+            telemetry: Arc::new(SharedViewerTelemetry::default()),
             thread: None,
         };
         stale_viewer.close();

@@ -11,14 +11,16 @@ use std::time::{Duration, Instant};
 use w2w_core::{diagnose_connection, DirectSignalClient, OfflineSignalExchange, W2wRtcSession};
 use w2w_proto::{
     compute_sas_code, ControlMessage, DiagnosticSeverity, DiagnosticTriplet, NatType,
-    NetworkProfile, Platform, LOCAL_CAPABILITIES,
+    NetworkProfile, Platform,
 };
 
 use super::{drive_controller_direct_session, drive_controller_webrtc_session, ControllerCommand};
 use crate::direct_stream::{
-    connect_direct_stream, DirectPacket, DirectStreamReader, DirectStreamWriter, StreamError,
+    connect_direct_stream_with_options, DirectPacket, DirectStreamReader, DirectStreamWriter,
+    StreamError,
 };
 use crate::logger::{log_error, log_info, log_warn};
+use crate::session::local_capabilities;
 use crate::session::network::{random_hex, should_fallback_to_direct_stream};
 use crate::session::state::{ControllerPhase, SessionStore, TransportMode};
 
@@ -35,6 +37,7 @@ pub(crate) struct ProbedDirectConnection {
     pub first_packet: DirectPacket,
     pub sas_code: String,
     pub target: SocketAddr,
+    pub is_encrypted: bool,
 }
 
 /// Failure detail when probing one or more DirectStream candidates.
@@ -53,31 +56,46 @@ enum EstablishedController {
         resolved_platform: Option<Platform>,
     },
     Direct {
-        probed: ProbedDirectConnection,
+        probed: Box<ProbedDirectConnection>,
         transport_label: String,
         resolved_platform: Option<Platform>,
     },
 }
 
-/// Dial a single DirectStream candidate, send `AuthRequest { caps: LOCAL_CAPABILITIES }`, and wait
-/// up to `probe_timeout` (2.8s) for the first valid `"WK"` / `"W2"` packet before switching to
-/// pure blocking `read_timeout = None`.
+/// Dial a single DirectStream candidate (performing `"WE"` 1-RTT AEAD handshake by default, or
+/// explicit legacy plaintext fallback when `allow_legacy_plaintext == true`), send
+/// `AuthRequest { caps: local_capabilities() }`, and wait up to `probe_timeout` (2.8s) for the
+/// first valid `"WK"` / `"W2"` packet before switching to pure blocking `read_timeout = None`.
 pub(crate) fn probe_single_direct_candidate(
     target: SocketAddr,
     local_name: &str,
     local_platform: Platform,
+    allow_legacy_plaintext: bool,
     connect_timeout: Duration,
     probe_timeout: Duration,
 ) -> Result<ProbedDirectConnection, (String, bool)> {
-    let (writer, mut reader) = connect_direct_stream(target, connect_timeout, Some(probe_timeout))
-        .map_err(|e| (format!("{target}: {e}"), false))?;
+    let local_caps = local_capabilities();
+    let conn = connect_direct_stream_with_options(
+        target,
+        local_caps,
+        allow_legacy_plaintext,
+        connect_timeout,
+        Some(probe_timeout),
+    )
+    .map_err(|e| (format!("{target}: {e}"), false))?;
 
-    let sas = compute_sas_code(local_name, &random_hex(6));
+    let is_encrypted = conn.is_encrypted;
+    let sas = conn
+        .we_sas_code
+        .unwrap_or_else(|| compute_sas_code(local_name, &random_hex(6)));
+    let writer = conn.writer;
+    let mut reader = conn.reader;
+
     let auth_req = ControlMessage::AuthRequest {
         controller_name: local_name.to_string(),
         controller_platform: local_platform,
         sas_code: sas.clone(),
-        caps: LOCAL_CAPABILITIES,
+        caps: local_caps,
     };
     if let Err(e) = writer.send_control(&auth_req) {
         writer.close();
@@ -96,7 +114,9 @@ pub(crate) fn probe_single_direct_candidate(
                 }
                 log_info(
                     "connect",
-                    format!("DirectStream candidate {target} passed liveness probe"),
+                    format!(
+                        "DirectStream candidate {target} passed liveness probe (encrypted={is_encrypted}, sas={sas})"
+                    ),
                 );
                 return Ok(ProbedDirectConnection {
                     writer,
@@ -104,6 +124,7 @@ pub(crate) fn probe_single_direct_candidate(
                     first_packet,
                     sas_code: sas,
                     target,
+                    is_encrypted,
                 });
             }
             Ok(None) => {
@@ -144,6 +165,7 @@ pub(crate) fn probe_direct_candidates(
     targets: &[SocketAddr],
     local_name: &str,
     local_platform: Platform,
+    allow_legacy_plaintext: bool,
     connect_timeout: Duration,
     probe_timeout: Duration,
 ) -> Result<ProbedDirectConnection, DirectProbeFailure> {
@@ -155,6 +177,7 @@ pub(crate) fn probe_direct_candidates(
             target,
             local_name,
             local_platform,
+            allow_legacy_plaintext,
             connect_timeout,
             probe_timeout,
         ) {
@@ -218,6 +241,7 @@ pub(crate) fn run_controller_direct_worker(
     let mut saw_post_connect_eof = false;
     let mut established: Option<EstablishedController> = None;
 
+    let allow_legacy_plaintext = shared.allow_legacy_plaintext.load(Ordering::Acquire);
     let try_direct_only = mode == TransportMode::DirectStream
         || (mode == TransportMode::Auto
             && matches!(remote_platform, Some(Platform::Android | Platform::Ios)));
@@ -227,17 +251,19 @@ pub(crate) fn run_controller_direct_worker(
             &targets,
             &local_name,
             local_platform,
+            allow_legacy_plaintext,
             DIRECT_CONNECT_TIMEOUT,
             DIRECT_LIVENESS_PROBE_TIMEOUT,
         ) {
             Ok(probed) => {
-                let label = if probed.target.is_ipv6() {
-                    "IPv6 Direct Stream"
-                } else {
-                    "LAN/Overlay Direct Stream"
+                let label = match (probed.target.is_ipv6(), probed.is_encrypted) {
+                    (true, true) => "IPv6 Direct Stream (WE AEAD)",
+                    (false, true) => "LAN/Overlay Direct Stream (WE AEAD)",
+                    (true, false) => "IPv6 Direct Stream (Unencrypted Legacy)",
+                    (false, false) => "LAN/Overlay Direct Stream (Unencrypted Legacy)",
                 };
                 established = Some(EstablishedController::Direct {
-                    probed,
+                    probed: Box::new(probed),
                     transport_label: label.into(),
                     resolved_platform: remote_platform,
                 });
@@ -330,17 +356,19 @@ pub(crate) fn run_controller_direct_worker(
                     *target,
                     &local_name,
                     local_platform,
+                    allow_legacy_plaintext,
                     DIRECT_CONNECT_TIMEOUT,
                     DIRECT_LIVENESS_PROBE_TIMEOUT,
                 ) {
                     Ok(probed) => {
-                        let label = if target.is_ipv6() {
-                            "IPv6 Direct Stream"
-                        } else {
-                            "LAN/Overlay Direct Stream"
+                        let label = match (target.is_ipv6(), probed.is_encrypted) {
+                            (true, true) => "IPv6 Direct Stream (WE AEAD)",
+                            (false, true) => "LAN/Overlay Direct Stream (WE AEAD)",
+                            (true, false) => "IPv6 Direct Stream (Unencrypted Legacy)",
+                            (false, false) => "LAN/Overlay Direct Stream (Unencrypted Legacy)",
                         };
                         established = Some(EstablishedController::Direct {
-                            probed,
+                            probed: Box::new(probed),
                             transport_label: label.into(),
                             resolved_platform: remote_platform,
                         });
@@ -428,7 +456,7 @@ pub(crate) fn run_controller_direct_worker(
             drive_controller_direct_session(
                 shared,
                 rx,
-                probed,
+                *probed,
                 remote_name,
                 resolved_platform,
                 transport_label,
@@ -601,9 +629,11 @@ fn detect_lan_subnet_mismatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    use crate::direct_stream::{AcceptedHostPeer, DualProtocolHostListener};
 
     #[test]
     fn direct_stream_liveness_probe_skips_eof_blackhole_and_connects_to_next_healthy_peer() {
@@ -615,49 +645,61 @@ mod tests {
             drop(sock);
         });
 
-        // Candidate 2: healthy w2w host immediately sending Ping(seq=0) and then AuthDecision.
-        let healthy = TcpListener::bind("127.0.0.1:0").unwrap();
-        let healthy_addr = healthy.local_addr().unwrap();
+        // Candidate 2: healthy v1.4.0 WE AEAD host sending Ping(seq=0) and AuthDecision.
+        let listener = DualProtocolHostListener::bind(0).unwrap();
+        let healthy_addr: SocketAddr = format!("127.0.0.1:{}", listener.local_addr().port())
+            .parse()
+            .unwrap();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let h_healthy = thread::spawn(move || {
-            let (mut sock, _) = healthy.accept().unwrap();
-            let _ = sock.set_nodelay(true);
-            let ping_json = ControlMessage::Ping {
-                seq: 0,
-                sent_ms: 999,
-            }
-            .to_json_bytes()
-            .unwrap();
-            sock.write_all(b"WK").unwrap();
-            sock.write_all(&(ping_json.len() as u32).to_be_bytes())
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let (writer, reader, we_sas) = loop {
+                assert!(Instant::now() < deadline, "timed out waiting for WE peer");
+                if let Some(AcceptedHostPeer::DirectStream {
+                    writer,
+                    reader,
+                    is_encrypted,
+                    we_sas_code,
+                    ..
+                }) = listener
+                    .try_accept(|_| Err(std::io::Error::other("unexpected webrtc").into()))
+                    .unwrap()
+                {
+                    assert!(is_encrypted);
+                    break (writer, reader, we_sas_code.expect("WE SAS expected"));
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            let _ = reader.set_read_timeout(Some(Duration::from_secs(2)));
+            writer
+                .send_control(&ControlMessage::Ping {
+                    seq: 0,
+                    sent_ms: 999,
+                })
                 .unwrap();
-            sock.write_all(&ping_json).unwrap();
-
-            let dec_json = ControlMessage::AuthDecision {
-                accepted: true,
-                reason: None,
-                caps: LOCAL_CAPABILITIES,
-            }
-            .to_json_bytes()
-            .unwrap();
-            sock.write_all(b"WK").unwrap();
-            sock.write_all(&(dec_json.len() as u32).to_be_bytes())
+            writer
+                .send_control(&ControlMessage::AuthDecision {
+                    accepted: true,
+                    reason: None,
+                    caps: local_capabilities(),
+                })
                 .unwrap();
-            sock.write_all(&dec_json).unwrap();
-            sock.flush().unwrap();
             let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            we_sas
         });
 
         let mut probed = probe_direct_candidates(
             &[blackhole_addr, healthy_addr],
             "DesktopCtrl",
             Platform::Windows,
+            false,
             Duration::from_secs(2),
             Duration::from_millis(1200),
         )
-        .expect("probe should skip blackhole and succeed on healthy candidate");
+        .expect("probe should skip blackhole and succeed on healthy WE candidate");
 
         assert_eq!(probed.target, healthy_addr);
+        assert!(probed.is_encrypted);
         assert!(matches!(
             probed.first_packet,
             DirectPacket::Control(ControlMessage::Ping {
@@ -676,12 +718,71 @@ mod tests {
                 accepted: true,
                 caps,
                 ..
-            }) if caps == LOCAL_CAPABILITIES
+            }) if caps == local_capabilities()
         ));
 
         let _ = done_tx.send(());
         probed.writer.close();
         h_blackhole.join().unwrap();
-        h_healthy.join().unwrap();
+        let host_sas = h_healthy.join().unwrap();
+        assert_eq!(probed.sas_code, host_sas);
+    }
+
+    #[test]
+    fn direct_stream_liveness_probe_legacy_opt_in_reconnects_to_v13_host() {
+        // Simulates a legacy v1.3.2 Host that rejects unknown "WE" magic by closing socket #1,
+        // then accepts clean plaintext "WK" on socket #2.
+        let legacy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let legacy_addr = legacy.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let h_legacy = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = legacy.accept().unwrap();
+                let _ = sock.set_nodelay(true);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut magic = [0u8; 2];
+                if sock.read_exact(&mut magic).is_ok() && &magic == b"WE" {
+                    // Legacy v1.3.2 server doesn't recognize "WE", closes connection.
+                    continue;
+                }
+                let ping_json = ControlMessage::Ping {
+                    seq: 0,
+                    sent_ms: 777,
+                }
+                .to_json_bytes()
+                .unwrap();
+                sock.write_all(b"WK").unwrap();
+                sock.write_all(&(ping_json.len() as u32).to_be_bytes())
+                    .unwrap();
+                sock.write_all(&ping_json).unwrap();
+                sock.flush().unwrap();
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+                break;
+            }
+        });
+
+        let probed = probe_direct_candidates(
+            &[legacy_addr],
+            "DesktopCtrl",
+            Platform::Windows,
+            true,
+            Duration::from_secs(2),
+            Duration::from_millis(1200),
+        )
+        .expect("legacy opt-in should reconnect cleanly to v1.3.2 host");
+
+        assert_eq!(probed.target, legacy_addr);
+        assert!(!probed.is_encrypted);
+        assert!(matches!(
+            probed.first_packet,
+            DirectPacket::Control(ControlMessage::Ping {
+                seq: 0,
+                sent_ms: 777
+            })
+        ));
+
+        let _ = done_tx.send(());
+        probed.writer.close();
+        h_legacy.join().unwrap();
     }
 }

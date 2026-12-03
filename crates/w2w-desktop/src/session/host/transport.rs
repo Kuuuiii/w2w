@@ -17,8 +17,8 @@ use crate::session::network::now_unix_ms;
 /// Maximum buffered video frames in the host outbound writer queue (drops stale non-IDR frames).
 pub(crate) const HOST_MEDIA_QUEUE_CAPACITY: usize = 2;
 
-/// Maximum buffered 10ms audio frames in the host outbound writer queue (40ms ceiling; drops oldest).
-pub(crate) const HOST_AUDIO_QUEUE_CAPACITY: usize = 4;
+/// Maximum buffered audio frames in the host outbound writer queue (40ms @ 5ms/frame; drops oldest).
+pub(crate) const HOST_AUDIO_QUEUE_CAPACITY: usize = 8;
 
 /// Events forwarded from the blocking `w2w-host-reader` thread to the Host session worker.
 pub(crate) enum HostReaderEvent {
@@ -55,6 +55,7 @@ pub(crate) enum HostReaderEvent {
         channels: u8,
         codec: AudioCodec,
         frame_duration_ms: u16,
+        frame_duration_us: Option<u32>,
     },
     Disconnected(String),
 }
@@ -301,6 +302,7 @@ pub(crate) fn spawn_host_direct_threads(
                             max_refresh_hz,
                             supports_hevc,
                             supports_hdr10,
+                            ..
                         } => {
                             let _ = reader_tx_clone.send(HostReaderEvent::DisplayCapabilities {
                                 max_width,
@@ -346,6 +348,7 @@ pub(crate) fn spawn_host_direct_threads(
                             channels,
                             codec,
                             frame_duration_ms,
+                            frame_duration_us,
                         } => {
                             let _ = reader_tx_clone.send(HostReaderEvent::AudioConfig {
                                 enabled,
@@ -353,6 +356,7 @@ pub(crate) fn spawn_host_direct_threads(
                                 channels,
                                 codec,
                                 frame_duration_ms,
+                                frame_duration_us,
                             });
                         }
                         ControlMessage::Disconnect { reason } => {
@@ -466,8 +470,8 @@ mod tests {
         let video = MediaFrame::new(VideoCodec::Jpeg, true, 64, 64, 1, 100, vec![1, 2]).unwrap();
         q.push_media(video, &kf_req);
 
-        // Push 6 audio frames -> bounded cap 4 drops oldest 2 (seq 1, 2), retains seq 3..=6.
-        for seq in 1..=6u32 {
+        // Push 10 audio frames -> bounded cap 8 drops oldest 2 (seq 1, 2), retains seq 3..=10.
+        for seq in 1..=10u32 {
             let af = AudioFrame::new(
                 AudioCodec::Adpcm,
                 DEFAULT_AUDIO_CHANNELS,
@@ -493,7 +497,7 @@ mod tests {
                 ..
             }))
         ));
-        for expected_seq in 3..=6u32 {
+        for expected_seq in 3..=10u32 {
             match q.pop_next() {
                 Some(HostOutboundItem::Audio(af)) => assert_eq!(af.header.seq, expected_seq),
                 _ => panic!("expected audio seq {expected_seq}"),

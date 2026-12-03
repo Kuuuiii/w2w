@@ -10,8 +10,9 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+use super::hud::{D3d11EmbeddedHud, HUD_ROWS};
+use crate::logger::log_warn;
 use crate::win_com::d3d11::{
     compile_hlsl, D3d11Buffer, D3d11BufferDesc, D3d11Context, D3d11Device, D3d11PixelShader,
     D3d11RenderTargetView, D3d11SamplerDesc, D3d11SamplerState, D3d11ShaderResourceView,
@@ -192,11 +193,8 @@ impl WaitableHandle {
         }
     }
 
-    fn wait(&self, timeout_ms: u32) {
-        // SAFETY: `self.0` is an owned non-null Win32 waitable object handle.
-        unsafe {
-            let _ = WaitForSingleObject(self.0, timeout_ms);
-        }
+    fn raw(&self) -> HANDLE {
+        self.0
     }
 }
 
@@ -228,7 +226,11 @@ pub(super) struct D3d11Presenter {
     cached_tex_ptr: *mut c_void,
     srv_y: Option<D3d11ShaderResourceView>,
     srv_uv: Option<D3d11ShaderResourceView>,
+    hud: Option<D3d11EmbeddedHud>,
 }
+
+/// 3-buffer Flip-Discard swap-chain count eliminating pipeline bubbles at 240–360Hz VRR.
+pub(super) const SWAPCHAIN_BUFFER_COUNT: u32 = 3;
 
 impl D3d11Presenter {
     pub(super) fn new(
@@ -266,7 +268,7 @@ impl D3d11Presenter {
                 quality: 0,
             },
             buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            buffer_count: 2,
+            buffer_count: SWAPCHAIN_BUFFER_COUNT,
             scaling: DXGI_SCALING_STRETCH,
             swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             alpha_mode: DXGI_ALPHA_MODE_IGNORE,
@@ -307,6 +309,13 @@ impl D3d11Presenter {
             structure_byte_stride: 0,
         };
         let transform_cb = device.create_buffer(&cb_desc, Some(&init_bytes))?;
+        let hud = match D3d11EmbeddedHud::new(&device) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                log_warn("gpu_win", format!("Embedded D3D11 HUD init skipped: {err}"));
+                None
+            }
+        };
         shared_viewport.set(PresentedViewport::full_window(w, h));
 
         Ok(Self {
@@ -327,11 +336,18 @@ impl D3d11Presenter {
             cached_tex_ptr: null_mut(),
             srv_y: None,
             srv_uv: None,
+            hud,
         })
     }
 
     pub(super) fn allow_tearing(&self) -> bool {
         self.allow_tearing
+    }
+
+    /// Borrow the DXGI frame-latency waitable `HANDLE` for unified `MsgWaitForMultipleObjects`
+    /// waiting alongside Win32 input messages and `new_frame_event`.
+    pub(super) fn latency_waitable_raw(&self) -> Option<HANDLE> {
+        self.latency_waitable.as_ref().map(WaitableHandle::raw)
     }
 
     pub(super) fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -348,7 +364,13 @@ impl D3d11Presenter {
             DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
         };
         self.swap_chain
-            .resize_buffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, flags)
+            .resize_buffers(
+                SWAPCHAIN_BUFFER_COUNT,
+                w,
+                h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                flags,
+            )
             .map_err(|hr| format!("SwapChain ResizeBuffers failed: 0x{:08X}", hr as u32))?;
 
         self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swap_chain)?);
@@ -364,11 +386,8 @@ impl D3d11Presenter {
         video_h: u32,
         rotation_deg: u16,
         content_rect: [f32; 4],
+        hud_lines: Option<&[String; HUD_ROWS]>,
     ) -> Result<(), String> {
-        if let Some(waitable) = &self.latency_waitable {
-            waitable.wait(4);
-        }
-
         let Some(rtv) = self.rtv.as_ref() else {
             return Err("SwapChain back-buffer RTV unavailable".into());
         };
@@ -439,8 +458,14 @@ impl D3d11Presenter {
         self.context.ps_set_sampler(&self.sampler);
         self.context.draw(3, 0);
 
-        // Unbind SRVs so the decoder can safely overwrite the NV12 texture on the next frame.
+        // Unbind video SRVs so the decoder can safely overwrite the NV12 texture on the next frame.
         self.context.ps_unbind_shader_resources_2();
+
+        // Zero-DWM Embedded Telemetry HUD (1 single draw call, <= 13 KiB VRAM, 100% Independent Flip).
+        if let (Some(lines), Some(hud)) = (hud_lines, self.hud.as_mut()) {
+            hud.update_text(&self.context, lines);
+            hud.draw(&self.context, self.win_w, self.win_h);
+        }
 
         let flags = if self.allow_tearing {
             DXGI_PRESENT_ALLOW_TEARING

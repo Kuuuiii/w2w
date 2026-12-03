@@ -27,6 +27,11 @@ pub static ZH: Strings = Strings {
     audio_muted: "已静音",
     audio_badge: "音频",
 
+    // Transport Encryption & Legacy Interop
+    allow_legacy_plaintext_toggle: "允许旧版未加密 TCP 兼容 (v1.3.2)",
+    allow_legacy_plaintext_hint: "默认强制开启 WE AES-128-GCM 端到端加密并拒绝明文降级。仅在受信任的局域网/虚拟专网与 v1.3.2 旧版互通时开启。",
+    badge_unencrypted: "⚠ 未加密",
+
     // Active Sharing Banner
     banner_sharing_active: "● 正在共享屏幕",
     remote_controller_fallback: "远端主控",

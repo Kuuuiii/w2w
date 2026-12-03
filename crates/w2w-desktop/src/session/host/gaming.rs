@@ -10,14 +10,16 @@ use w2w_core::{
     derive_gaming_keys, probe_udp_peer, GamingKeypair, GamingUdpSocket, HighResPacer,
     HostConsentGuard,
 };
+#[cfg(not(target_os = "windows"))]
+use w2w_proto::CODEC_BIT_H264_8_420;
 use w2w_proto::{
-    hid_usage_to_win_vk, ControlMessage, GamingInputPacket, PointerAction, VideoCodec,
+    hid_usage_to_win_vk, ControlMessage, GamingInputPacket, PointerAction, VideoCodec, CAP_FEC_RS,
     CAP_UDP_MEDIA,
 };
 #[cfg(target_os = "windows")]
 use w2w_proto::{
-    MediaFrame, MediaFrameHeader, CAP_CODEC_HEVC, CAP_DISPLAY_INFO, FRAME_FLAG_GAMING_MODE,
-    FRAME_FLAG_KEYFRAME,
+    FrameTelemetryPacket, MediaFrame, MediaFrameHeader, CAP_CODEC_HEVC, CAP_DISPLAY_INFO,
+    CAP_INTRA_REFRESH, CAP_STAGE_TELEMETRY, FRAME_FLAG_GAMING_MODE, FRAME_FLAG_KEYFRAME,
 };
 
 #[cfg(target_os = "windows")]
@@ -71,6 +73,8 @@ pub(crate) struct PendingGamingOffer {
 pub(crate) struct HostGamingState {
     pub enabled: bool,
     pub target_fps: u16,
+    pub peer_max_width: u16,
+    pub peer_max_height: u16,
     pub peer_max_refresh_hz: u16,
     pub peer_supports_hevc: bool,
     pub selected_codec: VideoCodec,
@@ -94,6 +98,8 @@ pub(crate) struct HostGamingState {
     pub gpu_bitstream: Vec<u8>,
     #[cfg(target_os = "windows")]
     pub gpu_failed_notice: Option<String>,
+    #[cfg(target_os = "windows")]
+    pub last_telemetry_sent: Instant,
 }
 
 impl HostGamingState {
@@ -106,8 +112,10 @@ impl HostGamingState {
         };
         Self {
             enabled,
-            target_fps: local_hz.clamp(60, 240),
-            peer_max_refresh_hz: 240,
+            target_fps: local_hz.clamp(60, 360),
+            peer_max_width: 0,
+            peer_max_height: 0,
+            peer_max_refresh_hz: 360,
             peer_supports_hevc: false,
             selected_codec: VideoCodec::H264,
             peer_ip: None,
@@ -126,12 +134,14 @@ impl HostGamingState {
             gpu_bitstream: Vec::with_capacity(512 * 1024),
             #[cfg(target_os = "windows")]
             gpu_failed_notice: None,
+            #[cfg(target_os = "windows")]
+            last_telemetry_sent: Instant::now() - Duration::from_secs(1),
         }
     }
 
     pub fn effective_target_fps(&self) -> u16 {
         let (_w, _h, local_hz) = detect_local_display_capabilities();
-        local_hz.min(self.peer_max_refresh_hz).clamp(60, 240)
+        local_hz.min(self.peer_max_refresh_hz).clamp(60, 360)
     }
 
     /// Standard Mode target FPS constrained by both local display and peer `DisplayCapabilities`.
@@ -205,7 +215,9 @@ impl HostGamingState {
             ch.shutdown();
         }
         self.peer_ip = None;
-        self.peer_max_refresh_hz = 240;
+        self.peer_max_width = 0;
+        self.peer_max_height = 0;
+        self.peer_max_refresh_hz = 360;
         self.peer_supports_hevc = false;
         self.selected_codec = VideoCodec::H264;
         #[cfg(target_os = "windows")]
@@ -213,16 +225,48 @@ impl HostGamingState {
     }
 }
 
-/// Build the local `ControlMessage::DisplayCapabilities` advertisement.
+/// Build the local `ControlMessage::DisplayCapabilities` advertisement with dynamically probed
+/// asymmetric encoder/decoder capabilities (zero static lying about HEVC/HDR10/GDR).
 pub(crate) fn local_display_capabilities_msg() -> ControlMessage {
     let (w, h, hz) = detect_local_display_capabilities();
     #[cfg(target_os = "windows")]
-    let (supports_hevc, supports_hdr10) = {
+    let (
+        supports_hevc,
+        supports_hdr10,
+        enc_codecs,
+        dec_codecs,
+        hdr10_display,
+        supports_gdr_enc,
+        supports_gdr_dec,
+    ) = {
         let caps = crate::gpu_win::probe_hw_video_capabilities();
-        (caps.hevc_hw_dec, true)
+        (
+            caps.hevc_hw_dec,
+            caps.hdr10_display,
+            caps.enc_codecs,
+            caps.dec_codecs,
+            caps.hdr10_display,
+            caps.supports_gdr_enc,
+            caps.supports_gdr_dec,
+        )
     };
     #[cfg(not(target_os = "windows"))]
-    let (supports_hevc, supports_hdr10) = (false, false);
+    let (
+        supports_hevc,
+        supports_hdr10,
+        enc_codecs,
+        dec_codecs,
+        hdr10_display,
+        supports_gdr_enc,
+        supports_gdr_dec,
+    ) = {
+        let h264_bit = if crate::codec::is_h264_compiled() {
+            CODEC_BIT_H264_8_420
+        } else {
+            0
+        };
+        (false, false, h264_bit, h264_bit, false, false, false)
+    };
 
     ControlMessage::DisplayCapabilities {
         max_width: w,
@@ -230,6 +274,12 @@ pub(crate) fn local_display_capabilities_msg() -> ControlMessage {
         max_refresh_hz: hz.clamp(30, 360),
         supports_hevc,
         supports_hdr10,
+        enc_codecs,
+        dec_codecs,
+        hdr10_display,
+        supports_gdr_enc,
+        supports_gdr_dec,
+        gamepad_backend: String::new(),
     }
 }
 
@@ -289,7 +339,7 @@ pub(crate) fn handle_gaming_mode_config(
 ) {
     gaming.enabled = enabled;
     shared.gaming.enabled.store(enabled, Ordering::Relaxed);
-    gaming.peer_max_refresh_hz = target_fps.clamp(30, 240);
+    gaming.peer_max_refresh_hz = target_fps.clamp(30, 360);
     gaming.target_fps = gaming.effective_target_fps();
     if preferred_codec == VideoCodec::Hevc {
         gaming.peer_supports_hevc = true;
@@ -378,7 +428,7 @@ pub(crate) fn handle_gaming_channel_offer(
         shared.gaming.enabled.store(true, Ordering::Relaxed);
         shared.update_lan_discovery_pause();
     }
-    gaming.peer_max_refresh_hz = offer.req_fps.clamp(30, 240);
+    gaming.peer_max_refresh_hz = offer.req_fps.clamp(30, 360);
     if offer.preferred_codec == VideoCodec::Hevc {
         gaming.peer_supports_hevc = true;
     }
@@ -426,6 +476,7 @@ pub(crate) fn handle_gaming_channel_offer(
             let t_kf = Arc::clone(keyframe_requested);
             let t_label = active_transport_label.to_string();
             let gaming_enabled = gaming.enabled;
+            let use_rs_fec = (effective_caps & CAP_FEC_RS) != 0;
             let init_bitrate_kbps = if gaming_enabled {
                 offer.req_bitrate_kbps.clamp(4_000, 80_000)
             } else {
@@ -460,6 +511,7 @@ pub(crate) fn handle_gaming_channel_offer(
                                 Arc::clone(&t_kf),
                             ) {
                                 Ok(mut chan) => {
+                                    chan.set_use_rs_fec(use_rs_fec);
                                     let prev = {
                                         let Ok(mut g) = t_udp_slot.lock() else {
                                             chan.shutdown();
@@ -559,7 +611,18 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
     stat_bytes: &mut usize,
 ) -> bool {
     if gaming.gpu_capturer.is_none() && gaming.gpu_failed_notice.is_none() {
-        match crate::gpu_win::ZeroCopyDxgiCapturer::new(1920, 1080) {
+        let (local_w, local_h, _local_hz) = detect_local_display_capabilities();
+        let mut cap_w = (local_w as u32).max(640);
+        let mut cap_h = (local_h as u32).max(360);
+        if gaming.peer_max_width >= 640 && gaming.peer_max_height >= 360 {
+            cap_w = cap_w.min(gaming.peer_max_width as u32);
+            cap_h = cap_h.min(gaming.peer_max_height as u32);
+        }
+        // Keep NV12 dimensions even-aligned and safely within H.264/HEVC HW MFT bounds (up to 4K).
+        cap_w = (cap_w.clamp(640, 3840)) & !1;
+        cap_h = (cap_h.clamp(360, 2160)) & !1;
+
+        match crate::gpu_win::ZeroCopyDxgiCapturer::new(cap_w, cap_h) {
             Ok(zc) => {
                 gaming.gpu_capturer = Some(zc);
                 let mut h = shared.host.lock().unwrap();
@@ -590,6 +653,7 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
     }
 
     let desired_codec = gaming.preferred_hw_codec(effective_caps);
+    let cap_t0 = Instant::now();
     let acquired = if let Some(zc) = gaming.gpu_capturer.as_mut() {
         let external_kf = keyframe_requested.swap(false, Ordering::AcqRel);
         if external_kf {
@@ -618,6 +682,7 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
     } else {
         None
     };
+    let capture_us = cap_t0.elapsed().as_micros().min(u16::MAX as u128) as u16;
 
     let Some((nv12, force_kf, d3d_device)) = acquired else {
         return true;
@@ -649,7 +714,11 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
                 bitrate_bps: init_bps,
             },
         ) {
-            Ok(enc_hw) => {
+            Ok(mut enc_hw) => {
+                let hw = crate::gpu_win::probe_hw_video_capabilities();
+                if hw.supports_gdr_enc && (effective_caps & CAP_INTRA_REFRESH) != 0 {
+                    let _ = enc_hw.configure_gdr(10);
+                }
                 let pipe = format!("DXGI+{}", enc_hw.mft_name());
                 let clabel = codec_display_name(enc_hw.codec()).to_string();
                 gaming.gpu_encoder = Some(enc_hw);
@@ -703,10 +772,12 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
         });
     mf_enc.set_bitrate_live(live_target_bps);
 
+    let enc_t0 = Instant::now();
     let Ok(is_kf) = mf_enc.encode_vram_nv12(&nv12.texture, force_kf, &mut gaming.gpu_bitstream)
     else {
         return true;
     };
+    let encode_us = enc_t0.elapsed().as_micros().min(u16::MAX as u128) as u16;
     if gaming.gpu_bitstream.is_empty() {
         return true;
     }
@@ -746,7 +817,7 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
     let send_res: Result<(), String> = {
         let mut udp_guard = gaming.udp_channel.lock().unwrap();
         if let Some(udp_ch) = udp_guard.as_mut() {
-            udp_ch.send_encoded_frame(
+            let res = udp_ch.send_encoded_frame(
                 *frame_seq,
                 enc_codec.as_u8(),
                 flags,
@@ -754,7 +825,21 @@ pub(crate) fn tick_windows_gpu_gaming_frame(
                 dims.1,
                 now_unix_us(),
                 &gaming.gpu_bitstream,
-            )
+            );
+            if res.is_ok()
+                && (effective_caps & CAP_STAGE_TELEMETRY) != 0
+                && gaming.last_telemetry_sent.elapsed() >= Duration::from_millis(66)
+            {
+                gaming.last_telemetry_sent = Instant::now();
+                let _ = udp_ch.send_frame_telemetry(FrameTelemetryPacket {
+                    frame_seq: *frame_seq,
+                    capture_us,
+                    encode_us,
+                    host_queue_us: udp_ch.last_host_queue_us(),
+                    enc_bitrate_kbps: live_target_bps / 1000,
+                });
+            }
+            res
         } else {
             drop(udp_guard);
             if let Some(transport) = active_transport.as_mut() {

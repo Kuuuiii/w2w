@@ -1,16 +1,17 @@
 # Security Policy
 
-## 1. Honest Transport Encryption Matrix (`v1.2.0`)
+## 1. Honest Transport Encryption Matrix (`v1.4.0`)
 
-w2w supports three distinct transport paths across different network environments. Each path's cryptographic protection is explicitly documented below so users can make informed deployment decisions:
+w2w supports four transport paths across different network environments. Each path's cryptographic protection and default policy is explicitly documented below:
 
 | Transport Path | Wire Protocol | Encryption & Authentication | Recommended Network Scope |
 |---|---|---|---|
+| **DirectStream TCP AEAD (`"WE"`, Default)** | `"WE"` 1-RTT 89B Hello + 32 KiB chunked AEAD records (`Control`, `Media`, `Audio`) | **End-to-End Encrypted (Fail-Closed Default): P-256 ECDH + RFC 5869 HKDF-SHA256** (transcript hash binds both 89B Hellos including protocol version, role flags, 65B uncompressed SEC1 pubkeys, 16B random nonces, and 4B capability masks) + **AES-128-GCM** (`<= 32 KiB` chunks with per-chunk 12B nonce & 10B AAD) + **Transcript-Hash-bound 4-digit SAS** (prevents MITM capability stripping) | LAN, IPv6, Overlay VPN, direct routed TCP |
 | **Desktop WebRTC (`str0m`)** | ICE + DTLS-SRTP + SCTP DataChannel | **End-to-End Encrypted (DTLS-SRTP)** with ephemeral certificates and DTLS fingerprint verification via signaling | Public Internet (offline code `w2w1:...`), untrusted Wi-Fi, LAN, Overlay |
-| **Gaming Mode Direct UDP** | `"W2U"` (media / FEC / NACK / audio) & `"W2I"` (24B binary input) | **End-to-End Encrypted: P-256 ECDH + RFC 5869 HKDF-SHA256** (salt bound to `"w2w-gaming-v1:" \|\| sas_code`, info bound to both SEC1 public keys) + **AES-128-GCM** (12B envelope header authenticated as AAD) + **64-packet sliding-window anti-replay filter** | LAN, Overlay, direct routed UDP |
-| **Legacy DirectStream TCP** | `"WK"` (control), `"W2"` (video), `"WA"` (audio) | **Cleartext TCP** (no application-layer TLS/AEAD yet) | **Trusted private LAN or encrypted Overlay VPN only** (Tailscale / WireGuard / EasyTier / ZeroTier) |
+| **Gaming Mode Direct UDP** | `"W2U"` (media / Cauchy RS-FEC `0x08` / XOR FEC / NACK / 5ms audio / `0x0C` telemetry) & `"W2I"` (24B binary input) | **End-to-End Encrypted: P-256 ECDH + RFC 5869 HKDF-SHA256** (salt bound to `"w2w-gaming-v1:" \|\| sas_code`, info bound to both SEC1 public keys) + **AES-128-GCM** (12B envelope header authenticated as AAD) + **64-packet sliding-window anti-replay filter** | LAN, Overlay, direct routed UDP |
+| **Legacy DirectStream TCP (Opt-In Only)** | `"WK"` (control), `"W2"` (video), `"WA"` (audio) | **Cleartext TCP — Disabled by Default (Fail-Closed)**. Only permitted when the user explicitly toggles *Allow legacy unencrypted TCP (v1.3.2)*; both Host and Controller display a prominent amber **⚠ UNENCRYPTED** warning badge | **Trusted private LAN or encrypted Overlay VPN only** (Tailscale / WireGuard / EasyTier / ZeroTier) when interoperating with v1.3.x peers |
 
-> **Roadmap Notice**: Application-layer TLS / AEAD encapsulation for DirectStream TCP is planned for a future release. Until then, do **not** expose DirectStream TCP directly over untrusted public networks without an encrypted Overlay tunnel (e.g., WireGuard / Tailscale / EasyTier) or use the DTLS-SRTP WebRTC path.
+> **Fail-Closed & Anti-DoS Policy (`v1.4.0`)**: By default, `w2w` rejects raw unencrypted `"WK"`/`"W2"`/`"WA"` connections without silent downgrade. Unauthenticated DirectStream handshakes enforce a strict **3-second** read/write timeout, a cap of **4 concurrent unauthenticated handshakes**, and a **3-failure → 30-second per-IP cooldown** via `WeRateLimiter`.
 
 ---
 
@@ -42,9 +43,9 @@ w2w supports three distinct transport paths across different network environment
 
 | Version | Security Support Status |
 |---|---|
-| `1.2.x` | Supported (active) |
-| `1.1.x` | Upgrade to `1.2.x` recommended |
-| `< 1.1.0` | End of life |
+| `1.4.x` | Supported (active) |
+| `1.3.x` | Upgrade to `1.4.x` recommended (`"WE"` TCP AEAD default) |
+| `< 1.3.0` | End of life |
 
 ---
 

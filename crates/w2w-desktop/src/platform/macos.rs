@@ -1,21 +1,19 @@
-//! macOS screen capture and input injection via standard CoreGraphics / CoreFoundation FFI,
-//! with RAII guards (`CgImage`, `CfData`, `CgEvent`) and locale/config helpers.
+//! macOS screen capture (ScreenCaptureKit via `crate::gpu_macos::MacSckCapturer`) and
+//! CoreGraphics `CGEventPost` input injection (including Gaming Mode relative mouse deltas),
+//! plus ProMotion display metrics and locale/config helpers.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null;
 
-use w2w_proto::{AndroidNavButton, PointerAction};
+use w2w_proto::{hid_usage_to_win_vk, AndroidNavButton, GamingInputPacket, PointerAction};
 
 use super::{
-    InputInjector, PixelFormat, PlatformError, ScreenCapturer, ScreenFrame, MOD_ALT, MOD_CTRL,
-    MOD_META, MOD_SHIFT,
+    CaptureOutcome, InputInjector, PixelFormat, PlatformError, ScreenCapturer, ScreenFrame,
+    MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
 };
 
 type CGDirectDisplayID = u32;
-type CGImageRef = *const c_void;
-type CGDataProviderRef = *const c_void;
-type CFDataRef = *const c_void;
 type CFTypeRef = *const c_void;
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
@@ -51,6 +49,9 @@ const K_CG_MOUSE_BUTTON_LEFT: CGMouseButton = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: CGMouseButton = 1;
 const K_CG_MOUSE_BUTTON_CENTER: CGMouseButton = 2;
 
+const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
 const K_CG_EVENT_FLAG_MASK_SHIFT: CGEventFlags = 0x0002_0000;
 const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
@@ -61,14 +62,9 @@ extern "C" {
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
-    fn CGDisplayCreateImage(display: CGDirectDisplayID) -> CGImageRef;
-    fn CGImageGetWidth(image: CGImageRef) -> usize;
-    fn CGImageGetHeight(image: CGImageRef) -> usize;
-    fn CGImageGetBytesPerRow(image: CGImageRef) -> usize;
-    fn CGImageGetDataProvider(image: CGImageRef) -> CGDataProviderRef;
-    fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
-    fn CGImageRelease(image: CGImageRef);
 
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: CGEventType,
@@ -87,95 +83,13 @@ extern "C" {
         key_down: bool,
     ) -> CGEventRef;
     fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
-    fn CFDataGetLength(the_data: CFDataRef) -> isize;
     fn CFRelease(cf: CFTypeRef);
-}
-
-/// RAII guard for an owned `CGImageRef`; calls `CGImageRelease` on drop.
-struct CgImage(CGImageRef);
-
-impl CgImage {
-    fn capture_display(display_id: CGDirectDisplayID) -> Option<Self> {
-        // SAFETY: `CGDisplayCreateImage` returns an owned `CGImageRef` or null.
-        let raw = unsafe { CGDisplayCreateImage(display_id) };
-        if raw.is_null() {
-            None
-        } else {
-            Some(Self(raw))
-        }
-    }
-
-    fn width(&self) -> usize {
-        // SAFETY: `self.0` is a valid non-null `CGImageRef`.
-        unsafe { CGImageGetWidth(self.0) }
-    }
-
-    fn height(&self) -> usize {
-        // SAFETY: `self.0` is a valid non-null `CGImageRef`.
-        unsafe { CGImageGetHeight(self.0) }
-    }
-
-    fn bytes_per_row(&self) -> usize {
-        // SAFETY: `self.0` is a valid non-null `CGImageRef`.
-        unsafe { CGImageGetBytesPerRow(self.0) }
-    }
-
-    fn copy_data(&self) -> Option<CfData> {
-        // SAFETY: `self.0` is a valid non-null `CGImageRef`; provider is borrowed from `self.0`.
-        let provider = unsafe { CGImageGetDataProvider(self.0) };
-        if provider.is_null() {
-            return None;
-        }
-        // SAFETY: `CGDataProviderCopyData` returns an owned `CFDataRef` or null.
-        let cf_data = unsafe { CGDataProviderCopyData(provider) };
-        if cf_data.is_null() {
-            None
-        } else {
-            Some(CfData(cf_data))
-        }
-    }
-}
-
-impl Drop for CgImage {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is an owned non-null `CGImageRef`.
-        unsafe {
-            CGImageRelease(self.0);
-        }
-    }
-}
-
-/// RAII guard for an owned `CFDataRef`; calls `CFRelease` on drop.
-struct CfData(CFDataRef);
-
-impl CfData {
-    fn as_slice(&self) -> Option<&[u8]> {
-        // SAFETY: `self.0` is a valid non-null `CFDataRef` whose bytes remain immutable until drop.
-        unsafe {
-            let ptr = CFDataGetBytePtr(self.0);
-            let len = CFDataGetLength(self.0);
-            if ptr.is_null() || len < 0 {
-                None
-            } else {
-                Some(std::slice::from_raw_parts(ptr, len as usize))
-            }
-        }
-    }
-}
-
-impl Drop for CfData {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is an owned non-null `CFDataRef`.
-        unsafe {
-            CFRelease(self.0);
-        }
-    }
 }
 
 /// RAII guard for an owned `CGEventRef`; calls `CFRelease` on drop.
@@ -190,10 +104,22 @@ impl CgEvent {
         }
     }
 
+    fn location(&self) -> CGPoint {
+        // SAFETY: `self.0` is a valid non-null `CGEventRef`.
+        unsafe { CGEventGetLocation(self.0) }
+    }
+
     fn set_flags(&self, flags: CGEventFlags) {
         // SAFETY: `self.0` is a valid non-null `CGEventRef`.
         unsafe {
             CGEventSetFlags(self.0, flags);
+        }
+    }
+
+    fn set_integer_field(&self, field: u32, value: i64) {
+        // SAFETY: `self.0` is a valid non-null `CGEventRef`.
+        unsafe {
+            CGEventSetIntegerValueField(self.0, field, value);
         }
     }
 
@@ -214,68 +140,70 @@ impl Drop for CgEvent {
     }
 }
 
-/// macOS CoreGraphics primary display capturer.
+/// macOS ScreenCaptureKit primary display capturer (macOS 12.3+, replaces removed `CGDisplayCreateImage`).
 pub struct MacScreenCapturer {
-    display_id: CGDirectDisplayID,
+    inner: crate::gpu_macos::MacSckCapturer,
+    first_frame_seen: bool,
 }
 
 impl MacScreenCapturer {
     pub fn new() -> Result<Self, PlatformError> {
-        // SAFETY: `CGMainDisplayID` is a stateless CoreGraphics query.
-        let display_id = unsafe { CGMainDisplayID() };
-        if display_id == 0 {
-            return Err(PlatformError::DisplayUnavailable(
-                "CGMainDisplayID returned 0".into(),
-            ));
-        }
-        Ok(Self { display_id })
+        let (_, _, hz) = crate::gpu_macos::display_metrics();
+        let inner = crate::gpu_macos::MacSckCapturer::new(hz as u32, false)
+            .map_err(PlatformError::CaptureFailed)?;
+        Ok(Self {
+            inner,
+            first_frame_seen: false,
+        })
     }
 }
 
 impl ScreenCapturer for MacScreenCapturer {
     fn capture_frame(&mut self) -> Result<ScreenFrame, PlatformError> {
-        let image = CgImage::capture_display(self.display_id).ok_or_else(|| {
-            PlatformError::CaptureFailed(
-                "CGDisplayCreateImage returned null (check Screen Recording permission)".into(),
-            )
-        })?;
-        let width = image.width();
-        let height = image.height();
-        let bytes_per_row = image.bytes_per_row();
-        if width == 0 || height == 0 {
-            return Err(PlatformError::CaptureFailed(
-                "CGImage dimensions are zero".into(),
-            ));
+        let wait_ms = if self.first_frame_seen { 50 } else { 500 };
+        match self
+            .inner
+            .copy_latest_rgba(wait_ms)
+            .map_err(PlatformError::CaptureFailed)?
+        {
+            Some((width, height, rgba)) => {
+                self.first_frame_seen = true;
+                ScreenFrame::new_with_format(width, height, PixelFormat::Rgba, rgba)
+            }
+            None => Err(PlatformError::CaptureFailed(
+                "ScreenCaptureKit produced no frame within timeout (check Screen Recording permission)"
+                    .into(),
+            )),
         }
+    }
 
-        let cf_data = image.copy_data().ok_or_else(|| {
-            PlatformError::CaptureFailed("CGDataProviderCopyData returned null".into())
-        })?;
-        let raw = cf_data
-            .as_slice()
-            .ok_or_else(|| PlatformError::CaptureFailed("CFDataGetBytePtr returned null".into()))?;
-        let required = height.saturating_sub(1) * bytes_per_row + width * 4;
-        if raw.len() < required {
-            return Err(PlatformError::CaptureFailed(
-                "CFData buffer shorter than expected display image".into(),
-            ));
+    fn capture_frame_if_changed(&mut self) -> Result<CaptureOutcome, PlatformError> {
+        let wait_ms = if self.first_frame_seen { 0 } else { 250 };
+        match self
+            .inner
+            .copy_latest_rgba(wait_ms)
+            .map_err(PlatformError::CaptureFailed)?
+        {
+            Some((width, height, rgba)) => {
+                self.first_frame_seen = true;
+                Ok(CaptureOutcome::Frame(ScreenFrame::new_with_format(
+                    width,
+                    height,
+                    PixelFormat::Rgba,
+                    rgba,
+                )?))
+            }
+            None => Ok(CaptureOutcome::Unchanged),
         }
-
-        let row_bytes = width * 4;
-        let mut bgra = Vec::with_capacity(row_bytes * height);
-        for y in 0..height {
-            let row_start = y * bytes_per_row;
-            bgra.extend_from_slice(&raw[row_start..row_start + row_bytes]);
-        }
-        ScreenFrame::new_with_format(width as u32, height as u32, PixelFormat::Bgra, bgra)
     }
 
     fn backend_name(&self) -> &'static str {
-        "macos-coregraphics"
+        "macos-screencapturekit"
     }
 }
 
-/// macOS CoreGraphics `CGEventPost` input injector with held mouse button drag tracking.
+/// macOS CoreGraphics `CGEventPost` input injector with held mouse button drag tracking
+/// and Gaming Mode relative mouse delta (`kCGMouseEventDeltaX` / `kCGMouseEventDeltaY`) support.
 pub struct MacInputInjector {
     /// Bitmask of currently pressed mouse buttons: bit 0 = left, bit 1 = right, bit 2 = middle/other.
     held_buttons: u8,
@@ -291,6 +219,29 @@ impl MacInputInjector {
             1 => 1 << 1,
             2 => 1 << 2,
             _ => 1 << 0,
+        }
+    }
+
+    fn logical_display_size() -> (f64, f64) {
+        // SAFETY: Stateless CoreGraphics main display point-dimension queries.
+        unsafe {
+            let display = CGMainDisplayID();
+            (
+                CGDisplayPixelsWide(display).max(1) as f64,
+                CGDisplayPixelsHigh(display).max(1) as f64,
+            )
+        }
+    }
+
+    fn current_cursor_location() -> CGPoint {
+        // SAFETY: `CGEventCreate(NULL)` returns an owned dummy `CGEventRef` holding current cursor location.
+        if let Some(ev) = unsafe { CgEvent::from_raw(CGEventCreate(null())) } {
+            return ev.location();
+        }
+        let (w, h) = Self::logical_display_size();
+        CGPoint {
+            x: w * 0.5,
+            y: h * 0.5,
         }
     }
 
@@ -311,6 +262,38 @@ impl MacInputInjector {
         let ev =
             unsafe { CgEvent::from_raw(CGEventCreateMouseEvent(null(), ev_type, point, cg_btn)) };
         if let Some(ev) = ev {
+            ev.post();
+        }
+    }
+
+    fn post_mouse_rel(
+        ev_type: CGEventType,
+        point: CGPoint,
+        cg_btn: CGMouseButton,
+        dx: i32,
+        dy: i32,
+    ) {
+        // SAFETY: `CGEventCreateMouseEvent` returns an owned `CGEventRef` wrapped in RAII `CgEvent`.
+        let ev =
+            unsafe { CgEvent::from_raw(CGEventCreateMouseEvent(null(), ev_type, point, cg_btn)) };
+        if let Some(ev) = ev {
+            ev.set_integer_field(K_CG_MOUSE_EVENT_DELTA_X, dx as i64);
+            ev.set_integer_field(K_CG_MOUSE_EVENT_DELTA_Y, dy as i64);
+            ev.post();
+        }
+    }
+
+    fn post_scroll(lines: i32) {
+        // SAFETY: `CGEventCreateScrollWheelEvent` returns an owned `CGEventRef` wrapped in RAII `CgEvent`.
+        let scroll_ev = unsafe {
+            CgEvent::from_raw(CGEventCreateScrollWheelEvent(
+                null(),
+                K_CG_SCROLL_EVENT_UNIT_LINE,
+                1,
+                lines,
+            ))
+        };
+        if let Some(ev) = scroll_ev {
             ev.post();
         }
     }
@@ -344,14 +327,7 @@ impl InputInjector for MacInputInjector {
         button: u8,
         delta_y: f32,
     ) -> Result<(), PlatformError> {
-        // SAFETY: Stateless CoreGraphics main display size queries.
-        let (width, height) = unsafe {
-            let display = CGMainDisplayID();
-            (
-                CGDisplayPixelsWide(display).max(1) as f64,
-                CGDisplayPixelsHigh(display).max(1) as f64,
-            )
-        };
+        let (width, height) = Self::logical_display_size();
         let point = CGPoint {
             x: (x_norm.clamp(0.0, 1.0) as f64) * (width - 1.0),
             y: (y_norm.clamp(0.0, 1.0) as f64) * (height - 1.0),
@@ -383,18 +359,7 @@ impl InputInjector for MacInputInjector {
             PointerAction::Scroll => {
                 Self::post_mouse(K_CG_EVENT_MOUSE_MOVED, point, K_CG_MOUSE_BUTTON_LEFT);
                 let lines = (delta_y * 3.0).round() as i32;
-                // SAFETY: `CGEventCreateScrollWheelEvent` returns an owned `CGEventRef` wrapped in RAII `CgEvent`.
-                let scroll_ev = unsafe {
-                    CgEvent::from_raw(CGEventCreateScrollWheelEvent(
-                        null(),
-                        K_CG_SCROLL_EVENT_UNIT_LINE,
-                        1,
-                        lines,
-                    ))
-                };
-                if let Some(ev) = scroll_ev {
-                    ev.post();
-                }
+                Self::post_scroll(lines);
             }
         }
         Ok(())
@@ -447,23 +412,100 @@ impl InputInjector for MacInputInjector {
         Ok(())
     }
 
+    fn inject_gaming_input(&mut self, pkt: &GamingInputPacket) -> Result<(), PlatformError> {
+        match *pkt {
+            GamingInputPacket::MouseRel {
+                dx,
+                dy,
+                buttons_mask,
+                changed_mask,
+                wheel_v,
+                ..
+            } => {
+                let (width, height) = Self::logical_display_size();
+                let cur = Self::current_cursor_location();
+                let target = CGPoint {
+                    x: (cur.x + dx as f64).clamp(0.0, (width - 1.0).max(0.0)),
+                    y: (cur.y + dy as f64).clamp(0.0, (height - 1.0).max(0.0)),
+                };
+
+                if dx != 0 || dy != 0 {
+                    let (ev_type, cg_btn) = self.move_event_for_held();
+                    Self::post_mouse_rel(ev_type, target, cg_btn, dx, dy);
+                }
+
+                for bit in 0..3u8 {
+                    let mask = 1u8 << bit;
+                    if (changed_mask & mask) != 0 {
+                        let down = (buttons_mask & mask) != 0;
+                        if down {
+                            self.held_buttons |= Self::button_bit(bit);
+                        } else {
+                            self.held_buttons &= !Self::button_bit(bit);
+                        }
+                        let (ev_type, cg_btn) = match (bit, down) {
+                            (1, true) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
+                            (1, false) => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
+                            (2, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
+                            (2, false) => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
+                            (_, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
+                            (_, false) => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
+                        };
+                        Self::post_mouse(ev_type, target, cg_btn);
+                    }
+                }
+
+                if wheel_v != 0 {
+                    let mut lines = ((wheel_v as f32 / 120.0) * 3.0).round() as i32;
+                    if lines == 0 {
+                        lines = wheel_v.signum() as i32;
+                    }
+                    Self::post_scroll(lines);
+                }
+                Ok(())
+            }
+            GamingInputPacket::MouseAbs {
+                x_u16,
+                y_u16,
+                action,
+                button,
+                wheel_v,
+                ..
+            } => {
+                let x = (x_u16 as f32) / 65535.0;
+                let y = (y_u16 as f32) / 65535.0;
+                let act = match action {
+                    1 => PointerAction::Down,
+                    2 => PointerAction::Up,
+                    3 => PointerAction::Scroll,
+                    _ => PointerAction::Move,
+                };
+                self.inject_pointer(act, x, y, button, wheel_v as f32 / 120.0)
+            }
+            GamingInputPacket::KeyScan {
+                hid_usage,
+                pressed,
+                modifiers,
+                ..
+            } => {
+                let vk = hid_usage_to_win_vk(hid_usage) as u32;
+                if vk != 0 {
+                    self.inject_key(vk, pressed, modifiers)?;
+                }
+                Ok(())
+            }
+            GamingInputPacket::GamepadState { .. } => Ok(()),
+        }
+    }
+
     fn backend_name(&self) -> &'static str {
         "macos-cgevent"
     }
 }
 
-/// Detect primary macOS display `(width, height, refresh_hz)`.
+/// Detect primary macOS display physical `(width, height, refresh_hz)` (supports 120Hz ProMotion).
 pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
-    // SAFETY: Stateless CoreGraphics main display dimension queries.
-    unsafe {
-        let display = CGMainDisplayID();
-        if display != 0 {
-            let w = CGDisplayPixelsWide(display).clamp(320, u16::MAX as usize) as u16;
-            let h = CGDisplayPixelsHigh(display).clamp(240, u16::MAX as usize) as u16;
-            return (w, h, 60);
-        }
-    }
-    (1920, 1080, 60)
+    crate::gpu_macos::display_metrics()
 }
 
 /// Detect the macOS preferred user language via `defaults read -g AppleLanguages`.
