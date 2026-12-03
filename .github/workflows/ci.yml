@@ -213,3 +213,29 @@ jobs:
           path: android/app/build/outputs/apk/debug/*.apk
           retention-days: 7
           if-no-files-found: error
+
+  ios-ci:
+    name: iOS W2wCoreKit Swift Tests & Simulator Build
+    needs: hygiene-check
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Run W2wCoreKit SwiftPM unit tests
+        working-directory: ios/W2wCoreKit
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project and build unsigned iOS Simulator target
+        working-directory: ios
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project W2wIOS.xcodeproj \
+            -scheme W2wApp \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

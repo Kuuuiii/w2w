@@ -32,6 +32,7 @@ SCAN_TARGETS = [
     "docs",
     "crates",
     "android",
+    "ios",
     "packaging",
     ".github",
 ]
@@ -70,6 +71,9 @@ TEXT_EXTENSIONS = {
     ".kt",
     ".kts",
     ".java",
+    ".swift",
+    ".strings",
+    ".entitlements",
     ".xml",
     ".plist",
     ".desktop",
@@ -257,6 +261,42 @@ def check_macos_plist(repo_root: Path) -> list[str]:
     return []
 
 
+def check_ios_plists(repo_root: Path) -> list[str]:
+    findings: list[str] = []
+    app_plist = repo_root / "ios" / "W2wApp" / "Info.plist"
+    ext_plist = repo_root / "ios" / "W2wBroadcastExtension" / "Info.plist"
+    for plist_path, req_keys in [
+        (
+            app_plist,
+            [
+                "NSLocalNetworkUsageDescription",
+                "NSCameraUsageDescription",
+            ],
+        ),
+        (
+            ext_plist,
+            [
+                "NSExtension",
+            ],
+        ),
+    ]:
+        if not plist_path.exists():
+            findings.append(f"Missing {plist_path.relative_to(repo_root).as_posix()}")
+            continue
+        try:
+            with plist_path.open("rb") as f:
+                data = plistlib.load(f)
+        except Exception as exc:
+            findings.append(f"Invalid {plist_path.relative_to(repo_root).as_posix()} XML: {exc}")
+            continue
+        missing = [k for k in req_keys if not data.get(k)]
+        if missing:
+            findings.append(
+                f"{plist_path.relative_to(repo_root).as_posix()} missing required keys: {', '.join(missing)}"
+            )
+    return findings
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="w2w repository & release hygiene checker")
     parser.add_argument("--repo-root", default=".", help="Path to repository root (default: .)")
@@ -273,6 +313,7 @@ def main() -> int:
     errors.extend(check_hardcoded_paths(repo_root))
     errors.extend(check_git_tracked_privacy(repo_root))
     errors.extend(check_macos_plist(repo_root))
+    errors.extend(check_ios_plists(repo_root))
 
     if args.scan_dir:
         errors.extend(check_directory_privacy(Path(args.scan_dir).resolve()))

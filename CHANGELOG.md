@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] - 2026-12-03
+
+### Added
+- **5-Platform Interoperability — Native iOS & iPadOS Client (`ios/`, iOS 16.0+)**:
+  - **`W2wCoreKit` (Pure SwiftPM Library, Zero External Dependencies)**: Byte-for-byte wire parity with Rust (`w2w-proto`) and Android Kotlin across big-endian `"W2"` (24 B), `"WK"` (6 B), `"WA"` (20 B), `"W2U"` / `"W2I"` encrypted Gaming UDP (`CryptoKit` P-256 ECDH 65 B SEC1 `x963Representation` + RFC 5869 HKDF-SHA256 + AES-128-GCM with 64-packet anti-replay), 4-slot XOR FEC reassembler, self-synchronizing 48 kHz stereo IMA-ADPCM (`487 B`), `w2w1:` raw deflate (`Compression`) + base64url + 4-digit SAS, UDP `47820` LAN discovery, and `ViewportTransform`.
+  - **`W2wApp` (Full 5-Platform Controller)**: Hardware `VideoToolbox` H.264/HEVC decoding (`AVSampleBufferDisplayLayer`), `AVAudioEngine` low-latency audio playback, pure-black Canvas-First immersive viewer (Direct Touch, Virtual Trackpad, Pinch-to-Zoom, 12pt Edge Snap, `GCKeyboard` & `GCMouse`, draggable floating pill), `AVFoundation` QR scanner, manual IP/IPv6/`w2w1:` connect, Privacy Mask, and EN/ZH/JA localization.
+  - **`W2wBroadcastExtension` (ReplayKit View-Only Host)**: Real-time screen (`VTCompressionSession` H.264/HEVC) and audio (`IMA-ADPCM`) broadcast over App Group Unix domain socket (`group.com.w2w.app.shared`) with mandatory 4-digit SAS approval. Operates in safe **view-only** mode per Apple iOS OS sandbox rules (non-jailbroken iOS prohibits third-party system-wide touch injection).
+  - **iOS CI & Hygiene Validation**: Added `ios-ci` job on `macos-15` running `swift test` in `ios/W2wCoreKit`, `xcodegen generate`, and unsigned iOS Simulator `xcodebuild`; extended `packaging/check-hygiene.py` to validate `ios/W2wApp/Info.plist` and `ios/W2wBroadcastExtension/Info.plist`.
+- **Cross-Platform Canvas-First Immersive Viewport (P0 / P1 / P2)**:
+  - **Android**: True edge-to-edge fullscreen immersive mode (hidden status/navigation bars, eliminated `Scaffold` gray border and duplicate `statusBarsPadding`), landscape `FIT` horizontal notch/cutout avoidance with zero vertical margins, draggable edge-snapping auto-fading floating pill, 12dp Edge Snap tolerance, `systemGestureExclusionRects` accidental-back guard, and zero-copy GLES `SurfaceTexture` pinch-to-zoom & `FILL` panning.
+  - **Desktop (`egui` on Windows / macOS / Linux)**: Zero-border single-row compact toolbar in connected state, cross-platform one-key immersive fullscreen (`Ctrl+Alt+Shift+F`), draggable top micro-handle HUD, cursor-anchored zoom, and `DisplayInfo.content_*` active-rect integration.
+  - **Windows D3D11 Fullscreen Viewer**: Multi-monitor positioning & DPI responsiveness, unlocked-cursor absolute click mapping (`MouseAbs`), HLSL UV rotation & cropping support, and a 3-second hotkey hint banner.
+  - **Host Multi-Display Alignment**: Windows DXGI primary `(0,0)` monitor selection + runtime `PerMonitorV2` DPI fallback, Linux X11 `x11rb/randr` primary monitor capture, Android Host `rotationDeg=0` deduplication (eliminating double rotation), and `RequestKeyframe` re-emitting `DisplayInfo`.
+- **240 FPS / <20 ms & Cross-Device Low-Latency A/V Optimizations**:
+  - **Desktop**: Decoupled PC Controller network-receive and video-decode threads; auto-enabled Windows DXGI Zero-Copy + NVENC/AMF/QSV HW MFT encoding and H.264 `MfHwDecoder` by default; added EWMA delay-gradient tracking and periodic RTT probing in `CtrlGamingUdpChannel`.
+  - **Android Host Peer-Refresh-Rate Frame Pacing**: Enforced peer refresh rate via `KEY_MAX_FPS_TO_ENCODER` + `Surface.setFrameRate`, eliminating 144 Hz phone → 60 Hz tablet frame oversending and bitrate doubling.
+  - **Android Controller Low-Latency A/V & Transport**: Added HiSilicon Kirin (`OMX.hisi`) low-latency decoder keys, DPB-safe recovery queue (eliminating P-frame corruption & IDR storms), `ControllerAudioPlayer` buffer-watermark auto-recovery (keeping audio latency low), TCP `Control > Audio > Video` priority queueing (eliminating A/V head-of-line blocking), and UDP 1000 ms send-first handshake + shard pacing + sliding-window packet-loss estimation with zero-loss FEC bypass.
+
+### Fixed
+- **Windows D3D11 240 Hz Pacing & DPB Stability**: Eliminated the 15.6 ms Windows `thread::sleep` timing trap and single-slot DPB frame overwrite in the D3D11 fullscreen viewer.
+- **Desktop Viewport Interaction Fixes**: Fixed inability to pan in `Fill` mode and prevented `Ctrl` key combinations from misfiring the Windows key on the remote host.
+
+---
+
 ## [1.2.1] - 2026-12-02
 
 ### Added
