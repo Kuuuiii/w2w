@@ -179,7 +179,10 @@ pub struct D3d11GamingViewer {
     on_request_keyframe: Arc<RwLock<Option<KeyframeRequestCallback>>>,
     new_frame_event: Option<Arc<WinEventHandle>>,
     hwnd_raw: Arc<AtomicUsize>,
-    active: Arc<AtomicBool>,
+    /// Per-instance lifecycle flag so dropping an already-closed viewer can never clobber a
+    /// newly spawned replacement viewer sharing `shared_active`.
+    instance_active: Arc<AtomicBool>,
+    shared_active: Arc<AtomicBool>,
     pointer_locked: Arc<AtomicBool>,
     presented_fps_x10: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
@@ -203,6 +206,7 @@ impl D3d11GamingViewer {
             Arc::new(RwLock::new(None));
         let new_frame_event = WinEventHandle::new_auto_reset().map(Arc::new);
         let hwnd_raw = Arc::new(AtomicUsize::new(0));
+        let instance_active = Arc::new(AtomicBool::new(true));
         let pointer_locked = Arc::new(AtomicBool::new(false));
         let presented_fps_x10 = Arc::new(AtomicU32::new(0));
 
@@ -211,7 +215,8 @@ impl D3d11GamingViewer {
         let t_queue = Arc::clone(&frame_queue);
         let t_event = new_frame_event.clone();
         let t_hwnd = Arc::clone(&hwnd_raw);
-        let t_active = Arc::clone(&active_flag);
+        let t_instance_active = Arc::clone(&instance_active);
+        let t_shared_active = Arc::clone(&active_flag);
         let t_locked = Arc::clone(&pointer_locked);
         let t_fps = Arc::clone(&presented_fps_x10);
         let input_cb: Arc<dyn Fn(GamingInputPacket) + Send + Sync> = Arc::new(on_input);
@@ -225,7 +230,7 @@ impl D3d11GamingViewer {
                     t_queue,
                     t_event,
                     t_hwnd,
-                    Arc::clone(&t_active),
+                    Arc::clone(&t_instance_active),
                     t_locked,
                     t_fps,
                     input_cb,
@@ -235,7 +240,9 @@ impl D3d11GamingViewer {
                         format!("D3D11 Gaming Viewer exited with error: {err}"),
                     );
                 }
-                t_active.store(false, Ordering::Release);
+                if t_instance_active.swap(false, Ordering::AcqRel) {
+                    t_shared_active.store(false, Ordering::Release);
+                }
             })
             .map_err(|e| format!("failed to spawn D3D11 viewer thread: {e}"))?;
 
@@ -244,7 +251,8 @@ impl D3d11GamingViewer {
             on_request_keyframe,
             new_frame_event,
             hwnd_raw,
-            active: active_flag,
+            instance_active,
+            shared_active: active_flag,
             pointer_locked,
             presented_fps_x10,
             thread: Some(handle),
@@ -259,7 +267,7 @@ impl D3d11GamingViewer {
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.instance_active.load(Ordering::Acquire)
     }
 
     pub fn is_pointer_locked(&self) -> bool {
@@ -306,19 +314,24 @@ impl D3d11GamingViewer {
 
     /// Close the D3D11 gaming window cleanly and restore cursor state.
     pub fn close(&mut self) {
-        self.active.store(false, Ordering::Release);
-        if let Some(ev) = self.new_frame_event.as_ref() {
-            ev.signal();
-        }
-        let raw = self.hwnd_raw.load(Ordering::Acquire);
-        if raw != 0 {
-            // SAFETY: `PostMessageW` is thread-safe and requests graceful close on viewer thread.
-            unsafe {
-                let _ = PostMessageW(raw as HWND, WM_APP_CLOSE_VIEWER, 0, 0);
+        let was_active = self.instance_active.swap(false, Ordering::AcqRel);
+        if was_active {
+            if let Some(ev) = self.new_frame_event.as_ref() {
+                ev.signal();
+            }
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: `PostMessageW` is thread-safe and requests graceful close on viewer thread.
+                unsafe {
+                    let _ = PostMessageW(raw as HWND, WM_APP_CLOSE_VIEWER, 0, 0);
+                }
             }
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+        if was_active {
+            self.shared_active.store(false, Ordering::Release);
         }
     }
 }
@@ -531,5 +544,27 @@ mod tests {
             ViewerQueuePush::Enqueued
         );
         assert_eq!(q.pop_front().unwrap().payload, vec![11]);
+    }
+
+    #[test]
+    fn dropping_already_exited_viewer_does_not_clobber_shared_active_flag() {
+        let shared_active = Arc::new(AtomicBool::new(true));
+        let mut stale_viewer = D3d11GamingViewer {
+            frame_queue: Arc::new(Mutex::new(ViewerFrameQueue::new())),
+            on_request_keyframe: Arc::new(RwLock::new(None)),
+            new_frame_event: None,
+            hwnd_raw: Arc::new(AtomicUsize::new(0)),
+            // Simulate a previous viewer instance that already exited via Ctrl+Alt+Shift+Q.
+            instance_active: Arc::new(AtomicBool::new(false)),
+            shared_active: Arc::clone(&shared_active),
+            pointer_locked: Arc::new(AtomicBool::new(false)),
+            presented_fps_x10: Arc::new(AtomicU32::new(0)),
+            thread: None,
+        };
+        stale_viewer.close();
+        assert!(
+            shared_active.load(Ordering::Acquire),
+            "closing/dropping a stale already-exited viewer must never clear a replacement viewer's shared_active flag"
+        );
     }
 }

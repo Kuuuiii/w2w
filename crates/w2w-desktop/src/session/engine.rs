@@ -195,6 +195,8 @@ impl DesktopEngine {
             if self.is_d3d11_viewer_active() {
                 return Ok(());
             }
+            // Join and drop any previously exited D3D11 viewer handle before spawning a new one.
+            self.shared.gaming.close_d3d11_viewer();
             let remote_name = self.shared.controller.lock().unwrap().remote_name.clone();
             let title = format!("w2w Gaming 240Hz — {remote_name}");
             let shared_for_input = Arc::clone(&self.shared);

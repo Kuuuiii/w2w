@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.2] - 2026-12-03
+
+### Fixed
+- **Windows D3D11 Flip-Model Gaming Viewer Re-Open Self-Close**: Fixed a lifecycle race where reopening `⚡ D3D11` after closing an earlier window via `Ctrl+Alt+Shift+Q` caused dropping the stale viewer handle to clear the shared `d3d11_viewer_active` flag, immediately closing the newly opened window within ~6–8 ms. Isolated each `D3d11GamingViewer` with a per-instance `instance_active` flag and joined stale handles before spawning a replacement.
+
+---
+
 ## [1.3.1] - 2026-12-03
 
 ### Fixed

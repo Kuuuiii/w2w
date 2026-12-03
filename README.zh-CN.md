@@ -8,7 +8,7 @@
   <p><strong>开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令<br/>Windows / macOS / Linux / Android / iOS 五端互通</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.1-teal.svg" alt="Version v1.3.1" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-teal.svg" alt="Version v1.3.2" /></a>
     <a href="#下载与使用指南"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platforms" /></a>
     <a href="#五端分级连通率说明"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
   </p>
@@ -138,7 +138,7 @@ w2w 面向全球用户采用中立、透明、最小暴露面的安全原则：
 - [SPEC.md](SPEC.md) — 五端精简技术规格说明书与各平台能力边界表。
 - [SECURITY.md](SECURITY.md) — 传输加密矩阵、会话安全不变量与漏洞披露方式。
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 本地开发配置（Rust / Android / iOS）、CI 质量门禁、模块边界纪律与 PR 检查清单。
-- [CHANGELOG.md](CHANGELOG.md) — 版本变更记录（`v1.3.1`、`v1.3.0`、`v1.2.1`、`v1.2.0`、`v1.1.0`、`v1.0.4`、`v1.0.0`）。
+- [CHANGELOG.md](CHANGELOG.md) — 版本变更记录（`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.1`、`v1.2.0`、`v1.1.0`、`v1.0.4`、`v1.0.0`）。
 - [docs/adr/README.md](docs/adr/README.md) — 核心架构决策记录（ADR）。
 
 ---
@@ -151,17 +151,17 @@ w2w 面向全球用户采用中立、透明、最小暴露面的安全原则：
 
 | 平台 | Release 产物文件名 | 包含内容 |
 |---|---|---|
-| **Windows (x86_64)** | `w2w-v1.3.1-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE` |
-| **Linux (x86_64)** | `w2w-v1.3.1-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、图标、`README.md`、`LICENSE` |
-| **macOS (Apple Silicon / Intel)** | `w2w-v1.3.1-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist`） |
-| **Android (Universal)** | `w2w-v1.3.1-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的通用安装包 |
+| **Windows (x86_64)** | `w2w-v1.3.2-windows-x86_64.zip` | `w2w-desktop.exe`、`w2w-netcheck.exe`、`README.md`、`LICENSE` |
+| **Linux (x86_64)** | `w2w-v1.3.2-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、图标、`README.md`、`LICENSE` |
+| **macOS (Apple Silicon / Intel)** | `w2w-v1.3.2-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist`） |
+| **Android (Universal)** | `w2w-v1.3.2-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的通用安装包 |
 | **iOS & iPadOS (arm64)** | 通过 `ios/project.yml` 源码构建（Xcode 15+ 与 XcodeGen） | `W2wApp` + 内嵌 `W2wBroadcastExtension` + `W2wCoreKit`（`macos-15` CI 自动验证 `swift test` 与无签名模拟器编译；真机部署请使用个人/团队 Apple Developer 签名） |
 
 下载后校验 SHA-256：
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\w2w-v1.3.1-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\w2w-v1.3.2-windows-x86_64.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -175,8 +175,8 @@ shasum -a 256 -c SHA256SUMS.txt
 ### 2. Linux 快速安装桌面入口
 
 ```bash
-tar -xzf w2w-v1.3.1-linux-x86_64.tar.gz
-cd w2w-v1.3.1-linux-x86_64
+tar -xzf w2w-v1.3.2-linux-x86_64.tar.gz
+cd w2w-v1.3.2-linux-x86_64
 ./install.sh                  # 安装到 $HOME/.local/bin 与桌面应用菜单（无需 root）
 # 卸载: ./install.sh --uninstall
 ```
@@ -337,12 +337,12 @@ xcodebuild \
 python3 packaging/check-hygiene.py --repo-root .
 
 # macOS 组装 w2w.app / .tar.gz / .dmg
-bash packaging/macos/package-macos.sh --version v1.3.1
+bash packaging/macos/package-macos.sh --version v1.3.2
 ```
 
 ```powershell
-# Windows 本地打包（输出至 dist/v1.3.1/）
-powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.3.1
+# Windows 本地打包（输出至 dist/v1.3.2/）
+powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.3.2
 ```
 
 ---
