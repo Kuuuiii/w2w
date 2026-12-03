@@ -125,6 +125,14 @@ pub static ZH: Strings = Strings {
     btn_fullscreen_d3d11: "全屏 D3D11 240Hz",
     btn_close_d3d11: "退出 D3D11 全屏",
     pointer_lock_hint: "鼠标锁定：Ctrl+Alt+Shift+G · 退出全屏：Ctrl+Alt+Shift+Q",
+    viewer_more: "更多 ▾",
+    viewer_pan_hint: "Alt+拖动可平移查看裁切边缘 · Ctrl+Alt+Shift+滚轮缩放 · Ctrl+Alt+Shift+0 重置",
+    btn_viewer_fullscreen: "⛶ 全屏",
+    btn_viewer_exit_fullscreen: "⛶ 退出全屏",
+    viewer_fullscreen_hint: "切换全屏：Ctrl+Alt+Shift+F · 悬浮栏：Ctrl+Alt+Shift+H · 缩放：Ctrl+Alt+Shift+滚轮 · 重置：Ctrl+Alt+Shift+0",
+    viewer_hud_pin: "📌 固定",
+    viewer_hud_pinned: "📌 已固定",
+    viewer_hud_handle_hint: "点击或悬停展开控制栏 · 水平拖动可移位 · Ctrl+Alt+Shift+H",
 
     // Logs Tab
     section_logs_title: "诊断日志",

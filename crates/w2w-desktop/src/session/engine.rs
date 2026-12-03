@@ -199,6 +199,7 @@ impl DesktopEngine {
             let title = format!("w2w Gaming 240Hz — {remote_name}");
             let shared_for_input = Arc::clone(&self.shared);
             let ctrl_tx_fallback = self.ctrl_tx.lock().unwrap().clone();
+            let ctrl_tx_for_kf = ctrl_tx_fallback.clone();
 
             let viewer = crate::gpu_win::D3d11GamingViewer::spawn(
                 title,
@@ -214,6 +215,13 @@ impl DesktopEngine {
                     }
                 },
             )?;
+            if let Some(tx_kf) = ctrl_tx_for_kf {
+                viewer.set_on_request_keyframe(Arc::new(move || {
+                    let _ = tx_kf.send(ControllerCommand::SendControl(
+                        ControlMessage::RequestKeyframe,
+                    ));
+                }));
+            }
             self.shared.gaming.set_d3d11_viewer(viewer);
             if let Ok(mut c) = self.shared.controller.lock() {
                 c.d3d11_viewer_active = true;
@@ -453,7 +461,7 @@ impl DesktopEngine {
 
         let effective_mode = match mode {
             TransportMode::Auto => {
-                if peer.beacon.platform == Platform::Android {
+                if matches!(peer.beacon.platform, Platform::Android | Platform::Ios) {
                     TransportMode::DirectStream
                 } else {
                     TransportMode::Auto
@@ -599,7 +607,7 @@ impl DesktopEngine {
                 if !candidates.is_empty() {
                     let effective_mode = match mode {
                         TransportMode::Auto => {
-                            if sig.platform == Platform::Android {
+                            if matches!(sig.platform, Platform::Android | Platform::Ios) {
                                 TransportMode::DirectStream
                             } else {
                                 TransportMode::Auto

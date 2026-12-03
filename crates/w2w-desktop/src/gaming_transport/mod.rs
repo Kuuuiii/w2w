@@ -266,6 +266,19 @@ mod tests {
         assert_eq!(decoded_pcm[0], pcm_in[0]);
         assert_eq!(decoded_pcm[1], pcm_in[1]);
 
+        // 5. Periodic 500ms ProbePing -> ProbePong RTT refresh updates controller telemetry.
+        ctrl_chan.update_rtt_us(60_000);
+        assert_eq!(ctrl_chan.telemetry().rtt_ms, Some(60));
+        let rtt_deadline = Instant::now() + Duration::from_millis(1_500);
+        while ctrl_chan.telemetry().rtt_ms.unwrap_or(60) >= 55 && Instant::now() < rtt_deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            ctrl_chan.telemetry().rtt_ms.unwrap_or(60) < 55,
+            "expected 500ms periodic ProbePing/ProbePong to refresh localhost RTT below 55ms, got {:?}",
+            ctrl_chan.telemetry().rtt_ms
+        );
+
         ctrl_chan.shutdown();
         host_chan.shutdown();
     }

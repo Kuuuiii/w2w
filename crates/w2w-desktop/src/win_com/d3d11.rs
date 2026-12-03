@@ -31,6 +31,7 @@ pub const D3D_FEATURE_LEVEL_10_0: u32 = 0xA000;
 
 pub const D3D11_USAGE_DEFAULT: u32 = 0;
 pub const D3D11_USAGE_STAGING: u32 = 3;
+pub const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
 pub const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
 pub const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
 pub const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
@@ -387,6 +388,52 @@ pub struct D3d11SrvDesc2D {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3d11BufferDesc {
+    pub byte_width: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+    pub structure_byte_stride: u32,
+}
+
+// C-ABI layout matching DXGI_OUTPUT_DESC (populated by IDXGIOutput::GetDesc).
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DxgiOutputDesc {
+    pub device_name: [u16; 32],
+    pub desktop_coordinates: RECT,
+    pub attached_to_desktop: i32,
+    pub rotation: u32,
+    pub monitor: *mut c_void,
+}
+
+impl Default for DxgiOutputDesc {
+    fn default() -> Self {
+        Self {
+            device_name: [0; 32],
+            desktop_coordinates: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            attached_to_desktop: 0,
+            rotation: 0,
+            monitor: null_mut(),
+        }
+    }
+}
+
+/// Returns `true` when a DXGI output represents the Windows primary monitor anchored at `(0, 0)`.
+#[inline]
+pub fn is_primary_desktop_rect(rc: RECT, attached_to_desktop: bool) -> bool {
+    attached_to_desktop && rc.left == 0 && rc.top == 0 && rc.right > rc.left && rc.bottom > rc.top
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct D3d11SamplerDesc {
     pub filter: u32,
@@ -411,6 +458,7 @@ pub struct D3d11Device(Unknown);
 pub struct D3d11Context(Unknown);
 #[derive(Clone)]
 pub struct D3d11Texture2D(Unknown);
+pub struct D3d11Buffer(Unknown);
 pub struct D3d11VideoDevice(Unknown);
 pub struct D3d11VideoContext(Unknown);
 pub struct D3d11VideoProcessorEnumerator(Unknown);
@@ -462,6 +510,44 @@ impl D3d11Device {
                 >(mt.vtbl_slot(5));
                 let _ = set_mt(mt.as_ptr(), 1);
             }
+        }
+    }
+
+    /// `ID3D11Device::CreateBuffer` (slot 3).
+    pub fn create_buffer(
+        &self,
+        desc: &D3d11BufferDesc,
+        init_data: Option<&[u8]>,
+    ) -> Result<D3d11Buffer, String> {
+        let sub_data = init_data.map(|bytes| D3d11SubresourceData {
+            p_sys_mem: bytes.as_ptr().cast(),
+            sys_mem_pitch: 0,
+            sys_mem_slice_pitch: 0,
+        });
+        // SAFETY: `ID3D11Device::CreateBuffer` is at vtable slot 3.
+        unsafe {
+            let f = transmute::<
+                *const c_void,
+                unsafe extern "system" fn(
+                    *mut c_void,
+                    *const D3d11BufferDesc,
+                    *const D3d11SubresourceData,
+                    *mut *mut c_void,
+                ) -> HResult,
+            >(self.0.vtbl_slot(3));
+            let mut raw: *mut c_void = null_mut();
+            let hr = f(
+                self.0.as_ptr(),
+                desc,
+                sub_data.as_ref().map_or(null(), |d| d as *const _),
+                &mut raw,
+            );
+            if hr < S_OK {
+                return Err(format!("CreateBuffer failed: 0x{:08X}", hr as u32));
+            }
+            Unknown::from_raw(raw)
+                .map(D3d11Buffer)
+                .ok_or_else(|| "CreateBuffer returned null".into())
         }
     }
 
@@ -816,6 +902,47 @@ impl D3d11Context {
                 row_pitch,
                 0,
             );
+        }
+    }
+
+    /// `ID3D11DeviceContext::UpdateSubresource` (slot 48) for a constant/vertex buffer.
+    pub fn update_buffer(&self, dst: &D3d11Buffer, data: &[u8]) {
+        // SAFETY: `ID3D11DeviceContext::UpdateSubresource` is at vtable slot 48.
+        unsafe {
+            let f = transmute::<
+                *const c_void,
+                unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    u32,
+                    *const D3d11Box,
+                    *const c_void,
+                    u32,
+                    u32,
+                ),
+            >(self.0.vtbl_slot(48));
+            f(
+                self.0.as_ptr(),
+                dst.0.as_ptr(),
+                0,
+                null(),
+                data.as_ptr().cast(),
+                0,
+                0,
+            );
+        }
+    }
+
+    /// `ID3D11DeviceContext::VSSetConstantBuffers` (slot 7) for a single buffer.
+    pub fn vs_set_constant_buffer(&self, start_slot: u32, buf: &D3d11Buffer) {
+        let ptr = buf.0.as_ptr();
+        // SAFETY: `ID3D11DeviceContext::VSSetConstantBuffers` is at vtable slot 7.
+        unsafe {
+            let f = transmute::<
+                *const c_void,
+                unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void),
+            >(self.0.vtbl_slot(7));
+            f(self.0.as_ptr(), start_slot, 1, &ptr);
         }
     }
 
@@ -1259,6 +1386,32 @@ impl DxgiAdapter {
         }
     }
 
+    /// Enumerate outputs on this adapter and prefer the Windows primary monitor anchored at
+    /// `DesktopCoordinates (left == 0, top == 0)` with `AttachedToDesktop != 0`, falling back
+    /// to output `0` if none matches. Returns `(output, desktop_coordinates)`.
+    pub fn select_primary_output(&self) -> Result<(DxgiOutput, RECT), HResult> {
+        let mut fallback: Option<(DxgiOutput, RECT)> = None;
+        for index in 0..16u32 {
+            let output = match self.enum_output(index) {
+                Ok(out) => out,
+                Err(hr) => {
+                    if index == 0 {
+                        return Err(hr);
+                    }
+                    break;
+                }
+            };
+            let desc = output.get_desc().unwrap_or_default();
+            if is_primary_desktop_rect(desc.desktop_coordinates, desc.attached_to_desktop != 0) {
+                return Ok((output, desc.desktop_coordinates));
+            }
+            if fallback.is_none() {
+                fallback = Some((output, desc.desktop_coordinates));
+            }
+        }
+        fallback.ok_or(DXGI_ERROR_INVALID_CALL)
+    }
+
     /// `IDXGIObject::GetParent` (slot 6) -> `IDXGIFactory2`.
     pub fn get_parent_factory2(&self) -> Result<DxgiFactory2, HResult> {
         // SAFETY: `IDXGIObject::GetParent` is at vtable slot 6.
@@ -1373,6 +1526,24 @@ impl DxgiFactory2 {
 }
 
 impl DxgiOutput {
+    /// `IDXGIOutput::GetDesc` (slot 7) reading `DesktopCoordinates` and monitor attachment status.
+    pub fn get_desc(&self) -> Result<DxgiOutputDesc, HResult> {
+        let mut desc = DxgiOutputDesc::default();
+        // SAFETY: `IDXGIOutput::GetDesc` is at vtable slot 7.
+        let hr = unsafe {
+            let f = transmute::<
+                *const c_void,
+                unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc) -> HResult,
+            >(self.0.vtbl_slot(7));
+            f(self.0.as_ptr(), &mut desc)
+        };
+        if hr >= S_OK {
+            Ok(desc)
+        } else {
+            Err(hr)
+        }
+    }
+
     pub fn query_output1(&self) -> Result<DxgiOutput1, HResult> {
         self.0.query_interface(&IID_IDXGIOUTPUT1).map(DxgiOutput1)
     }
@@ -1767,4 +1938,41 @@ pub fn compile_hlsl(
     Unknown::from_raw(blob_raw)
         .map(D3dBlob)
         .ok_or_else(|| "D3DCompile returned null shader blob".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxgi_output_desc_abi_layout_and_primary_rect_detection() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<DxgiOutputDesc>(), 96);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<DxgiOutputDesc>(), 92);
+
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let left_secondary = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let right_secondary = RECT {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1080,
+        };
+
+        assert!(is_primary_desktop_rect(primary, true));
+        assert!(!is_primary_desktop_rect(primary, false));
+        assert!(!is_primary_desktop_rect(left_secondary, true));
+        assert!(!is_primary_desktop_rect(right_secondary, true));
+    }
 }

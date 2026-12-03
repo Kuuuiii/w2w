@@ -219,7 +219,8 @@ pub(crate) fn run_controller_direct_worker(
     let mut established: Option<EstablishedController> = None;
 
     let try_direct_only = mode == TransportMode::DirectStream
-        || (mode == TransportMode::Auto && remote_platform == Some(Platform::Android));
+        || (mode == TransportMode::Auto
+            && matches!(remote_platform, Some(Platform::Android | Platform::Ios)));
 
     if try_direct_only {
         match probe_direct_candidates(

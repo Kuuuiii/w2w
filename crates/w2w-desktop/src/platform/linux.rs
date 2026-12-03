@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use w2w_proto::{AndroidNavButton, PointerAction};
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{
     ConnectionExt as XprotoExt, ImageFormat, Window, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT,
     KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
@@ -61,18 +62,155 @@ pub fn config_dir() -> Option<PathBuf> {
     env::var_os("HOME").map(|p| PathBuf::from(p).join(".config").join("w2w"))
 }
 
-/// Pure-Rust X11 screen capturer using `x11rb::protocol::xproto::get_image`.
+/// Physical monitor rectangle inside the X11 root window coordinate space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct X11MonitorRect {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+/// Query the XRandR primary output CRTC rectangle `(x, y, w, h)` on `root`.
+/// Falls back to the first active CRTC anchored at `(0, 0)` (or any active CRTC) if no explicit
+/// primary output is configured, and returns `None` when XRandR is unavailable so callers can
+/// smoothly fall back to the full `root` window.
+fn query_primary_monitor_rect(conn: &RustConnection, root: Window) -> Option<X11MonitorRect> {
+    let res = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
+    let ts = res.config_timestamp;
+
+    if let Ok(cookie) = conn.randr_get_output_primary(root) {
+        if let Ok(primary) = cookie.reply() {
+            if primary.output != 0 {
+                if let Some(rect) = query_output_crtc_rect(conn, primary.output, ts) {
+                    return Some(rect);
+                }
+            }
+        }
+    }
+
+    let mut fallback: Option<X11MonitorRect> = None;
+    for &output in &res.outputs {
+        if let Some(rect) = query_output_crtc_rect(conn, output, ts) {
+            if rect.x == 0 && rect.y == 0 {
+                return Some(rect);
+            }
+            if fallback.is_none() {
+                fallback = Some(rect);
+            }
+        }
+    }
+    fallback
+}
+
+fn query_output_crtc_rect(
+    conn: &RustConnection,
+    output: u32,
+    config_timestamp: u32,
+) -> Option<X11MonitorRect> {
+    let info = conn
+        .randr_get_output_info(output, config_timestamp)
+        .ok()?
+        .reply()
+        .ok()?;
+    if info.crtc == 0 {
+        return None;
+    }
+    let crtc = conn
+        .randr_get_crtc_info(info.crtc, config_timestamp)
+        .ok()?
+        .reply()
+        .ok()?;
+    if crtc.width == 0 || crtc.height == 0 {
+        return None;
+    }
+    Some(X11MonitorRect {
+        x: crtc.x,
+        y: crtc.y,
+        width: crtc.width,
+        height: crtc.height,
+    })
+}
+
+/// Clamp an optional XRandR monitor rect into the root window bounds `(0, 0, root_w, root_h)` so
+/// `get_image` never raises `BadMatch` during hotplug/display reconfiguration.
+fn clamp_monitor_rect_to_root(
+    candidate: Option<X11MonitorRect>,
+    root_w: u16,
+    root_h: u16,
+) -> X11MonitorRect {
+    let fallback = X11MonitorRect {
+        x: 0,
+        y: 0,
+        width: root_w,
+        height: root_h,
+    };
+    let Some(rect) = candidate else {
+        return fallback;
+    };
+    if rect.width == 0 || rect.height == 0 {
+        return fallback;
+    }
+    let x = rect.x.max(0);
+    let y = rect.y.max(0);
+    let xu = x as u16;
+    let yu = y as u16;
+    if xu >= root_w || yu >= root_h {
+        return fallback;
+    }
+    let width = rect.width.min(root_w.saturating_sub(xu));
+    let height = rect.height.min(root_h.saturating_sub(yu));
+    if width == 0 || height == 0 {
+        return fallback;
+    }
+    X11MonitorRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Map normalized `[0.0, 1.0]` pointer coordinates into X11 root coordinates on `rect`.
+fn map_norm_to_x11_coord(x_norm: f32, y_norm: f32, rect: X11MonitorRect) -> (i16, i16) {
+    let dx = (x_norm.clamp(0.0, 1.0) * rect.width.saturating_sub(1) as f32).round() as i32;
+    let dy = (y_norm.clamp(0.0, 1.0) * rect.height.saturating_sub(1) as f32).round() as i32;
+    let x = (rect.x as i32 + dx).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let y = (rect.y as i32 + dy).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    (x, y)
+}
+
+/// Pure-Rust X11 screen capturer using XRandR primary monitor alignment + `xproto::get_image`.
 pub struct LinuxScreenCapturer {
     conn: RustConnection,
     root: Window,
+    monitor_rect: X11MonitorRect,
+    last_rect_refresh: Instant,
 }
 
 impl LinuxScreenCapturer {
     pub fn new() -> Result<Self, PlatformError> {
         match x11rb::connect(None) {
             Ok((conn, screen_num)) => {
-                let root = conn.setup().roots[screen_num].root;
-                Ok(Self { conn, root })
+                let screen = &conn.setup().roots[screen_num];
+                let root = screen.root;
+                let root_w = screen.width_in_pixels.max(1);
+                let root_h = screen.height_in_pixels.max(1);
+                let monitor_rect = clamp_monitor_rect_to_root(
+                    query_primary_monitor_rect(&conn, root),
+                    root_w,
+                    root_h,
+                );
+                Ok(Self {
+                    conn,
+                    root,
+                    monitor_rect,
+                    last_rect_refresh: Instant::now(),
+                })
             }
             Err(err) => {
                 if is_wayland_session() {
@@ -98,22 +236,38 @@ impl ScreenCapturer for LinuxScreenCapturer {
             .reply()
             .map_err(|e| PlatformError::CaptureFailed(format!("X11 get_geometry reply: {e}")))?;
 
-        let width = geom.width;
-        let height = geom.height;
-        if width == 0 || height == 0 {
+        if geom.width == 0 || geom.height == 0 {
             return Err(PlatformError::DisplayUnavailable(
                 "X11 root window has zero dimensions".into(),
             ));
         }
 
+        if self.last_rect_refresh.elapsed() >= Duration::from_secs(2) {
+            self.last_rect_refresh = Instant::now();
+            self.monitor_rect = clamp_monitor_rect_to_root(
+                query_primary_monitor_rect(&self.conn, self.root),
+                geom.width,
+                geom.height,
+            );
+        }
+        let rect = clamp_monitor_rect_to_root(Some(self.monitor_rect), geom.width, geom.height);
+
         let img = self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, width, height, !0u32)
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                !0u32,
+            )
             .map_err(|e| PlatformError::CaptureFailed(format!("X11 get_image send: {e}")))?
             .reply()
             .map_err(|e| PlatformError::CaptureFailed(format!("X11 get_image reply: {e}")))?;
 
-        let expected = (width as usize) * (height as usize) * 4;
+        let expected = (rect.width as usize) * (rect.height as usize) * 4;
         if img.data.len() < expected {
             return Err(PlatformError::CaptureFailed(format!(
                 "unexpected X11 ZPixmap byte count: {} < {}",
@@ -124,7 +278,12 @@ impl ScreenCapturer for LinuxScreenCapturer {
 
         // Typical 24/32-bit little-endian X11 ZPixmap layout is BGRX -> pass directly as BGRA.
         let bgra = img.data[..expected].to_vec();
-        ScreenFrame::new_with_format(width as u32, height as u32, PixelFormat::Bgra, bgra)
+        ScreenFrame::new_with_format(
+            rect.width as u32,
+            rect.height as u32,
+            PixelFormat::Bgra,
+            bgra,
+        )
     }
 
     fn backend_name(&self) -> &'static str {
@@ -136,12 +295,11 @@ impl ScreenCapturer for LinuxScreenCapturer {
     }
 }
 
-/// Pure-Rust X11 XTest input injector.
+/// Pure-Rust X11 XTest input injector aligned to the XRandR primary monitor rectangle.
 pub struct LinuxInputInjector {
     conn: RustConnection,
     root: Window,
-    screen_w: u16,
-    screen_h: u16,
+    monitor_rect: X11MonitorRect,
     last_dim_refresh: Instant,
     min_keycode: u8,
     keysyms_per_keycode: usize,
@@ -164,8 +322,10 @@ impl LinuxInputInjector {
 
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
-        let screen_w = screen.width_in_pixels.max(1);
-        let screen_h = screen.height_in_pixels.max(1);
+        let root_w = screen.width_in_pixels.max(1);
+        let root_h = screen.height_in_pixels.max(1);
+        let monitor_rect =
+            clamp_monitor_rect_to_root(query_primary_monitor_rect(&conn, root), root_w, root_h);
         let min_keycode = conn.setup().min_keycode;
         let max_keycode = conn.setup().max_keycode;
         let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
@@ -180,8 +340,7 @@ impl LinuxInputInjector {
         Ok(Self {
             conn,
             root,
-            screen_w,
-            screen_h,
+            monitor_rect,
             last_dim_refresh: Instant::now(),
             min_keycode,
             keysyms_per_keycode,
@@ -197,8 +356,11 @@ impl LinuxInputInjector {
         if let Ok(cookie) = self.conn.get_geometry(self.root) {
             if let Ok(geom) = cookie.reply() {
                 if geom.width > 0 && geom.height > 0 {
-                    self.screen_w = geom.width;
-                    self.screen_h = geom.height;
+                    self.monitor_rect = clamp_monitor_rect_to_root(
+                        query_primary_monitor_rect(&self.conn, self.root),
+                        geom.width,
+                        geom.height,
+                    );
                 }
             }
         }
@@ -242,8 +404,7 @@ impl InputInjector for LinuxInputInjector {
         delta_y: f32,
     ) -> Result<(), PlatformError> {
         self.refresh_dimensions_if_stale();
-        let x = (x_norm.clamp(0.0, 1.0) * (self.screen_w.saturating_sub(1)) as f32).round() as i16;
-        let y = (y_norm.clamp(0.0, 1.0) * (self.screen_h.saturating_sub(1)) as f32).round() as i16;
+        let (x, y) = map_norm_to_x11_coord(x_norm, y_norm, self.monitor_rect);
 
         self.conn
             .xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, self.root, x, y, 0)
@@ -381,9 +542,12 @@ impl InputInjector for LinuxInputInjector {
 pub fn detect_local_display_capabilities() -> (u16, u16, u16) {
     if let Ok((conn, screen_num)) = x11rb::connect(None) {
         let screen = &conn.setup().roots[screen_num];
-        let w = screen.width_in_pixels.max(320);
-        let h = screen.height_in_pixels.max(240);
-        return (w, h, 60);
+        let rect = clamp_monitor_rect_to_root(
+            query_primary_monitor_rect(&conn, screen.root),
+            screen.width_in_pixels.max(320),
+            screen.height_in_pixels.max(240),
+        );
+        return (rect.width.max(320), rect.height.max(240), 60);
     }
     (1920, 1080, 60)
 }
@@ -420,5 +584,38 @@ fn vk_to_x11_keysym(vk: u32) -> Option<u32> {
         0xDD => Some(b']' as u32),
         0xDE => Some(b'\'' as u32),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_primary_monitor_clamp_and_pointer_mapping() {
+        // Dual monitor root 3840x1080, primary monitor on the right at (1920, 0, 1920, 1080)
+        let primary = X11MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let clamped = clamp_monitor_rect_to_root(Some(primary), 3840, 1080);
+        assert_eq!(clamped, primary);
+
+        assert_eq!(map_norm_to_x11_coord(0.0, 0.0, clamped), (1920, 0));
+        assert_eq!(map_norm_to_x11_coord(1.0, 1.0, clamped), (3839, 1079));
+
+        // Fallback to full root when RandR unavailable
+        let fb = clamp_monitor_rect_to_root(None, 2560, 1440);
+        assert_eq!(
+            fb,
+            X11MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440
+            }
+        );
     }
 }

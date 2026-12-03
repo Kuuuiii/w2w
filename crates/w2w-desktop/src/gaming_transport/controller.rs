@@ -21,6 +21,23 @@ use super::CtrlUdpTelemetry;
 use crate::logger::log_info;
 use crate::platform::set_gaming_thread_priority;
 
+/// EWMA smoothing factor for receiver-side inter-frame delay delta (`0.85 * prev + 0.15 * sample`).
+const RECV_DELTA_EWMA_OLD: f64 = 0.85;
+const RECV_DELTA_EWMA_NEW: f64 = 0.15;
+
+/// Send a lightweight `ProbePing` every 25 feedback ticks (25 × 20 ms = 500 ms) to keep RTT fresh.
+const RTT_PROBE_INTERVAL_TICKS: u32 = 25;
+
+/// Update the receiver delay-delta EWMA (`0.85 / 0.15`) so single OS scheduling jitter spikes
+/// do not falsely trigger aggressive Host bitrate backoff.
+#[inline]
+fn update_recv_delta_ewma(prev_ewma: f64, raw_delta_us: i64) -> (f64, i32) {
+    let clamped_sample = raw_delta_us.clamp(i32::MIN as i64, i32::MAX as i64) as f64;
+    let next = prev_ewma * RECV_DELTA_EWMA_OLD + clamped_sample * RECV_DELTA_EWMA_NEW;
+    let rounded = next.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+    (next, rounded)
+}
+
 /// Thread-safe handle to transmit 24-byte encrypted `W2I` Gaming Input packets from Controller -> Host.
 #[derive(Clone)]
 pub struct CtrlGamingInputTx {
@@ -150,12 +167,17 @@ impl CtrlGamingUdpChannel {
                 let mut rx_buf = [0u8; UDP_MAX_DATAGRAM_LEN];
                 let mut fb_buf = [0u8; UDP_FEEDBACK_LEN];
                 let mut nack_buf = [0u8; 6 + 64];
+                let mut probe_buf = [0u8; UDP_PROBE_LEN];
 
                 let mut last_fb = Instant::now();
+                let mut fb_tick_count: u32 = 0;
+                let mut probe_nonce_seq: u64 = 1;
+                let mut pending_probe_nonce: Option<u64> = None;
                 let mut last_frame_seq: u32 = 0;
                 let mut last_echoed_ts_us: u64 = 0;
                 let mut prev_send_ts: Option<u64> = None;
                 let mut prev_recv_us: Option<u64> = None;
+                let mut ewma_recv_delta_us: f64 = 0.0;
                 let mut last_recv_delta_us: i32 = 0;
                 let mut win_start = Instant::now();
                 let mut win_bytes: usize = 0;
@@ -199,9 +221,13 @@ impl CtrlGamingUdpChannel {
                                                         let d_send = (hdr.timestamp_us - ps) as i64;
                                                         let d_recv =
                                                             now_us.saturating_sub(pr) as i64;
-                                                        last_recv_delta_us = (d_recv - d_send)
-                                                            .clamp(i32::MIN as i64, i32::MAX as i64)
-                                                            as i32;
+                                                        let (next_ewma, rounded) =
+                                                            update_recv_delta_ewma(
+                                                                ewma_recv_delta_us,
+                                                                d_recv - d_send,
+                                                            );
+                                                        ewma_recv_delta_us = next_ewma;
+                                                        last_recv_delta_us = rounded;
                                                     }
                                                 }
                                                 prev_send_ts = Some(hdr.timestamp_us);
@@ -253,6 +279,29 @@ impl CtrlGamingUdpChannel {
                                                 }
                                             }
                                         }
+                                        UdpPacketType::ProbePong if pt_len >= UDP_PROBE_LEN => {
+                                            if let Ok(pong) = ProbePacket::decode(pt) {
+                                                if pending_probe_nonce == Some(pong.nonce) {
+                                                    let now_us =
+                                                        session_start.elapsed().as_micros() as u64;
+                                                    let sample_rtt_us = now_us
+                                                        .saturating_sub(pong.sent_us)
+                                                        .min(5_000_000);
+                                                    let prev_rtt =
+                                                        t_tel.rtt_us.load(Ordering::Relaxed);
+                                                    let smoothed_rtt = if prev_rtt == 0 {
+                                                        sample_rtt_us
+                                                    } else {
+                                                        (prev_rtt * 3 + sample_rtt_us) / 4
+                                                    };
+                                                    t_tel
+                                                        .rtt_us
+                                                        .store(smoothed_rtt, Ordering::Relaxed);
+                                                    reasm.set_rtt_us(smoothed_rtt);
+                                                    pending_probe_nonce = None;
+                                                }
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -260,9 +309,26 @@ impl CtrlGamingUdpChannel {
                         }
                     }
 
-                    // 50Hz (20ms) receiver feedback & telemetry update.
-                    if pending_idr || last_fb.elapsed() >= Duration::from_millis(20) {
-                        last_fb = Instant::now();
+                    // 50Hz (20ms) receiver feedback, telemetry update, and 500ms periodic RTT probe.
+                    let periodic_tick = last_fb.elapsed() >= Duration::from_millis(20);
+                    if pending_idr || periodic_tick {
+                        if periodic_tick {
+                            last_fb = Instant::now();
+                            fb_tick_count = fb_tick_count.wrapping_add(1);
+                            if fb_tick_count >= RTT_PROBE_INTERVAL_TICKS {
+                                fb_tick_count = 0;
+                                let nonce = probe_nonce_seq;
+                                probe_nonce_seq = probe_nonce_seq.wrapping_add(1).max(1);
+                                let ping = ProbePacket {
+                                    nonce,
+                                    sent_us: session_start.elapsed().as_micros() as u64,
+                                };
+                                if ping.encode_into(&mut probe_buf).is_ok() {
+                                    pending_probe_nonce = Some(nonce);
+                                    t_tx.send_w2u(UdpPacketType::ProbePing, &probe_buf);
+                                }
+                            }
+                        }
                         let elapsed_s = win_start.elapsed().as_secs_f32().max(0.02);
                         let kbps = (win_bytes as f32 * 8.0 / 1000.0) / elapsed_s;
                         let total_expected = win_rx_pkts.saturating_add(win_lost_pkts);
@@ -379,5 +445,36 @@ fn handle_reasm_action<F>(
             *pending_idr = true;
         }
         ReassemblyAction::Pending => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_delta_ewma_dampens_single_jitter_spike_and_tracks_sustained_queue() {
+        // Single 6000 us OS scheduling spike should NOT breach the 2000 us congestion threshold!
+        let (ewma1, out1) = update_recv_delta_ewma(0.0, 6_000);
+        assert_eq!(out1, 900);
+        assert!(out1 < w2w_core::DelayGradientCC::DELAY_GRADIENT_THRESHOLD_US);
+
+        // Following normal 0 us frame decays back down cleanly.
+        let (ewma2, out2) = update_recv_delta_ewma(ewma1, 0);
+        assert_eq!(out2, 765);
+        assert!(ewma2 < ewma1);
+
+        // Sustained 5000 us queueing ramps smoothly above 2000 us within a few frames.
+        let mut cur = 0.0;
+        let mut last = 0;
+        for _ in 0..5 {
+            let (next, rounded) = update_recv_delta_ewma(cur, 5_000);
+            cur = next;
+            last = rounded;
+        }
+        assert!(
+            last > w2w_core::DelayGradientCC::DELAY_GRADIENT_THRESHOLD_US,
+            "expected sustained queue to exceed 2000us, got {last}us"
+        );
     }
 }

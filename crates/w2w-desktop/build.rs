@@ -193,6 +193,9 @@ END
                 return;
             }
         }
+        println!(
+            "cargo:warning=w2w-desktop: windres not found; Windows icon/DPI manifest was not embedded (runtime DPI awareness fallback remains active)"
+        );
     } else if target_env == "msvc" {
         let res_path = out_dir.join("w2w_resources.res");
         let rc_tool = find_msvc_rc_exe();
@@ -208,8 +211,12 @@ END
                     "cargo:rustc-link-arg-bin=w2w-desktop={}",
                     res_path.display()
                 );
+                return;
             }
         }
+        println!(
+            "cargo:warning=w2w-desktop: rc.exe not found; Windows icon/DPI manifest was not embedded (runtime DPI awareness fallback remains active)"
+        );
     }
 }
 

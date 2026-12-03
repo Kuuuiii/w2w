@@ -125,6 +125,14 @@ pub static EN: Strings = Strings {
     btn_fullscreen_d3d11: "Fullscreen D3D11 240Hz",
     btn_close_d3d11: "Close D3D11 Fullscreen",
     pointer_lock_hint: "Pointer Lock: Ctrl+Alt+Shift+G · Exit Fullscreen: Ctrl+Alt+Shift+Q",
+    viewer_more: "More ▾",
+    viewer_pan_hint: "Alt+Drag to pan clipped edges · Ctrl+Alt+Shift+Wheel to zoom · Ctrl+Alt+Shift+0 reset",
+    btn_viewer_fullscreen: "⛶ Fullscreen",
+    btn_viewer_exit_fullscreen: "⛶ Exit",
+    viewer_fullscreen_hint: "Toggle Fullscreen: Ctrl+Alt+Shift+F · Toggle HUD: Ctrl+Alt+Shift+H · Zoom: Ctrl+Alt+Shift+Wheel · Reset: Ctrl+Alt+Shift+0",
+    viewer_hud_pin: "📌 Pin",
+    viewer_hud_pinned: "📌 Pinned",
+    viewer_hud_handle_hint: "Click or hover to open HUD · Drag horizontally to reposition · Ctrl+Alt+Shift+H",
 
     // Logs Tab
     section_logs_title: "Diagnostic Logs",

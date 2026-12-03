@@ -1,7 +1,9 @@
 //! Hardware-accelerated Windows DXGI 1.2 Desktop Duplication screen capturer
 //! built on `crate::win_com::d3d11` (`DuplicationFrameGuard` + `MappedSubresource`).
 
-use crate::logger::log_warn;
+use windows_sys::Win32::Foundation::RECT;
+
+use crate::logger::{log_info, log_warn};
 use crate::platform::{CaptureOutcome, PixelFormat, PlatformError, ScreenCapturer, ScreenFrame};
 use crate::win_com::d3d11::{
     create_d3d11_device, D3d11Context, D3d11Device, D3d11Texture2D, D3d11Texture2dDesc,
@@ -17,6 +19,7 @@ pub struct DxgiScreenCapturer {
     context: D3d11Context,
     output1: DxgiOutput1,
     duplication: DxgiDuplication,
+    capture_rect: RECT,
     staging: Option<D3d11Texture2D>,
     staging_w: u32,
     staging_h: u32,
@@ -38,9 +41,9 @@ impl DxgiScreenCapturer {
                 hr as u32
             ))
         })?;
-        let output = adapter.enum_output(0).map_err(|hr| {
+        let (output, capture_rect) = adapter.select_primary_output().map_err(|hr| {
             PlatformError::DisplayUnavailable(format!(
-                "IDXGIAdapter::EnumOutputs(0) failed: 0x{:08X}",
+                "IDXGIAdapter::EnumOutputs failed: 0x{:08X}",
                 hr as u32
             ))
         })?;
@@ -55,17 +58,31 @@ impl DxgiScreenCapturer {
             ))
         })?;
 
+        log_info(
+            "capture",
+            format!(
+                "DXGI capture locked to primary output rect ({}, {})..({}, {})",
+                capture_rect.left, capture_rect.top, capture_rect.right, capture_rect.bottom
+            ),
+        );
+
         Ok(Self {
             device,
             context,
             output1,
             duplication,
+            capture_rect,
             staging: None,
             staging_w: 0,
             staging_h: 0,
             staging_fmt: 0,
             reusable_pixels: Vec::new(),
         })
+    }
+
+    /// Virtual desktop rectangle of the captured DXGI monitor.
+    pub fn capture_rect(&self) -> RECT {
+        self.capture_rect
     }
 
     fn reinit_duplication(&mut self) -> Result<(), PlatformError> {

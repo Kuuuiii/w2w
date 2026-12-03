@@ -1,19 +1,23 @@
-//! Pure-D3D11 Flip-Model 240Hz swap-chain presenter (`IDXGISwapChain3`) + HLSL NV12 -> BT.709 RGB shader.
+//! Pure-D3D11 Flip-Model 240Hz swap-chain presenter (`IDXGISwapChain3`) + HLSL NV12 -> BT.709 RGB shader
+//! with 0°/90°/180°/270° rotation, `content_rect` UV cropping, and shared Fit viewport geometry.
 //!
 //! Includes RAII `WaitableHandle` and drops the back-buffer `ID3D11RenderTargetView` BEFORE
 //! `IDXGISwapChain::ResizeBuffers` so window resizing never fails with `DXGI_ERROR_INVALID_CALL`.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::win_com::d3d11::{
-    compile_hlsl, D3d11Context, D3d11Device, D3d11PixelShader, D3d11RenderTargetView,
-    D3d11SamplerDesc, D3d11SamplerState, D3d11ShaderResourceView, D3d11SrvDesc2D, D3d11Texture2D,
-    D3d11VertexShader, D3d11Viewport, DxgiSampleDesc, DxgiSwapChain3, DxgiSwapChainDesc1,
-    D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP,
+    compile_hlsl, D3d11Buffer, D3d11BufferDesc, D3d11Context, D3d11Device, D3d11PixelShader,
+    D3d11RenderTargetView, D3d11SamplerDesc, D3d11SamplerState, D3d11ShaderResourceView,
+    D3d11SrvDesc2D, D3d11Texture2D, D3d11VertexShader, D3d11Viewport, DxgiSampleDesc,
+    DxgiSwapChain3, DxgiSwapChainDesc1, D3D11_BIND_CONSTANT_BUFFER, D3D11_COMPARISON_NEVER,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D, DXGI_ALPHA_MODE_IGNORE,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
@@ -21,14 +25,19 @@ use crate::win_com::d3d11::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
-/// Embedded 25-line HLSL NV12 -> BT.709 RGB shader (fullscreen triangle via `SV_VertexID`).
+/// Embedded HLSL NV12 -> BT.709 RGB shader (fullscreen triangle via `SV_VertexID`) with a 32-byte
+/// affine UV transform constant buffer supporting 0°/90°/180°/270° rotation and `content_rect` crop.
 const NV12_HLSL_SHADER: &str = r#"
+cbuffer TransformCB : register(b0) {
+    float4 uv_origin_dx;
+    float4 uv_dy_pad;
+};
 struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint id : SV_VertexID) {
     VSOut o;
-    float2 uv = float2((id << 1) & 2, id & 2);
-    o.uv = uv;
-    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.uv = uv_origin_dx.xy + p.x * uv_origin_dx.zw + p.y * uv_dy_pad.xy;
+    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return o;
 }
 Texture2D<float> texY : register(t0);
@@ -43,6 +52,133 @@ float4 PSMain(VSOut i) : SV_TARGET {
     return float4(saturate(float3(r, g, b)), 1.0);
 }
 "#;
+
+/// Currently presented Fit viewport rectangle in Win32 client pixels + normalized rotation.
+/// Shared on the viewer thread between `D3d11Presenter` and `ViewerWindowState` so unlocked
+/// absolute mouse events map accurately onto the active remote content (ignoring black bars).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PresentedViewport {
+    pub vp_x: f32,
+    pub vp_y: f32,
+    pub vp_w: f32,
+    pub vp_h: f32,
+    pub rotation_deg: u16,
+}
+
+impl PresentedViewport {
+    pub(super) fn full_window(w: u32, h: u32) -> Self {
+        Self {
+            vp_x: 0.0,
+            vp_y: 0.0,
+            vp_w: w.max(1) as f32,
+            vp_h: h.max(1) as f32,
+            rotation_deg: 0,
+        }
+    }
+
+    /// Map a Win32 client pixel `(cx, cy)` to normalized remote active-content `[0..=65535]`.
+    /// Returns `None` when `!clamp_outside` and the point falls on black letterbox/pillarbox bars.
+    pub(super) fn map_client_to_u16(
+        &self,
+        cx: f32,
+        cy: f32,
+        clamp_outside: bool,
+    ) -> Option<(u16, u16)> {
+        if self.vp_w <= 1.0 || self.vp_h <= 1.0 {
+            return None;
+        }
+        let inside = cx >= self.vp_x
+            && cx <= self.vp_x + self.vp_w
+            && cy >= self.vp_y
+            && cy <= self.vp_y + self.vp_h;
+        if !clamp_outside && !inside {
+            return None;
+        }
+        let rx = ((cx - self.vp_x) / self.vp_w).clamp(0.0, 1.0);
+        let ry = ((cy - self.vp_y) / self.vp_h).clamp(0.0, 1.0);
+        let (u, v) = match normalize_rotation(self.rotation_deg) {
+            90 => (ry, 1.0 - rx),
+            180 => (1.0 - rx, 1.0 - ry),
+            270 => (1.0 - ry, rx),
+            _ => (rx, ry),
+        };
+        let x_u16 = (u.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let y_u16 = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        Some((x_u16, y_u16))
+    }
+}
+
+pub(super) fn normalize_rotation(rotation_deg: u16) -> u16 {
+    (((rotation_deg % 360) + 45) / 90 % 4) * 90
+}
+
+pub(super) fn sanitize_content_rect(content_rect: [f32; 4]) -> [f32; 4] {
+    let [l, t, r, b] = content_rect;
+    if !l.is_finite() || !t.is_finite() || !r.is_finite() || !b.is_finite() {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let left = l.clamp(0.0, 0.99);
+    let top = t.clamp(0.0, 0.99);
+    let right = r.clamp(left + 0.01, 1.0);
+    let bottom = b.clamp(top + 0.01, 1.0);
+    [left, top, right, bottom]
+}
+
+/// Compute the 32-byte `TransformCB` payload `[origin.x, origin.y, dx.x, dx.y, dy.x, dy.y, 0, 0]`
+/// mapping viewport-space `p in [0,1]^2` to cropped & clockwise-rotated NV12 texture UVs.
+pub(super) fn compute_uv_affine(rotation_deg: u16, content_rect: [f32; 4]) -> [f32; 8] {
+    let [l, t, r, b] = sanitize_content_rect(content_rect);
+    let cw = r - l;
+    let ch = b - t;
+    match normalize_rotation(rotation_deg) {
+        90 => [l, b, 0.0, -ch, cw, 0.0, 0.0, 0.0],
+        180 => [r, b, -cw, 0.0, 0.0, -ch, 0.0, 0.0],
+        270 => [r, t, 0.0, ch, -cw, 0.0, 0.0, 0.0],
+        _ => [l, t, cw, 0.0, 0.0, ch, 0.0, 0.0],
+    }
+}
+
+/// Compute the aspect-ratio-preserving Fit viewport after applying `content_rect` crop and rotation.
+pub(super) fn compute_fit_viewport(
+    win_w: u32,
+    win_h: u32,
+    video_w: u32,
+    video_h: u32,
+    rotation_deg: u16,
+    content_rect: [f32; 4],
+) -> PresentedViewport {
+    let [l, t, r, b] = sanitize_content_rect(content_rect);
+    let rot = normalize_rotation(rotation_deg);
+    let eff_w = (video_w.max(1) as f32) * (r - l);
+    let eff_h = (video_h.max(1) as f32) * (b - t);
+    let (oriented_w, oriented_h) = if rot == 90 || rot == 270 {
+        (eff_h, eff_w)
+    } else {
+        (eff_w, eff_h)
+    };
+    let ww = win_w.max(1) as f32;
+    let wh = win_h.max(1) as f32;
+    let scale = (ww / oriented_w.max(1.0)).min(wh / oriented_h.max(1.0));
+    let vp_w = (oriented_w * scale).round().clamp(1.0, ww);
+    let vp_h = (oriented_h * scale).round().clamp(1.0, wh);
+    let vp_x = ((ww - vp_w) * 0.5).floor();
+    let vp_y = ((wh - vp_h) * 0.5).floor();
+    PresentedViewport {
+        vp_x,
+        vp_y,
+        vp_w,
+        vp_h,
+        rotation_deg: rot,
+    }
+}
+
+fn affine_to_bytes(affine: &[f32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, val) in affine.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_ne_bytes());
+    }
+    out
+}
 
 /// RAII wrapper around a Win32 frame-latency waitable `HANDLE`; calls `CloseHandle` on drop.
 struct WaitableHandle(HANDLE);
@@ -82,6 +218,9 @@ pub(super) struct D3d11Presenter {
     vs: D3d11VertexShader,
     ps: D3d11PixelShader,
     sampler: D3d11SamplerState,
+    transform_cb: D3d11Buffer,
+    last_uv_affine: [f32; 8],
+    shared_viewport: Rc<Cell<PresentedViewport>>,
     latency_waitable: Option<WaitableHandle>,
     allow_tearing: bool,
     win_w: u32,
@@ -98,6 +237,7 @@ impl D3d11Presenter {
         hwnd: HWND,
         w: u32,
         h: u32,
+        shared_viewport: Rc<Cell<PresentedViewport>>,
     ) -> Result<Self, String> {
         let dxgi_dev = device
             .query_dxgi_device()
@@ -156,6 +296,18 @@ impl D3d11Presenter {
         let rtv = create_backbuffer_rtv(&device, &swap_chain)?;
         let (vs, ps) = compile_nv12_shaders(&device)?;
         let sampler = create_linear_sampler(&device)?;
+        let init_affine = compute_uv_affine(0, [0.0, 0.0, 1.0, 1.0]);
+        let init_bytes = affine_to_bytes(&init_affine);
+        let cb_desc = D3d11BufferDesc {
+            byte_width: 32,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_CONSTANT_BUFFER,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+            structure_byte_stride: 0,
+        };
+        let transform_cb = device.create_buffer(&cb_desc, Some(&init_bytes))?;
+        shared_viewport.set(PresentedViewport::full_window(w, h));
 
         Ok(Self {
             device,
@@ -165,6 +317,9 @@ impl D3d11Presenter {
             vs,
             ps,
             sampler,
+            transform_cb,
+            last_uv_affine: init_affine,
+            shared_viewport,
             latency_waitable,
             allow_tearing,
             win_w: w,
@@ -207,6 +362,8 @@ impl D3d11Presenter {
         nv12_tex: &D3d11Texture2D,
         video_w: u32,
         video_h: u32,
+        rotation_deg: u16,
+        content_rect: [f32; 4],
     ) -> Result<(), String> {
         if let Some(waitable) = &self.latency_waitable {
             waitable.wait(4);
@@ -240,22 +397,31 @@ impl D3d11Presenter {
             self.cached_tex_ptr = nv12_tex.as_ptr();
         }
 
-        // Aspect-ratio-preserving Fit viewport.
-        let win_w = self.win_w.max(1) as f32;
-        let win_h = self.win_h.max(1) as f32;
-        let vid_w = video_w.max(1) as f32;
-        let vid_h = video_h.max(1) as f32;
-        let scale = (win_w / vid_w).min(win_h / vid_h);
-        let vp_w = (vid_w * scale).round();
-        let vp_h = (vid_h * scale).round();
+        // Aspect-ratio-preserving Fit viewport accounting for `content_rect` crop and rotation.
+        let vp_info = compute_fit_viewport(
+            self.win_w,
+            self.win_h,
+            video_w,
+            video_h,
+            rotation_deg,
+            content_rect,
+        );
+        self.shared_viewport.set(vp_info);
         let vp = D3d11Viewport {
-            top_left_x: ((win_w - vp_w) * 0.5).floor(),
-            top_left_y: ((win_h - vp_h) * 0.5).floor(),
-            width: vp_w,
-            height: vp_h,
+            top_left_x: vp_info.vp_x,
+            top_left_y: vp_info.vp_y,
+            width: vp_info.vp_w,
+            height: vp_info.vp_h,
             min_depth: 0.0,
             max_depth: 1.0,
         };
+
+        let affine = compute_uv_affine(rotation_deg, content_rect);
+        if affine != self.last_uv_affine {
+            let bytes = affine_to_bytes(&affine);
+            self.context.update_buffer(&self.transform_cb, &bytes);
+            self.last_uv_affine = affine;
+        }
 
         let clear_black = [0.0f32, 0.0, 0.0, 1.0];
         let srv_y = self.srv_y.as_ref().expect("Y SRV initialized");
@@ -267,6 +433,7 @@ impl D3d11Presenter {
         self.context
             .ia_set_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         self.context.vs_set_shader(&self.vs);
+        self.context.vs_set_constant_buffer(0, &self.transform_cb);
         self.context.ps_set_shader(&self.ps);
         self.context.ps_set_shader_resources_2(srv_y, srv_uv);
         self.context.ps_set_sampler(&self.sampler);
@@ -327,4 +494,77 @@ fn compile_nv12_shaders(
     let vs = device.create_vertex_shader(vs_blob.as_bytes())?;
     let ps = device.create_pixel_shader(ps_blob.as_bytes())?;
     Ok((vs, ps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    fn eval_uv(affine: [f32; 8], px: f32, py: f32) -> (f32, f32) {
+        (
+            affine[0] + px * affine[2] + py * affine[4],
+            affine[1] + px * affine[3] + py * affine[5],
+        )
+    }
+
+    #[test]
+    fn d3d11_uv_affine_matches_rotation_and_content_crop_and_inverse_pointer() {
+        let content = [0.1, 0.2, 0.9, 0.8]; // 800x600 effective inside 1000x1000
+        let map_c = |u: f32, v: f32| (0.1 + u * 0.8, 0.2 + v * 0.6);
+
+        for rot in [0u16, 90, 180, 270] {
+            let affine = compute_uv_affine(rot, content);
+            let vp = compute_fit_viewport(1920, 1080, 1000, 1000, rot, content);
+
+            // Effective aspect ratio: 4:3 for 0/180 -> 1440x1080; 3:4 for 90/270 -> 810x1080
+            if rot == 0 || rot == 180 {
+                assert!(approx(vp.vp_w, 1440.0) && approx(vp.vp_h, 1080.0));
+                assert!(approx(vp.vp_x, 240.0) && approx(vp.vp_y, 0.0));
+            } else {
+                assert!(approx(vp.vp_w, 810.0) && approx(vp.vp_h, 1080.0));
+                assert!(approx(vp.vp_x, 555.0) && approx(vp.vp_y, 0.0));
+            }
+
+            // Clicking in pillarbox bar returns None when not dragging, clamps when dragging
+            assert_eq!(vp.map_client_to_u16(10.0, 540.0, false), None);
+            assert!(vp.map_client_to_u16(10.0, 540.0, true).is_some());
+
+            // Verify every corner's inverse-mapped normalized coord matches the shader's sampled UV!
+            for (px, py) in [(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let (su, sv) = eval_uv(affine, px, py);
+                let cx = vp.vp_x + px * vp.vp_w;
+                let cy = vp.vp_y + py * vp.vp_h;
+                let (xu, yu) = vp.map_client_to_u16(cx, cy, true).unwrap();
+                let (eu, ev) = map_c(xu as f32 / 65535.0, yu as f32 / 65535.0);
+                assert!(
+                    (su - eu).abs() < 1e-3 && (sv - ev).abs() < 1e-3,
+                    "rot={rot} corner=({px},{py}): shader=({su},{sv}) != inverse=({eu},{ev})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn d3d11_nv12_hlsl_shader_compiles_cleanly() {
+        let vs = compile_hlsl(
+            NV12_HLSL_SHADER,
+            b"w2w_nv12.hlsl\0",
+            b"VSMain\0",
+            b"vs_5_0\0",
+        )
+        .expect("VSMain must compile cleanly");
+        let ps = compile_hlsl(
+            NV12_HLSL_SHADER,
+            b"w2w_nv12.hlsl\0",
+            b"PSMain\0",
+            b"ps_5_0\0",
+        )
+        .expect("PSMain must compile cleanly");
+        assert!(!vs.as_bytes().is_empty());
+        assert!(!ps.as_bytes().is_empty());
+    }
 }

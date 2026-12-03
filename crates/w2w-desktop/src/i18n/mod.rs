@@ -158,6 +158,14 @@ pub struct Strings {
     pub btn_fullscreen_d3d11: &'static str,
     pub btn_close_d3d11: &'static str,
     pub pointer_lock_hint: &'static str,
+    pub viewer_more: &'static str,
+    pub viewer_pan_hint: &'static str,
+    pub btn_viewer_fullscreen: &'static str,
+    pub btn_viewer_exit_fullscreen: &'static str,
+    pub viewer_fullscreen_hint: &'static str,
+    pub viewer_hud_pin: &'static str,
+    pub viewer_hud_pinned: &'static str,
+    pub viewer_hud_handle_hint: &'static str,
 
     // Logs Tab
     pub section_logs_title: &'static str,
@@ -619,6 +627,12 @@ mod tests {
             assert!(!lang.gaming_mode_badge(false).is_empty());
             assert!(!s.btn_fullscreen_d3d11.is_empty());
             assert!(!s.pointer_lock_hint.is_empty());
+            assert!(!s.btn_viewer_fullscreen.is_empty());
+            assert!(!s.btn_viewer_exit_fullscreen.is_empty());
+            assert!(!s.viewer_fullscreen_hint.is_empty());
+            assert!(!s.viewer_hud_pin.is_empty());
+            assert!(!s.viewer_hud_pinned.is_empty());
+            assert!(!s.viewer_hud_handle_hint.is_empty());
             assert!(!lang
                 .localized_host_notice(PlatformHostNotice::WaylandPortal)
                 .is_empty());

@@ -79,8 +79,61 @@ pub fn is_h264_compiled() -> bool {
     cfg!(feature = "h264")
 }
 
-/// Adaptive multi-codec decoder handling H.264, HEVC (Windows HW MF), JPEG, and raw RGBA seamlessly.
+/// Inspect Annex-B NAL start codes to detect H.264 IDR/SPS (NAL types 5/7) or HEVC IDR/CRA/VPS
+/// (NAL types 19..=21 or 32). Non-interframe codecs (JPEG/RGBA) always return `true`.
+pub fn is_encoded_keyframe(codec: VideoCodec, header_keyframe: bool, data: &[u8]) -> bool {
+    match codec {
+        VideoCodec::Jpeg | VideoCodec::Rgba => true,
+        VideoCodec::Av1 => header_keyframe,
+        VideoCodec::H264 | VideoCodec::Hevc => {
+            if header_keyframe {
+                return true;
+            }
+            let mut i = 0usize;
+            while i + 4 < data.len() {
+                let sc_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    3
+                } else if i + 5 <= data.len()
+                    && data[i] == 0
+                    && data[i + 1] == 0
+                    && data[i + 2] == 0
+                    && data[i + 3] == 1
+                {
+                    4
+                } else {
+                    i += 1;
+                    continue;
+                };
+                let nal_byte = data[i + sc_len];
+                match codec {
+                    VideoCodec::H264 => {
+                        let nal_type = nal_byte & 0x1F;
+                        if nal_type == 5 || nal_type == 7 {
+                            return true;
+                        }
+                    }
+                    VideoCodec::Hevc => {
+                        let nal_type = (nal_byte >> 1) & 0x3F;
+                        if (19..=21).contains(&nal_type) || nal_type == 32 {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+                i += sc_len + 1;
+            }
+            false
+        }
+    }
+}
+
+/// Adaptive multi-codec decoder handling H.264 (Windows MF HW first -> OpenH264 fallback),
+/// HEVC (Windows HW MF), JPEG, and raw RGBA seamlessly.
 pub struct AutoVideoDecoder {
+    #[cfg(target_os = "windows")]
+    h264_hw: Option<crate::gpu_win::MfHwDecoder>,
+    #[cfg(target_os = "windows")]
+    h264_hw_failed: bool,
     #[cfg(feature = "h264")]
     h264: Option<H264VideoDecoder>,
     #[cfg(target_os = "windows")]
@@ -91,6 +144,10 @@ pub struct AutoVideoDecoder {
 impl AutoVideoDecoder {
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            h264_hw: None,
+            #[cfg(target_os = "windows")]
+            h264_hw_failed: false,
             #[cfg(feature = "h264")]
             h264: None,
             #[cfg(target_os = "windows")]
@@ -110,6 +167,42 @@ impl VideoDecoder for AutoVideoDecoder {
     fn decode(&mut self, frame: &MediaFrame) -> Result<Option<ScreenFrame>, CodecError> {
         match frame.header.codec {
             VideoCodec::H264 => {
+                #[cfg(target_os = "windows")]
+                if !self.h264_hw_failed {
+                    if self.h264_hw.is_none() {
+                        let w = (frame.header.width as u32).max(64);
+                        let h = (frame.header.height as u32).max(64);
+                        match crate::gpu_win::MfHwDecoder::new(VideoCodec::H264, w, h) {
+                            Ok(dec) => {
+                                self.h264_hw = Some(dec);
+                            }
+                            Err(err) => {
+                                crate::logger::log_warn(
+                                    "codec",
+                                    format!(
+                                        "Windows MF H.264 HW decoder unavailable ({err}); falling back to OpenH264"
+                                    ),
+                                );
+                                self.h264_hw_failed = true;
+                            }
+                        }
+                    }
+                    if let Some(hw) = self.h264_hw.as_mut() {
+                        match hw.decode_to_rgba(&frame.payload) {
+                            Ok(decoded) => return Ok(decoded),
+                            Err(err) => {
+                                crate::logger::log_warn(
+                                    "codec",
+                                    format!(
+                                        "Windows MF H.264 HW decode error ({err}); switching to OpenH264 fallback"
+                                    ),
+                                );
+                                self.h264_hw = None;
+                                self.h264_hw_failed = true;
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "h264")]
                 {
                     if self.h264.is_none() {

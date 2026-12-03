@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use w2w_core::{HostConsentGuard, OfflineSignalExchange, RtcSessionEvent, W2wRtcSession};
+use w2w_core::{
+    HighResPacer, HostConsentGuard, OfflineSignalExchange, RtcSessionEvent, W2wRtcSession,
+};
 use w2w_proto::{
     compute_sas_code, AudioCodec, AudioFrame, ControlMessage, ImaAdpcmEncoder, MediaFrame,
     Platform, CAP_DISPLAY_INFO, FRAME_FLAG_GAMING_MODE, LOCAL_CAPABILITIES,
@@ -38,9 +40,6 @@ use crate::platform::{
 use crate::session::codec_display_name;
 use crate::session::network::{build_host_direct_qr_code, now_unix_ms, random_hex};
 use crate::session::state::{HostPhase, PendingHostApproval, SessionStore};
-
-/// Target host capture interval in Standard Mode: 8 ms (~120 FPS ceiling).
-const HOST_CAPTURE_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Periodic keepalive frame interval when screen is completely static.
 const HOST_STATIC_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -126,6 +125,7 @@ impl HostAudioHandle {
 
                 let frame_samples_total = AUDIO_10MS_STEREO_SAMPLES / 2 * (channels as usize);
                 let mut pcm_buf = vec![0i16; frame_samples_total];
+                let audio_pacer = HighResPacer::new();
                 let mut seq: u32 = 1;
 
                 while !t_stop.load(Ordering::Acquire)
@@ -173,7 +173,7 @@ impl HostAudioHandle {
                             }
                         }
                         Ok(false) => {
-                            thread::sleep(Duration::from_millis(2));
+                            audio_pacer.sleep_us(2_000);
                         }
                         Err(err) => {
                             log_warn("audio", format!("Host audio capture error: {err}"));
@@ -395,16 +395,6 @@ impl HostSessionCtx {
             set_gaming_thread_priority(false);
         }
 
-        let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
-            Ok(c) => c,
-            Err(err) => {
-                log_warn(
-                    "codec",
-                    format!("Native capturer unavailable ({err}), using synthetic fallback"),
-                );
-                Box::new(SyntheticCapturer::new(1280, 720))
-            }
-        };
         let inj: Box<dyn InputInjector> = match create_native_injector() {
             Ok(i) => i,
             Err(err) => {
@@ -415,37 +405,76 @@ impl HostSessionCtx {
                 Box::new(NoopInputInjector)
             }
         };
-        // 1280px long-edge for Android peers (mobile decode efficiency), 1600px for Desktop-to-Desktop.
-        let max_long_edge = if self.active_peer_platform == Some(Platform::Android) {
+        *self.injector.lock().unwrap() = Some(inj);
+
+        // 1280px long-edge for mobile (Android/iOS) CPU fallback, 1600px for Desktop-to-Desktop CPU fallback.
+        let max_long_edge = if matches!(
+            self.active_peer_platform,
+            Some(Platform::Android | Platform::Ios)
+        ) {
             1280
         } else {
             1600
         };
-        let enc = match create_preferred_encoder(self.prefer_h264, max_long_edge, 75) {
-            Ok(e) => Some(e),
-            Err(err) => {
-                log_error("codec", format!("Video encoder init failed: {err}"));
-                None
-            }
+
+        #[cfg(target_os = "windows")]
+        let use_win_gpu_pipeline = {
+            let hw = crate::gpu_win::probe_hw_video_capabilities();
+            self.gaming.hw_enc_supported = hw.h264_hw_enc || hw.hevc_hw_enc;
+            self.gaming.standard_gpu_failed = false;
+            self.gaming
+                .should_use_windows_gpu_pipeline(self.prefer_h264)
         };
-        let cap_name = cap.backend_name().to_string();
-        let codec_name = enc
-            .as_ref()
-            .map(|e| codec_display_name(e.codec()))
-            .unwrap_or("None")
-            .to_string();
+        #[cfg(not(target_os = "windows"))]
+        let use_win_gpu_pipeline = false;
+
+        let (cap_name, codec_name) = if use_win_gpu_pipeline {
+            // Defer CPU capturer/encoder creation when Windows Zero-Copy DXGI + MF HW pipeline is active
+            // so we never open a conflicting second IDXGIOutputDuplication on the same output.
+            self.capturer = None;
+            self.encoder = None;
+            let codec = self.gaming.preferred_hw_codec(self.effective_caps);
+            (
+                "win32-dxgi-nv12-0copy".to_string(),
+                codec_display_name(codec).to_string(),
+            )
+        } else {
+            let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
+                Ok(c) => c,
+                Err(err) => {
+                    log_warn(
+                        "codec",
+                        format!("Native capturer unavailable ({err}), using synthetic fallback"),
+                    );
+                    Box::new(SyntheticCapturer::new(1280, 720))
+                }
+            };
+            let enc = match create_preferred_encoder(self.prefer_h264, max_long_edge, 75) {
+                Ok(e) => Some(e),
+                Err(err) => {
+                    log_error("codec", format!("Video encoder init failed: {err}"));
+                    None
+                }
+            };
+            let cap_name = cap.backend_name().to_string();
+            let codec_name = enc
+                .as_ref()
+                .map(|e| codec_display_name(e.codec()))
+                .unwrap_or("None")
+                .to_string();
+            self.capturer = Some(cap);
+            self.encoder = enc;
+            (cap_name, codec_name)
+        };
         log_info(
             "codec",
             format!(
-                "Host pipeline initialized: capture='{cap_name}', codec='{codec_name}', max_long_edge={max_long_edge}, caps=0x{:X}, transport='{}'",
+                "Host pipeline initialized: capture='{cap_name}', codec='{codec_name}', win_gpu_hw={use_win_gpu_pipeline}, max_long_edge={max_long_edge}, caps=0x{:X}, transport='{}'",
                 self.effective_caps, self.active_transport_label
             ),
         );
 
         self.last_capture_backend = cap_name.clone();
-        self.capturer = Some(cap);
-        *self.injector.lock().unwrap() = Some(inj);
-        self.encoder = enc;
         self.frame_seq = 1;
         self.last_sent_dims = None;
         self.last_frame_hash = None;
@@ -473,11 +502,10 @@ impl HostSessionCtx {
             h.capture_backend = cap_name;
             h.codec_label = codec_name;
             h.gaming_mode = self.gaming.enabled;
-            h.target_fps = if self.gaming.enabled {
-                self.gaming.target_fps
-            } else {
-                120
-            };
+            h.target_fps = self.gaming.active_target_fps();
+            if use_win_gpu_pipeline {
+                h.hw_pipeline_label = "DXGI+MF HW".into();
+            }
             h.audio_enabled = self.host_audio_enabled;
         }
 
@@ -593,7 +621,12 @@ impl HostSessionCtx {
             return None;
         };
 
-        let force_kf = self.frame_seq == 1 || self.keyframe_requested.swap(false, Ordering::AcqRel);
+        let external_kf = self.keyframe_requested.swap(false, Ordering::AcqRel);
+        if external_kf {
+            // Ensure Host re-emits latest DisplayInfo synchronously alongside the IDR keyframe!
+            self.last_sent_dims = None;
+        }
+        let force_kf = self.frame_seq == 1 || external_kf;
         let periodic_refresh = self.last_frame_sent.elapsed() >= HOST_STATIC_REFRESH_INTERVAL;
 
         let maybe_screen = match cap.capture_frame_if_changed() {
@@ -782,13 +815,28 @@ pub(crate) fn run_host_worker(
                     ctx.gaming.target_fps = ctx.gaming.effective_target_fps();
                     if enabled {
                         set_gaming_thread_priority(false);
+                        #[cfg(target_os = "windows")]
+                        if let Some(mf_enc) = ctx.gaming.gpu_encoder.as_mut() {
+                            mf_enc.set_bitrate_live(gaming::GAMING_HW_BITRATE_BPS);
+                        }
                     } else {
                         #[cfg(target_os = "windows")]
-                        ctx.gaming.drop_gpu_pipeline();
+                        if ctx.gaming.should_use_windows_gpu_pipeline(ctx.prefer_h264) {
+                            if let Some(mf_enc) = ctx.gaming.gpu_encoder.as_mut() {
+                                mf_enc.set_bitrate_live(gaming::STANDARD_HW_BITRATE_BPS);
+                            }
+                        } else {
+                            ctx.gaming.drop_gpu_pipeline();
+                        }
                     }
                     if let Ok(mut h) = ctx.shared.host.lock() {
                         h.gaming_mode = enabled;
-                        h.target_fps = if enabled { ctx.gaming.target_fps } else { 120 };
+                        h.target_fps = ctx.gaming.active_target_fps();
+                        #[cfg(target_os = "windows")]
+                        if !enabled && ctx.gaming.gpu_encoder.is_none() {
+                            h.hw_pipeline_label.clear();
+                        }
+                        #[cfg(not(target_os = "windows"))]
                         if !enabled {
                             h.hw_pipeline_label.clear();
                         }
@@ -1051,6 +1099,7 @@ pub(crate) fn run_host_worker(
                     );
                 }
                 ControlMessage::RequestKeyframe => {
+                    ctx.last_sent_dims = None;
                     ctx.keyframe_requested.store(true, Ordering::Release);
                 }
                 ControlMessage::Disconnect { reason } => {
@@ -1207,29 +1256,24 @@ pub(crate) fn run_host_worker(
 
         // 4. Capture, encode, and stream ONLY when lock-free HostConsentGuard permits!
         let can_send_media = ctx.authorized_fast.load(Ordering::Acquire);
-        let target_interval = if ctx.gaming.enabled {
-            Duration::from_micros(
-                (1_000_000u64 / (ctx.gaming.target_fps.clamp(60, 240) as u64)).max(4_000),
-            )
-        } else {
-            HOST_CAPTURE_INTERVAL
-        };
+        let active_target_fps = ctx.gaming.active_target_fps().max(30);
+        let target_interval =
+            Duration::from_micros((1_000_000u64 / (active_target_fps as u64)).max(4_000));
 
         if can_send_media && Instant::now() >= ctx.next_capture_at {
             ctx.next_capture_at = Instant::now() + target_interval;
 
             #[allow(unused_mut)]
-            let mut handled_win_gpu_gaming = false;
+            let mut handled_win_gpu_pipeline = false;
 
             #[cfg(target_os = "windows")]
-            if ctx.gaming.enabled {
+            if ctx.gaming.should_use_windows_gpu_pipeline(ctx.prefer_h264) {
                 // Release any standard-mode DXGI Desktop Duplication handle first; Windows allows
                 // only one IDXGIOutputDuplication per output per process (otherwise E_INVALIDARG 0x80070057).
                 if ctx.capturer.is_some() {
                     ctx.capturer = None;
                 }
-                handled_win_gpu_gaming = true;
-                gaming::tick_windows_gpu_gaming_frame(
+                handled_win_gpu_pipeline = gaming::tick_windows_gpu_gaming_frame(
                     &ctx.shared,
                     &ctx.guard,
                     &ctx.authorized_fast,
@@ -1248,7 +1292,7 @@ pub(crate) fn run_host_worker(
                 );
             }
 
-            if !handled_win_gpu_gaming {
+            if !handled_win_gpu_pipeline {
                 if ctx.capturer.is_none() {
                     let cap: Box<dyn ScreenCapturer> = match create_native_capturer() {
                         Ok(c) => c,
@@ -1263,23 +1307,42 @@ pub(crate) fn run_host_worker(
                     ctx.last_capture_backend = cap.backend_name().to_string();
                     ctx.capturer = Some(cap);
                 }
+                if ctx.encoder.is_none() {
+                    let max_long_edge = if matches!(
+                        ctx.active_peer_platform,
+                        Some(Platform::Android | Platform::Ios)
+                    ) {
+                        1280
+                    } else {
+                        1600
+                    };
+                    match create_preferred_encoder(ctx.prefer_h264, max_long_edge, 75) {
+                        Ok(e) => {
+                            let clabel = codec_display_name(e.codec()).to_string();
+                            ctx.encoder = Some(e);
+                            if let Ok(mut h) = ctx.shared.host.lock() {
+                                h.codec_label = clabel;
+                                h.hw_pipeline_label.clear();
+                            }
+                        }
+                        Err(err) => {
+                            log_error("codec", format!("CPU fallback encoder init failed: {err}"));
+                        }
+                    }
+                }
                 if let Some(err_reason) = ctx.tick_standard_cpu_capture() {
                     ctx.reset_to_listening(&err_reason);
                 }
             }
         }
 
-        // High-resolution pacing in Gaming Mode (no timeBeginPeriod!), tight sleep in Standard Mode.
+        // High-resolution pacing in BOTH Gaming Mode and Standard Mode (no timeBeginPeriod!,
+        // breaks the Windows 15.625ms / 64 FPS thread::sleep ceiling).
         if can_send_media {
             let now = Instant::now();
             if ctx.next_capture_at > now {
-                if ctx.gaming.enabled {
-                    let wait_us = (ctx.next_capture_at - now).as_micros().min(2_000) as u64;
-                    ctx.gaming.pacer.sleep_us(wait_us);
-                } else {
-                    let wait = (ctx.next_capture_at - now).min(Duration::from_millis(2));
-                    thread::sleep(wait);
-                }
+                let wait_us = (ctx.next_capture_at - now).as_micros().min(2_000) as u64;
+                ctx.gaming.pacer.sleep_us(wait_us);
             }
         } else if ctx.active_transport.is_some() {
             thread::sleep(Duration::from_millis(4));

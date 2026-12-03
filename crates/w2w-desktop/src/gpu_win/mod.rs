@@ -94,6 +94,16 @@ mod tests {
 
         enc.set_bitrate_live(6_000_000);
         assert_eq!(enc.current_bitrate_bps(), 6_000_000);
+        // Throttling: <500 kbps delta is ignored.
+        enc.set_bitrate_live(6_300_000);
+        assert_eq!(enc.current_bitrate_bps(), 6_000_000);
+        // Throttling: immediate >=500 kbps delta within 200ms window is ignored.
+        enc.set_bitrate_live(9_000_000);
+        assert_eq!(enc.current_bitrate_bps(), 6_000_000);
+        // After >=200ms window, >=500 kbps delta applies cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(210));
+        enc.set_bitrate_live(9_000_000);
+        assert_eq!(enc.current_bitrate_bps(), 9_000_000);
     }
 
     fn current_process_rss_mb() -> f64 {

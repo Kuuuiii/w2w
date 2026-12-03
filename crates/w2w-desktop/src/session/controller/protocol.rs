@@ -2,12 +2,13 @@
 //! lock-minimal video `FrameDeliverer`, encrypted Gaming UDP negotiation, and
 //! real-time audio playback sink (`ControllerAudioSink`, `w2w-ctrl-audio-rx`).
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use w2w_core::{
     derive_gaming_keys, diagnose_connection, probe_udp_peer, GamingKeypair, GamingUdpSocket,
@@ -15,11 +16,11 @@ use w2w_core::{
 use w2w_proto::{
     AudioCodec, AudioFrame, ControlMessage, ImaAdpcmDecoder, MediaFrame, MediaFrameHeader, NatType,
     NetworkProfile, Platform, VideoCodec, CAP_AUDIO, CAP_KEYFRAME_REQUEST, CAP_UDP_MEDIA,
-    DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_SAMPLE_RATE, LOCAL_CAPABILITIES,
+    DEFAULT_AUDIO_CHANNELS, DEFAULT_AUDIO_SAMPLE_RATE, FRAME_FLAG_KEYFRAME, LOCAL_CAPABILITIES,
 };
 
 use crate::audio::{create_native_audio_player, AudioPlaybackBackend, NullAudioPlayer};
-use crate::codec::{AutoVideoDecoder, VideoDecoder};
+use crate::codec::{is_encoded_keyframe, AutoVideoDecoder, VideoDecoder};
 use crate::gaming_transport::CtrlGamingUdpChannel;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::platform::detect_local_display_capabilities;
@@ -30,6 +31,18 @@ use crate::session::state::{ControllerPhase, DecodedRemoteFrame, RemoteDisplayIn
 
 /// Maximum buffered incoming audio frames before dropping stale audio (6 * 10ms = 60ms ceiling).
 const CTRL_AUDIO_QUEUE_CAPACITY: usize = 6;
+
+/// Bounded FIFO video decode queue capacity decoupling RX threads from CPU/MF decoding.
+const CTRL_VIDEO_DECODE_QUEUE_CAPACITY: usize = 6;
+
+/// Minimum cooldown between DPB-safe `RequestKeyframe` emissions when the decode queue overflows.
+const CTRL_KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(300);
+
+/// Bidirectional UDP reachability probe timeout (aligned with Android 1000ms for Wi-Fi resilience).
+const CTRL_UDP_PROBE_TIMEOUT_MS: u64 = 1_000;
+
+/// Callback invoked by video decode queues (CPU or D3D11) to request a fresh IDR keyframe.
+pub(crate) type KeyframeRequestFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Transport-agnostic control sink implemented by DirectStream and WebRTC controller loops.
 pub(crate) trait ControllerControlSink {
@@ -217,28 +230,128 @@ pub(crate) fn build_audio_config_msg(enabled: bool) -> ControlMessage {
     }
 }
 
-/// Lock-minimal encoded video frame deliverer for both CPU/egui viewer and Windows D3D11 240Hz viewer.
-/// Caches `last_resolution` and `last_codec_label` locally to avoid locking `shared.controller` per frame.
+struct QueuedVideoFrame {
+    codec: VideoCodec,
+    is_keyframe: bool,
+    rot_deg: u16,
+    width: u16,
+    height: u16,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoQueuePush {
+    Enqueued,
+    Dropped,
+    DroppedRequestKeyframe,
+}
+
+struct VideoDecodeQueueState {
+    queue: VecDeque<QueuedVideoFrame>,
+    awaiting_idr: bool,
+    last_idr_request: Option<Instant>,
+    closed: bool,
+}
+
+impl VideoDecodeQueueState {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(CTRL_VIDEO_DECODE_QUEUE_CAPACITY),
+            awaiting_idr: false,
+            last_idr_request: None,
+            closed: false,
+        }
+    }
+
+    fn push(&mut self, frame: QueuedVideoFrame, now: Instant) -> VideoQueuePush {
+        if self.closed {
+            return VideoQueuePush::Dropped;
+        }
+        if frame.is_keyframe {
+            if self.awaiting_idr || self.queue.len() >= CTRL_VIDEO_DECODE_QUEUE_CAPACITY {
+                self.queue.clear();
+                self.awaiting_idr = false;
+            }
+            self.queue.push_back(frame);
+            return VideoQueuePush::Enqueued;
+        }
+
+        if self.awaiting_idr {
+            return self.maybe_request_idr(now);
+        }
+
+        if self.queue.len() >= CTRL_VIDEO_DECODE_QUEUE_CAPACITY {
+            // DPB-safe overflow recovery: purge stale non-keyframes, enter `awaiting_idr`,
+            // discard incoming P-frames, and emit a rate-limited RequestKeyframe (>= 300ms).
+            self.queue.retain(|f| f.is_keyframe);
+            self.awaiting_idr = true;
+            return self.maybe_request_idr(now);
+        }
+
+        self.queue.push_back(frame);
+        VideoQueuePush::Enqueued
+    }
+
+    fn maybe_request_idr(&mut self, now: Instant) -> VideoQueuePush {
+        let allow = self.last_idr_request.is_none_or(|last| {
+            now.saturating_duration_since(last) >= CTRL_KEYFRAME_REQUEST_COOLDOWN
+        });
+        if allow {
+            self.last_idr_request = Some(now);
+            VideoQueuePush::DroppedRequestKeyframe
+        } else {
+            VideoQueuePush::Dropped
+        }
+    }
+}
+
+/// Lock-minimal encoded video frame deliverer decoupling RX threads (`w2w-ctrl-udp-rx` /
+/// `w2w-ctrl-reader`) from decoding via a dedicated `w2w-ctrl-video-dec` worker thread with a
+/// bounded DPB-safe FIFO queue (cap 6), while preserving the Windows D3D11 zero-copy fast path.
 pub(crate) struct FrameDeliverer {
-    decoder: AutoVideoDecoder,
-    frame_seq: u64,
-    fps_frames: u32,
-    fps_window_start: Instant,
-    byte_accum: usize,
-    last_resolution: (u32, u32),
-    last_codec_label: &'static str,
+    decode_queue: Arc<(Mutex<VideoDecodeQueueState>, Condvar)>,
+    rx_bytes_accum: Arc<AtomicUsize>,
+    on_request_keyframe: Option<KeyframeRequestFn>,
+    decode_thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "windows")]
+    d3d11_fps_frames: u32,
+    #[cfg(target_os = "windows")]
+    d3d11_fps_window_start: Instant,
+    #[cfg(target_os = "windows")]
+    d3d11_byte_accum: usize,
+    #[cfg(target_os = "windows")]
+    d3d11_kf_cb_injected: bool,
 }
 
 impl FrameDeliverer {
-    pub fn new() -> Self {
+    pub fn new(shared: Arc<SessionStore>, on_request_keyframe: Option<KeyframeRequestFn>) -> Self {
+        let decode_queue = Arc::new((Mutex::new(VideoDecodeQueueState::new()), Condvar::new()));
+        let rx_bytes_accum = Arc::new(AtomicUsize::new(0));
+
+        let t_queue = Arc::clone(&decode_queue);
+        let t_bytes = Arc::clone(&rx_bytes_accum);
+        let t_shared = shared;
+
+        let decode_thread = thread::Builder::new()
+            .name("w2w-ctrl-video-dec".into())
+            .spawn(move || {
+                run_ctrl_video_decode_worker(t_shared, t_queue, t_bytes);
+            })
+            .ok();
+
         Self {
-            decoder: AutoVideoDecoder::new(),
-            frame_seq: 0,
-            fps_frames: 0,
-            fps_window_start: Instant::now(),
-            byte_accum: 0,
-            last_resolution: (0, 0),
-            last_codec_label: "",
+            decode_queue,
+            rx_bytes_accum,
+            on_request_keyframe,
+            decode_thread,
+            #[cfg(target_os = "windows")]
+            d3d11_fps_frames: 0,
+            #[cfg(target_os = "windows")]
+            d3d11_fps_window_start: Instant::now(),
+            #[cfg(target_os = "windows")]
+            d3d11_byte_accum: 0,
+            #[cfg(target_os = "windows")]
+            d3d11_kf_cb_injected: false,
         }
     }
 
@@ -247,31 +360,62 @@ impl FrameDeliverer {
         &mut self,
         shared: &Arc<SessionStore>,
         codec: VideoCodec,
+        is_keyframe_flag: bool,
         rot_deg: u16,
         width: u16,
         height: u16,
         payload: &[u8],
     ) {
-        self.byte_accum += payload.len();
+        let is_kf = is_encoded_keyframe(codec, is_keyframe_flag, payload);
 
-        // Zero-copy fast path: when Windows D3D11 Flip-Model 240Hz viewer is active, feed Annex-B directly!
+        // Zero-copy fast path: when Windows D3D11 Flip-Model 240Hz viewer is active, feed Annex-B
+        // directly to `D3d11GamingViewer` without traversing `w2w-ctrl-video-dec`!
         #[cfg(target_os = "windows")]
         if shared.gaming.d3d11_viewer_active.load(Ordering::Acquire)
             && matches!(codec, VideoCodec::H264 | VideoCodec::Hevc)
         {
             if let Ok(guard) = shared.gaming.d3d11_viewer.read() {
                 if let Some(viewer) = guard.as_ref() {
+                    if !self.d3d11_kf_cb_injected {
+                        if let Some(cb) = self.on_request_keyframe.as_ref() {
+                            viewer.set_on_request_keyframe(Arc::clone(cb));
+                            self.d3d11_kf_cb_injected = true;
+                        }
+                    }
+                    self.d3d11_byte_accum += payload.len();
+                    let (eff_rot, content_rect) = shared
+                        .controller
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.remote_display_info)
+                        .map(|d| {
+                            (
+                                d.rotation_deg,
+                                [
+                                    d.content_left,
+                                    d.content_top,
+                                    d.content_right,
+                                    d.content_bottom,
+                                ],
+                            )
+                        })
+                        .unwrap_or((rot_deg, [0.0, 0.0, 1.0, 1.0]));
                     viewer.push_encoded_frame(crate::gpu_win::ViewerEncodedFrame {
                         codec,
+                        is_keyframe: is_kf,
                         width,
                         height,
+                        rotation_deg: eff_rot,
+                        content_rect,
                         payload: payload.to_vec(),
                     });
-                    self.fps_frames += 1;
-                    let elapsed = self.fps_window_start.elapsed().as_secs_f32();
+                    self.d3d11_fps_frames += 1;
+                    let elapsed = self.d3d11_fps_window_start.elapsed().as_secs_f32();
                     if elapsed >= 0.8 {
-                        let fps = viewer.presented_fps().max(self.fps_frames as f32 / elapsed);
-                        let kbps = (self.byte_accum as f32 * 8.0 / 1000.0) / elapsed;
+                        let fps = viewer
+                            .presented_fps()
+                            .max(self.d3d11_fps_frames as f32 / elapsed);
+                        let kbps = (self.d3d11_byte_accum as f32 * 8.0 / 1000.0) / elapsed;
                         let clabel = codec_display_name(codec);
                         let res = (width as u32, height as u32);
                         let mut c = shared.controller.lock().unwrap();
@@ -279,48 +423,144 @@ impl FrameDeliverer {
                         c.bitrate_kbps = kbps;
                         c.resolution = res;
                         c.codec_label = clabel.into();
-                        self.last_resolution = res;
-                        self.last_codec_label = clabel;
-                        self.fps_frames = 0;
-                        self.byte_accum = 0;
-                        self.fps_window_start = Instant::now();
+                        self.d3d11_fps_frames = 0;
+                        self.d3d11_byte_accum = 0;
+                        self.d3d11_fps_window_start = Instant::now();
                     }
                     return;
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            self.d3d11_kf_cb_injected = false;
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = shared;
+
+        self.rx_bytes_accum
+            .fetch_add(payload.len(), Ordering::Relaxed);
+
+        let frame = QueuedVideoFrame {
+            codec,
+            is_keyframe: is_kf,
+            rot_deg,
+            width,
+            height,
+            payload: payload.to_vec(),
+        };
+
+        let outcome = {
+            let (lock, cv) = &*self.decode_queue;
+            if let Ok(mut st) = lock.lock() {
+                let res = st.push(frame, Instant::now());
+                if res == VideoQueuePush::Enqueued {
+                    cv.notify_one();
+                }
+                res
+            } else {
+                VideoQueuePush::Dropped
+            }
+        };
+
+        if outcome == VideoQueuePush::DroppedRequestKeyframe {
+            if let Some(cb) = self.on_request_keyframe.as_ref() {
+                cb();
+            }
+        }
+    }
+}
+
+impl Drop for FrameDeliverer {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.decode_queue;
+        if let Ok(mut st) = lock.lock() {
+            st.closed = true;
+            st.queue.clear();
+            cv.notify_all();
+        }
+        if let Some(h) = self.decode_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_ctrl_video_decode_worker(
+    shared: Arc<SessionStore>,
+    decode_queue: Arc<(Mutex<VideoDecodeQueueState>, Condvar)>,
+    rx_bytes_accum: Arc<AtomicUsize>,
+) {
+    let mut decoder = AutoVideoDecoder::new();
+    let mut frame_seq: u64 = 0;
+    let mut fps_frames: u32 = 0;
+    let mut fps_window_start = Instant::now();
+    let mut last_resolution: (u32, u32) = (0, 0);
+    let mut last_codec_label: &'static str = "";
+
+    loop {
+        let next_frame = {
+            let (lock, cv) = &*decode_queue;
+            let Ok(mut st) = lock.lock() else {
+                break;
+            };
+            loop {
+                if let Some(f) = st.queue.pop_front() {
+                    break Some(f);
+                }
+                if st.closed || shared.shutdown_flag.load(Ordering::Relaxed) {
+                    break None;
+                }
+                let Ok(guard) = cv.wait(st) else {
+                    return;
+                };
+                st = guard;
+            }
+        };
+
+        let Some(frame) = next_frame else {
+            break;
+        };
+        if shared.shutdown_flag.load(Ordering::Relaxed) {
+            break;
+        }
 
         let media = MediaFrame {
             header: MediaFrameHeader {
-                codec,
-                flags: 0,
-                width,
-                height,
-                seq: (self.frame_seq as u32).wrapping_add(1),
+                codec: frame.codec,
+                flags: if frame.is_keyframe {
+                    FRAME_FLAG_KEYFRAME
+                } else {
+                    0
+                },
+                width: frame.width,
+                height: frame.height,
+                seq: (frame_seq as u32).wrapping_add(1),
                 timestamp_ms: now_unix_ms(),
-                payload_len: payload.len() as u32,
+                payload_len: frame.payload.len() as u32,
             },
-            payload: payload.to_vec(),
+            payload: frame.payload,
         };
-        if let Ok(Some(decoded)) = self.decoder.decode(&media) {
-            self.frame_seq += 1;
-            self.fps_frames += 1;
+
+        if let Ok(Some(decoded)) = decoder.decode(&media) {
+            frame_seq += 1;
+            fps_frames += 1;
             let w = decoded.width;
             let h = decoded.height;
             *shared.latest_frame.lock().unwrap() = Some(Arc::new(DecodedRemoteFrame {
-                seq: self.frame_seq,
+                seq: frame_seq,
                 width: w,
                 height: h,
-                rotation_deg: rot_deg,
-                codec,
+                rotation_deg: frame.rot_deg,
+                codec: frame.codec,
                 rgba: decoded.rgba,
             }));
 
-            let clabel = codec_display_name(codec);
-            let elapsed = self.fps_window_start.elapsed().as_secs_f32();
+            let clabel = codec_display_name(frame.codec);
+            let elapsed = fps_window_start.elapsed().as_secs_f32();
             if elapsed >= 0.8 {
-                let fps = self.fps_frames as f32 / elapsed;
-                let kbps = (self.byte_accum as f32 * 8.0 / 1000.0) / elapsed;
+                let fps = fps_frames as f32 / elapsed;
+                let bytes = rx_bytes_accum.swap(0, Ordering::Relaxed);
+                let kbps = (bytes as f32 * 8.0 / 1000.0) / elapsed;
                 let mut c = shared.controller.lock().unwrap();
                 c.fps = fps;
                 if kbps > 0.0 {
@@ -328,17 +568,16 @@ impl FrameDeliverer {
                 }
                 c.resolution = (w, h);
                 c.codec_label = clabel.into();
-                self.last_resolution = (w, h);
-                self.last_codec_label = clabel;
-                self.fps_frames = 0;
-                self.byte_accum = 0;
-                self.fps_window_start = Instant::now();
-            } else if self.last_resolution != (w, h) || self.last_codec_label != clabel {
+                last_resolution = (w, h);
+                last_codec_label = clabel;
+                fps_frames = 0;
+                fps_window_start = Instant::now();
+            } else if last_resolution != (w, h) || last_codec_label != clabel {
                 let mut c = shared.controller.lock().unwrap();
                 c.resolution = (w, h);
                 c.codec_label = clabel.into();
-                self.last_resolution = (w, h);
-                self.last_codec_label = clabel;
+                last_resolution = (w, h);
+                last_codec_label = clabel;
             }
             shared.request_ui_repaint();
         }
@@ -392,106 +631,152 @@ pub(crate) fn prepare_ctrl_gaming_offer(
     ))
 }
 
+/// Spawn a one-shot background thread (`w2w-ctrl-udp-probe`) to complete the 1000 ms UDP
+/// reachability probe and install [`CtrlGamingUdpChannel`] without ever blocking the control plane.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn complete_ctrl_gaming_accept(
-    shared: &Arc<SessionStore>,
+pub(crate) fn spawn_ctrl_gaming_accept(
+    shared: Arc<SessionStore>,
     pending: PendingCtrlGamingOffer,
-    sas_code: &str,
+    sas_code: String,
     host_udp_port: u16,
-    host_pub_b64: &str,
+    host_pub_b64: String,
     selected_codec: VideoCodec,
     accepted_fps: u16,
     last_rx_ms: Option<Arc<AtomicU64>>,
     audio_tx: ControllerAudioTx,
-) -> Option<CtrlGamingUdpChannel> {
-    let (shared_secret, host_pub_sec1) = pending.keypair.diffie_hellman_b64(host_pub_b64).ok()?;
-    let keys = derive_gaming_keys(
-        &shared_secret,
-        sas_code,
-        &host_pub_sec1,
-        &pending.keypair.public_key_sec1(),
-    );
-    let (mut ctrl_tx, mut ctrl_rx) = keys.controller_ciphers();
-    let host_udp_addr = SocketAddr::new(pending.peer_ip, host_udp_port);
-
-    let rtt_us = match probe_udp_peer(
-        pending.socket.inner(),
-        host_udp_addr,
-        &mut ctrl_tx,
-        &mut ctrl_rx,
-        250,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            log_warn(
-                "gaming_udp",
-                format!(
-                    "Controller UDP probe to {host_udp_addr} failed ({e}); keeping reliable TCP/WebRTC stream"
-                ),
-            );
-            return None;
-        }
-    };
-
-    let cb_shared = Arc::clone(shared);
-    let mut deliverer = FrameDeliverer::new();
-
-    let chan = CtrlGamingUdpChannel::start(
-        pending.socket,
-        host_udp_addr,
-        ctrl_tx,
-        ctrl_rx,
-        rtt_us,
-        move |meta, bytes| {
-            if let Some(rx_ts) = last_rx_ms.as_ref() {
-                rx_ts.store(now_unix_ms(), Ordering::Relaxed);
-            }
-            let Ok(codec) = VideoCodec::try_from(meta.codec) else {
+    udp_channel_holder: Arc<Mutex<Option<CtrlGamingUdpChannel>>>,
+    session_closed: Arc<AtomicBool>,
+    on_request_keyframe: Option<KeyframeRequestFn>,
+) {
+    let _ = thread::Builder::new()
+        .name("w2w-ctrl-udp-probe".into())
+        .spawn(move || {
+            let Ok((shared_secret, host_pub_sec1)) =
+                pending.keypair.diffie_hellman_b64(&host_pub_b64)
+            else {
+                log_warn("gaming_udp", "Controller DH key exchange failed for GamingChannelAccept");
                 return;
             };
-            let rot_deg = match (meta.flags & w2w_proto::FRAME_FLAG_ROTATION_MASK) >> 1 {
-                1 => 90,
-                2 => 180,
-                3 => 270,
-                _ => 0,
-            };
-            deliverer.deliver(&cb_shared, codec, rot_deg, meta.width, meta.height, bytes);
-        },
-        move |audio_frame| {
-            audio_tx.push(audio_frame);
-        },
-    )
-    .ok()?;
+            let keys = derive_gaming_keys(
+                &shared_secret,
+                &sas_code,
+                &host_pub_sec1,
+                &pending.keypair.public_key_sec1(),
+            );
+            let (mut ctrl_tx, mut ctrl_rx) = keys.controller_ciphers();
+            let host_udp_addr = SocketAddr::new(pending.peer_ip, host_udp_port);
 
-    shared.gaming.set_ctrl_udp_input_tx(Some(chan.input_tx()));
-    {
-        let mut c = shared.controller.lock().unwrap();
-        c.udp_active = true;
-        c.rtt_ms = Some(((rtt_us + 500) / 1000) as u32);
-        c.target_fps = accepted_fps;
-        c.codec_label = codec_display_name(selected_codec).into();
-        c.hw_pipeline_label = if cfg!(target_os = "windows") {
-            "MF HW / D3D11".into()
-        } else {
-            "W2U UDP".into()
-        };
-    }
-    shared.update_lan_discovery_pause();
-    shared.request_ui_repaint();
-    log_info(
-        "gaming_udp",
-        format!(
-            "Controller Gaming UDP channel active with {host_udp_addr} (rtt={rtt_us}us, codec={selected_codec:?}, fps={accepted_fps})"
-        ),
-    );
-    Some(chan)
+            let rtt_us = match probe_udp_peer(
+                pending.socket.inner(),
+                host_udp_addr,
+                &mut ctrl_tx,
+                &mut ctrl_rx,
+                CTRL_UDP_PROBE_TIMEOUT_MS,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    log_warn(
+                        "gaming_udp",
+                        format!(
+                            "Controller UDP probe to {host_udp_addr} failed ({e}); keeping reliable TCP/WebRTC stream"
+                        ),
+                    );
+                    return;
+                }
+            };
+
+            if session_closed.load(Ordering::Acquire) || shared.shutdown_flag.load(Ordering::Relaxed)
+            {
+                return;
+            }
+
+            let cb_shared = Arc::clone(&shared);
+            let mut deliverer = FrameDeliverer::new(Arc::clone(&shared), on_request_keyframe);
+
+            let Ok(mut chan) = CtrlGamingUdpChannel::start(
+                pending.socket,
+                host_udp_addr,
+                ctrl_tx,
+                ctrl_rx,
+                rtt_us,
+                move |meta, bytes| {
+                    if let Some(rx_ts) = last_rx_ms.as_ref() {
+                        rx_ts.store(now_unix_ms(), Ordering::Relaxed);
+                    }
+                    let Ok(codec) = VideoCodec::try_from(meta.codec) else {
+                        return;
+                    };
+                    let rot_deg = match (meta.flags & w2w_proto::FRAME_FLAG_ROTATION_MASK) >> 1 {
+                        1 => 90,
+                        2 => 180,
+                        3 => 270,
+                        _ => 0,
+                    };
+                    let is_kf = (meta.flags & FRAME_FLAG_KEYFRAME) != 0;
+                    deliverer.deliver(
+                        &cb_shared,
+                        codec,
+                        is_kf,
+                        rot_deg,
+                        meta.width,
+                        meta.height,
+                        bytes,
+                    );
+                },
+                move |audio_frame| {
+                    audio_tx.push(audio_frame);
+                },
+            ) else {
+                return;
+            };
+
+            let input_tx = chan.input_tx();
+            let prev_or_aborted = {
+                let Ok(mut guard) = udp_channel_holder.lock() else {
+                    chan.shutdown();
+                    return;
+                };
+                if session_closed.load(Ordering::Acquire)
+                    || shared.shutdown_flag.load(Ordering::Relaxed)
+                {
+                    drop(guard);
+                    chan.shutdown();
+                    return;
+                }
+                guard.replace(chan)
+            };
+            if let Some(mut old) = prev_or_aborted {
+                old.shutdown();
+            }
+
+            shared.gaming.set_ctrl_udp_input_tx(Some(input_tx));
+            {
+                let mut c = shared.controller.lock().unwrap();
+                c.udp_active = true;
+                c.rtt_ms = Some(((rtt_us + 500) / 1000) as u32);
+                c.target_fps = accepted_fps;
+                c.codec_label = codec_display_name(selected_codec).into();
+                c.hw_pipeline_label = if cfg!(target_os = "windows") {
+                    "MF HW / D3D11".into()
+                } else {
+                    "W2U UDP".into()
+                };
+            }
+            shared.update_lan_discovery_pause();
+            shared.request_ui_repaint();
+            log_info(
+                "gaming_udp",
+                format!(
+                    "Controller Gaming UDP channel active with {host_udp_addr} (rtt={rtt_us}us, codec={selected_codec:?}, fps={accepted_fps})"
+                ),
+            );
+        });
 }
 
 /// Outcome of processing one inbound [`ControlMessage`] inside [`ControllerSessionCore`].
 pub(crate) enum ControlOutcome {
     Continue,
     Approved,
-    GamingChannelReady(CtrlGamingUdpChannel),
     Disconnected(String),
     Rejected,
 }
@@ -505,6 +790,9 @@ pub(crate) struct ControllerSessionCore {
     pub sas_code: String,
     pub peer_ip: Option<IpAddr>,
     pub pending_offer: Option<PendingCtrlGamingOffer>,
+    pub udp_channel_holder: Arc<Mutex<Option<CtrlGamingUdpChannel>>>,
+    pub session_closed: Arc<AtomicBool>,
+    pub on_request_keyframe: Option<KeyframeRequestFn>,
 }
 
 impl ControllerSessionCore {
@@ -626,19 +914,20 @@ impl ControllerSessionCore {
             } => {
                 if accepted {
                     if let Some(offer_state) = self.pending_offer.take() {
-                        if let Some(chan) = complete_ctrl_gaming_accept(
-                            shared,
+                        spawn_ctrl_gaming_accept(
+                            Arc::clone(shared),
                             offer_state,
-                            &self.sas_code,
+                            self.sas_code.clone(),
                             udp_port,
-                            &pubkey_sec1_b64,
+                            pubkey_sec1_b64,
                             selected_codec,
                             accepted_fps,
                             last_rx_ms,
                             audio_tx.clone(),
-                        ) {
-                            return ControlOutcome::GamingChannelReady(chan);
-                        }
+                            Arc::clone(&self.udp_channel_holder),
+                            Arc::clone(&self.session_closed),
+                            self.on_request_keyframe.clone(),
+                        );
                     }
                 } else {
                     self.pending_offer = None;
@@ -680,4 +969,67 @@ pub(crate) fn set_controller_failure(
     c.last_diagnostic = Some(diag);
     drop(c);
     shared.request_ui_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_queued(is_keyframe: bool, tag: u8) -> QueuedVideoFrame {
+        QueuedVideoFrame {
+            codec: VideoCodec::H264,
+            is_keyframe,
+            rot_deg: 0,
+            width: 1920,
+            height: 1080,
+            payload: vec![tag],
+        }
+    }
+
+    #[test]
+    fn video_decode_queue_dpb_safe_overflow_drops_p_frames_and_recovers_on_idr() {
+        let mut q = VideoDecodeQueueState::new();
+        let t0 = Instant::now();
+
+        assert_eq!(q.push(mk_queued(true, 1), t0), VideoQueuePush::Enqueued);
+        for i in 2..=6u8 {
+            assert_eq!(q.push(mk_queued(false, i), t0), VideoQueuePush::Enqueued);
+        }
+        assert_eq!(q.queue.len(), CTRL_VIDEO_DECODE_QUEUE_CAPACITY);
+
+        // Overflow on P-frame must purge stale non-keyframes, enter awaiting_idr, and request IDR.
+        assert_eq!(
+            q.push(mk_queued(false, 7), t0),
+            VideoQueuePush::DroppedRequestKeyframe
+        );
+        assert!(q.awaiting_idr);
+        assert!(q.queue.iter().all(|f| f.is_keyframe));
+
+        // Subsequent P-frame within 300ms cooldown is silently dropped.
+        assert_eq!(
+            q.push(mk_queued(false, 8), t0 + Duration::from_millis(120)),
+            VideoQueuePush::Dropped
+        );
+        // After >= 300ms, another P-frame triggers a rate-limited keyframe request.
+        assert_eq!(
+            q.push(mk_queued(false, 9), t0 + Duration::from_millis(320)),
+            VideoQueuePush::DroppedRequestKeyframe
+        );
+
+        // Fresh IDR resets awaiting_idr and replaces stale buffered frames.
+        assert_eq!(
+            q.push(mk_queued(true, 10), t0 + Duration::from_millis(330)),
+            VideoQueuePush::Enqueued
+        );
+        assert!(!q.awaiting_idr);
+        assert_eq!(q.queue.len(), 1);
+        assert_eq!(q.queue.pop_front().unwrap().payload, vec![10]);
+
+        // P-frame after IDR flows normally.
+        assert_eq!(
+            q.push(mk_queued(false, 11), t0 + Duration::from_millis(335)),
+            VideoQueuePush::Enqueued
+        );
+        assert_eq!(q.queue.pop_front().unwrap().payload, vec![11]);
+    }
 }

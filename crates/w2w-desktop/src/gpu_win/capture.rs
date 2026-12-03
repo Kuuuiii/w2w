@@ -53,6 +53,7 @@ pub struct ZeroCopyDxgiCapturer {
     output1: DxgiOutput1,
     output5: Option<DxgiOutput5>,
     duplication: DxgiDuplication,
+    capture_rect: RECT,
     used_duplicate_output1: bool,
     max_width: u32,
     max_height: u32,
@@ -79,9 +80,9 @@ impl ZeroCopyDxgiCapturer {
         let adapter = dxgi_device
             .get_adapter()
             .map_err(|hr| format!("IDXGIDevice::GetAdapter failed: 0x{:08X}", hr as u32))?;
-        let output = adapter
-            .enum_output(0)
-            .map_err(|hr| format!("IDXGIAdapter::EnumOutputs(0) failed: 0x{:08X}", hr as u32))?;
+        let (output, capture_rect) = adapter
+            .select_primary_output()
+            .map_err(|hr| format!("IDXGIAdapter::EnumOutputs failed: 0x{:08X}", hr as u32))?;
 
         let output1 = output
             .query_output1()
@@ -94,7 +95,8 @@ impl ZeroCopyDxgiCapturer {
         log_info(
             "gpu_win",
             format!(
-                "ZeroCopyDxgiCapturer initialized (DuplicateOutput1={used_duplicate_output1}, cap={max_width}x{max_height})"
+                "ZeroCopyDxgiCapturer initialized (DuplicateOutput1={used_duplicate_output1}, rect=({}, {})..({}, {}), cap={max_width}x{max_height})",
+                capture_rect.left, capture_rect.top, capture_rect.right, capture_rect.bottom
             ),
         );
 
@@ -106,12 +108,17 @@ impl ZeroCopyDxgiCapturer {
             output1,
             output5,
             duplication,
+            capture_rect,
             used_duplicate_output1,
             max_width: (max_width.max(64)) & !1,
             max_height: (max_height.max(64)) & !1,
             vp: None,
             ring_cursor: 0,
         })
+    }
+
+    pub fn capture_rect(&self) -> RECT {
+        self.capture_rect
     }
 
     pub fn device(&self) -> &D3d11Device {

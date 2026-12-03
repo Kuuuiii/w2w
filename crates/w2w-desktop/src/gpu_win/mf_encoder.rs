@@ -4,7 +4,16 @@
 //! SDK or FFmpeg dependencies, ingesting `ID3D11Texture2D` NV12 VRAM surfaces directly via
 //! `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` (0 MB/s PCIe CPU readback).
 
+use std::time::{Duration, Instant};
+
 use w2w_proto::VideoCodec;
+
+/// Minimum live bitrate delta (500 kbps) required before invoking `ICodecAPI::SetValue`.
+const LIVE_BITRATE_MIN_DELTA_BPS: u32 = 500_000;
+
+/// Minimum interval (200 ms) between live `ICodecAPI::SetValue` bitrate updates to avoid
+/// GPU driver lock contention from 50 Hz UDP congestion feedback.
+const LIVE_BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
 use super::mf_pipeline::{
     unlock_mft_if_async, MfPipelineInit, MfStreamPipeline, StreamChangeAction,
@@ -47,6 +56,7 @@ pub struct MfHwEncoder {
     height: u32,
     fps: u32,
     bitrate_bps: u32,
+    last_bitrate_update: Option<Instant>,
     frame_duration_100ns: i64,
     next_pts_100ns: i64,
 }
@@ -217,6 +227,7 @@ impl MfHwEncoder {
             height: cfg.height,
             fps: cfg.fps,
             bitrate_bps: cfg.bitrate_bps,
+            last_bitrate_update: None,
             frame_duration_100ns,
             next_pts_100ns: 0,
         })
@@ -238,13 +249,23 @@ impl MfHwEncoder {
         self.bitrate_bps
     }
 
-    /// Update encoder target bitrate in-place via `ICodecAPI` WITHOUT restarting the MFT!
+    /// Update encoder target bitrate in-place via `ICodecAPI` WITHOUT restarting the MFT.
+    ///
+    /// Throttled to require a delta `>= 500 kbps` and at least `200 ms` between live driver
+    /// updates so 50 Hz congestion ticks never stall the GPU encoder queue.
     pub fn set_bitrate_live(&mut self, bitrate_bps: u32) {
         let clamped = bitrate_bps.clamp(1_000_000, 120_000_000);
-        if clamped == self.bitrate_bps {
+        if clamped.abs_diff(self.bitrate_bps) < LIVE_BITRATE_MIN_DELTA_BPS {
             return;
         }
+        let now = Instant::now();
+        if let Some(last) = self.last_bitrate_update {
+            if now.duration_since(last) < LIVE_BITRATE_MIN_INTERVAL {
+                return;
+            }
+        }
         self.bitrate_bps = clamped;
+        self.last_bitrate_update = Some(now);
         if let Some(api) = &self.codec_api {
             let _ = api.set_value(
                 &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,

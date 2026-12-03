@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use w2w_core::{RtcSessionEvent, W2wRtcSession};
+use w2w_core::{HighResPacer, RtcSessionEvent, W2wRtcSession};
 use w2w_proto::{ControlMessage, Platform, LOCAL_CAPABILITIES};
 
 use self::dialer::ProbedDirectConnection;
 use self::protocol::{
     build_audio_config_msg, local_preferred_gaming_codec, set_controller_failure, ControlOutcome,
     ControllerAudioSink, ControllerControlSink, ControllerSessionCore, FrameDeliverer,
+    KeyframeRequestFn,
 };
 use crate::direct_stream::{DirectPacket, DirectStreamWriter};
 use crate::gaming_transport::CtrlGamingUdpChannel;
@@ -105,6 +106,10 @@ pub(crate) fn drive_controller_direct_session(
     // Thread 1: dedicated blocking `w2w-ctrl-reader` (read_timeout = None, zero polling sleep!)
     let reader_shared = Arc::clone(&shared);
     let reader_writer = writer.clone();
+    let kf_writer = writer.clone();
+    let on_request_keyframe: KeyframeRequestFn = Arc::new(move || {
+        let _ = kf_writer.send_control(&ControlMessage::RequestKeyframe);
+    });
     let reader_approved = Arc::clone(&approved);
     let reader_closed = Arc::clone(&session_closed);
     let reader_last_rx = Arc::clone(&last_rx_ms);
@@ -118,13 +123,19 @@ pub(crate) fn drive_controller_direct_session(
         sas_code,
         peer_ip: Some(peer_ip),
         pending_offer: None,
+        udp_channel_holder: Arc::clone(&reader_udp_holder),
+        session_closed: Arc::clone(&reader_closed),
+        on_request_keyframe: Some(Arc::clone(&on_request_keyframe)),
     };
 
     let reader_handle = thread::Builder::new()
         .name("w2w-ctrl-reader".into())
         .spawn(move || {
             let _ = reader.set_read_timeout(None);
-            let mut deliverer = FrameDeliverer::new();
+            let mut deliverer = FrameDeliverer::new(
+                Arc::clone(&reader_shared),
+                Some(Arc::clone(&on_request_keyframe)),
+            );
             let mut pending_first = Some(first_packet);
 
             loop {
@@ -172,15 +183,6 @@ pub(crate) fn drive_controller_direct_session(
                             ControlOutcome::Approved => {
                                 reader_approved.store(true, Ordering::Release);
                             }
-                            ControlOutcome::GamingChannelReady(chan) => {
-                                let prev = reader_udp_holder
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut g| g.replace(chan));
-                                if let Some(mut old) = prev {
-                                    old.shutdown();
-                                }
-                            }
                             ControlOutcome::Disconnected(text) => {
                                 log_info(
                                     "connect",
@@ -209,6 +211,7 @@ pub(crate) fn drive_controller_direct_session(
                         deliverer.deliver(
                             &reader_shared,
                             media.header.codec,
+                            media.header.is_keyframe(),
                             media.header.rotation_deg(),
                             media.header.width,
                             media.header.height,
@@ -354,6 +357,13 @@ pub(crate) fn drive_controller_webrtc_session(
 
     let (mut audio_sink, audio_tx) = ControllerAudioSink::start(Arc::clone(&shared));
     let peer_ip_opt: Option<IpAddr> = remote_addr.parse::<SocketAddr>().ok().map(|a| a.ip());
+    let session_closed = Arc::new(AtomicBool::new(false));
+    let udp_channel_holder: Arc<Mutex<Option<CtrlGamingUdpChannel>>> = Arc::new(Mutex::new(None));
+    let kf_req_flag = Arc::new(AtomicBool::new(false));
+    let kf_req_cb_flag = Arc::clone(&kf_req_flag);
+    let on_request_keyframe: KeyframeRequestFn = Arc::new(move || {
+        kf_req_cb_flag.store(true, Ordering::Release);
+    });
     let mut core = ControllerSessionCore {
         remote_name: remote_name.clone(),
         remote_platform,
@@ -362,16 +372,19 @@ pub(crate) fn drive_controller_webrtc_session(
         sas_code: sas_code.clone(),
         peer_ip: peer_ip_opt,
         pending_offer: None,
+        udp_channel_holder: Arc::clone(&udp_channel_holder),
+        session_closed: Arc::clone(&session_closed),
+        on_request_keyframe: Some(Arc::clone(&on_request_keyframe)),
     };
 
     let mut auth_sent = false;
     let mut approved = false;
-    let mut deliverer = FrameDeliverer::new();
+    let mut deliverer = FrameDeliverer::new(Arc::clone(&shared), Some(on_request_keyframe));
+    let pacer = HighResPacer::new();
     let mut ping_seq: u64 = 1;
     let mut last_ping = Instant::now();
     let mut last_rx = Instant::now();
     let handshake_deadline = Instant::now() + Duration::from_secs(15);
-    let mut udp_channel: Option<CtrlGamingUdpChannel> = None;
 
     while !shared.shutdown_flag.load(Ordering::Relaxed) {
         if !auth_sent {
@@ -401,8 +414,10 @@ pub(crate) fn drive_controller_webrtc_session(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 ControllerCommand::Disconnect { reason } => {
+                    session_closed.store(true, Ordering::Release);
                     shared.gaming.set_ctrl_udp_input_tx(None);
-                    if let Some(mut ch) = udp_channel.take() {
+                    let old_udp = udp_channel_holder.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut ch) = old_udp {
                         ch.shutdown();
                     }
                     let _ = rtc.send_control(&ControlMessage::Disconnect { reason });
@@ -437,15 +452,21 @@ pub(crate) fn drive_controller_webrtc_session(
             }
         }
 
-        if let Some(ch) = udp_channel.as_ref() {
-            let tel = ch.telemetry();
-            if let Ok(mut c) = shared.controller.lock() {
-                c.loss_permille = tel.loss_permille;
-                if tel.bitrate_kbps > 0.0 {
-                    c.bitrate_kbps = tel.bitrate_kbps;
-                }
-                if let Some(ms) = tel.rtt_ms {
-                    c.rtt_ms = Some(ms);
+        if approved && kf_req_flag.swap(false, Ordering::AcqRel) {
+            let _ = rtc.send_control(&ControlMessage::RequestKeyframe);
+        }
+
+        if let Ok(guard_udp) = udp_channel_holder.lock() {
+            if let Some(ch) = guard_udp.as_ref() {
+                let tel = ch.telemetry();
+                if let Ok(mut c) = shared.controller.lock() {
+                    c.loss_permille = tel.loss_permille;
+                    if tel.bitrate_kbps > 0.0 {
+                        c.bitrate_kbps = tel.bitrate_kbps;
+                    }
+                    if let Some(ms) = tel.rtt_ms {
+                        c.rtt_ms = Some(ms);
+                    }
                 }
             }
         }
@@ -483,11 +504,6 @@ pub(crate) fn drive_controller_webrtc_session(
                                 ControlOutcome::Approved => {
                                     approved = true;
                                 }
-                                ControlOutcome::GamingChannelReady(chan) => {
-                                    if let Some(mut old) = udp_channel.replace(chan) {
-                                        old.shutdown();
-                                    }
-                                }
                                 ControlOutcome::Disconnected(reason) => {
                                     disconnect_reason = Some(reason);
                                 }
@@ -501,6 +517,7 @@ pub(crate) fn drive_controller_webrtc_session(
                             deliverer.deliver(
                                 &shared,
                                 media.header.codec,
+                                media.header.is_keyframe(),
                                 media.header.rotation_deg(),
                                 media.header.width,
                                 media.header.height,
@@ -534,11 +551,14 @@ pub(crate) fn drive_controller_webrtc_session(
             break;
         }
 
-        thread::sleep(Duration::from_millis(1));
+        // High-resolution 1ms poll pacing (avoids Windows 15.625ms default timer ceiling).
+        pacer.sleep_us(1_000);
     }
 
+    session_closed.store(true, Ordering::Release);
     shared.gaming.set_ctrl_udp_input_tx(None);
-    if let Some(mut ch) = udp_channel.take() {
+    let old_udp = udp_channel_holder.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut ch) = old_udp {
         ch.shutdown();
     }
     rtc.disconnect();

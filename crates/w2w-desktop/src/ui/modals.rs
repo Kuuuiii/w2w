@@ -100,11 +100,16 @@ impl W2wDesktopApp {
         let lang = self.lang;
         let s = lang.strings();
 
+        let nav_margin = if self.active_tab == ActiveTab::Viewer && is_connected {
+            Margin::symmetric(10.0, 5.0)
+        } else {
+            Margin::symmetric(14.0, 10.0)
+        };
         egui::TopBottomPanel::top("w2w_nav_bar")
             .frame(
                 egui::Frame::none()
                     .fill(Color32::from_rgb(20, 24, 32))
-                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .inner_margin(nav_margin)
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 45, 58))),
             )
             .show(ctx, |ui| {

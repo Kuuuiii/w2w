@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Margin, TextureHandle, Vec2};
 
@@ -55,6 +55,12 @@ pub struct W2wDesktopApp {
     pub(crate) viewport_user_rotation_deg: u16,
     pub(crate) viewport_zoom: f32,
     pub(crate) viewport_pan: Vec2,
+    pub(crate) viewer_fullscreen: bool,
+    pub(crate) viewer_hud_pinned: bool,
+    pub(crate) viewer_hud_open: bool,
+    pub(crate) viewer_handle_x_ratio: f32,
+    pub(crate) viewer_handle_hover_since: Option<Instant>,
+    pub(crate) viewer_hud_leave_since: Option<Instant>,
     pub(crate) active_drag_buttons: u8,
     pub(crate) last_pointer_norm: Option<(f32, f32)>,
     pub(crate) was_connected: bool,
@@ -115,6 +121,12 @@ impl W2wDesktopApp {
             viewport_user_rotation_deg: 0,
             viewport_zoom: 1.0,
             viewport_pan: Vec2::ZERO,
+            viewer_fullscreen: false,
+            viewer_hud_pinned: false,
+            viewer_hud_open: false,
+            viewer_handle_x_ratio: 0.5,
+            viewer_handle_hover_since: None,
+            viewer_hud_leave_since: None,
             active_drag_buttons: 0,
             last_pointer_norm: None,
             was_connected: false,
@@ -125,6 +137,17 @@ impl W2wDesktopApp {
             log_notice: None,
             copied_notice: None,
         }
+    }
+
+    pub(crate) fn set_viewer_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        if self.viewer_fullscreen == fullscreen {
+            return;
+        }
+        self.viewer_fullscreen = fullscreen;
+        self.viewer_handle_hover_since = None;
+        self.viewer_hud_leave_since = None;
+        self.viewer_hud_open = fullscreen && self.viewer_hud_pinned;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
     }
 
     pub(crate) fn save_preferences(&self) {
@@ -223,6 +246,11 @@ impl eframe::App for W2wDesktopApp {
         }
         self.was_connected = is_connected;
 
+        // Auto-exit viewer fullscreen when disconnected or switched away from Viewer tab.
+        if self.viewer_fullscreen && (!is_connected || self.active_tab != ActiveTab::Viewer) {
+            self.set_viewer_fullscreen(ctx, false);
+        }
+
         // Auto-hide temporary Host QR reveal when hosting stops.
         let is_hosting = host.phase != HostPhase::Idle;
         if !is_hosting && self.was_hosting {
@@ -257,16 +285,26 @@ impl eframe::App for W2wDesktopApp {
         // 1. NON-HIDEABLE PERSISTENT RED STATUS BAR WHILE HOSTING/SHARING SCREEN
         self.render_active_sharing_banner(ctx, &host);
 
-        // 2. TOP NAVIGATION BAR (with Streamer Privacy Mask toggle & Language switcher)
-        self.render_top_nav_bar(ctx, &net, &ctrl, is_connected);
+        // 2. TOP NAVIGATION BAR (hidden in immersive viewer fullscreen; red sharing banner above stays visible)
+        let in_viewer_fullscreen =
+            self.viewer_fullscreen && self.active_tab == ActiveTab::Viewer && is_connected;
+        if !in_viewer_fullscreen {
+            self.render_top_nav_bar(ctx, &net, &ctrl, is_connected);
+        }
 
         // 3. MAIN WORKSPACE CONTENT
+        let viewer_canvas_mode = self.active_tab == ActiveTab::Viewer && is_connected;
+        let central_frame = if viewer_canvas_mode {
+            egui::Frame::none()
+                .fill(Color32::BLACK)
+                .inner_margin(Margin::same(0.0))
+        } else {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(15, 18, 25))
+                .inner_margin(Margin::same(14.0))
+        };
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(15, 18, 25))
-                    .inner_margin(Margin::same(14.0)),
-            )
+            .frame(central_frame)
             .show(ctx, |ui| match self.active_tab {
                 ActiveTab::Connect => self.render_connect_tab(ctx, ui, &net, &ctrl),
                 ActiveTab::Host => self.render_host_tab(ctx, ui, &net, &host),

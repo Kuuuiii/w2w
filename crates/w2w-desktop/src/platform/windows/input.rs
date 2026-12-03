@@ -20,10 +20,22 @@ use crate::platform::{InputInjector, PlatformError, MOD_ALT, MOD_CTRL, MOD_META,
 /// Map primary-monitor normalized coords (`0.0..=1.0`) into Win32 `MOUSEEVENTF_VIRTUALDESK`
 /// absolute space (`0..=65535`).
 pub(crate) fn norm_to_virtual_abs(x_norm: f32, y_norm: f32) -> (i32, i32) {
-    let x = x_norm.clamp(0.0, 1.0);
-    let y = y_norm.clamp(0.0, 1.0);
     let (pw, ph) = primary_screen_size();
     let (vx, vy, vw, vh) = virtual_screen_rect();
+    norm_to_virtual_abs_with_metrics(x_norm, y_norm, (pw, ph), (vx, vy, vw, vh))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn norm_to_virtual_abs_with_metrics(
+    x_norm: f32,
+    y_norm: f32,
+    primary_size: (i32, i32),
+    virtual_rect: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let x = x_norm.clamp(0.0, 1.0);
+    let y = y_norm.clamp(0.0, 1.0);
+    let (pw, ph) = primary_size;
+    let (vx, vy, vw, vh) = virtual_rect;
     let abs_x = if vw > 1 {
         let px = (x * (pw.max(1) - 1) as f32) - vx as f32;
         ((px / (vw - 1) as f32).clamp(0.0, 1.0) * 65535.0).round() as i32
@@ -543,5 +555,22 @@ mod tests {
                 KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
             );
         }
+    }
+
+    #[test]
+    fn norm_to_virtual_abs_aligns_primary_monitor_with_negative_left_secondary() {
+        // Secondary 1920x1080 on the left (-1920..0), Primary 1920x1080 at (0..1920)
+        // Virtual desktop: vx = -1920, vy = 0, vw = 3840, vh = 1080
+        let primary = (1920, 1080);
+        let virtual_desk = (-1920, 0, 3840, 1080);
+
+        let (x0, y0) = norm_to_virtual_abs_with_metrics(0.0, 0.0, primary, virtual_desk);
+        // Primary left edge sits at pixel 1920 out of 3839 -> ~32776
+        assert!((x0 - 32776).abs() <= 20, "x0={x0}");
+        assert_eq!(y0, 0);
+
+        let (x1, y1) = norm_to_virtual_abs_with_metrics(1.0, 1.0, primary, virtual_desk);
+        assert_eq!(x1, 65535);
+        assert_eq!(y1, 65535);
     }
 }

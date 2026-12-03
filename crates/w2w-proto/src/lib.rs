@@ -175,6 +175,38 @@ mod tests {
     }
 
     #[test]
+    fn platform_ios_json_and_auth_roundtrip() {
+        assert_eq!(Platform::Ios.as_str(), "ios");
+        assert_eq!(Platform::Ios.to_string(), "ios");
+        let serialized = serde_json::to_string(&Platform::Ios).unwrap();
+        assert_eq!(serialized, "\"ios\"");
+        let parsed: Platform = serde_json::from_str("\"ios\"").unwrap();
+        assert_eq!(parsed, Platform::Ios);
+
+        let beacon = LanBeacon::new(
+            "dev-ios-01",
+            "iPhone-16",
+            Platform::Ios,
+            47821,
+            true,
+            vec!["100.64.0.55".into()],
+        );
+        let json = serde_json::to_string(&beacon).unwrap();
+        assert!(json.contains("\"platform\":\"ios\""));
+        let decoded_beacon: LanBeacon = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded_beacon, beacon);
+
+        let auth = ControlMessage::AuthRequest {
+            controller_name: "iPad-Pro".into(),
+            controller_platform: Platform::Ios,
+            sas_code: "7391".into(),
+            caps: LOCAL_CAPABILITIES,
+        };
+        let auth_bytes = auth.to_json_bytes().unwrap();
+        assert_eq!(ControlMessage::from_json_bytes(&auth_bytes).unwrap(), auth);
+    }
+
+    #[test]
     fn control_auth_v1_backward_compat_defaults_caps_to_zero() {
         let v1_req = br#"{"type":"auth_request","controller_name":"OldClient","controller_platform":"windows","sas_code":"4829"}"#;
         let decoded_req = ControlMessage::from_json_bytes(v1_req).unwrap();

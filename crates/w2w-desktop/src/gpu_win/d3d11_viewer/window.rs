@@ -1,15 +1,24 @@
-//! Win32 borderless fullscreen window, Raw Input (`WM_INPUT` at 500-1000Hz), RAII `PointerLockGuard`,
-//! 6-KRO keyboard tracking, local hotkeys, and re-entrancy-safe `WndProc`.
+//! Win32 borderless fullscreen window (multi-monitor & DPI-aware), Raw Input (`WM_INPUT` at
+//! 500-1000Hz for Pointer Lock), unlocked absolute mouse mapping (`MouseAbs`), RAII
+//! `PointerLockGuard`, 6-KRO keyboard tracking, local hotkeys, 3-second shortcut OSD banner,
+//! and re-entrancy-safe `WndProc`.
 
+use std::cell::Cell;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use w2w_proto::{win_vk_to_hid_usage, GamingInputPacket};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    FrameRect, GetMonitorInfoW, GetStockObject, MonitorFromPoint, MonitorFromWindow,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, DEFAULT_GUI_FONT, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -17,17 +26,22 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowCursor, ShowWindow,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowCursor, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE,
     RI_KEY_BREAK, RI_KEY_E0, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
     RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KILLFOCUS, WM_QUIT, WM_SIZE, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_POPUP, WS_VISIBLE,
+    RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SIZE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
+use super::presenter::PresentedViewport;
 use crate::logger::{log_info, log_warn};
 
 pub(super) const WM_APP_NEW_FRAME: u32 = WM_APP + 1;
@@ -36,6 +50,17 @@ pub(super) const WM_APP_CLOSE_VIEWER: u32 = WM_APP + 2;
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+
+pub(super) fn format_viewer_window_title(base_title: &str, locked: bool) -> String {
+    if locked {
+        format!("{base_title} [POINTER LOCKED · Ctrl+Alt+Shift+G: Unlock · Ctrl+Alt+Shift+Q: Exit]")
+    } else {
+        format!("{base_title} [Ctrl+Alt+Shift+G: Pointer Lock · Ctrl+Alt+Shift+Q: Exit]")
+    }
+}
+
+pub(super) const SHORTCUT_OSD_TEXT: &str =
+    "Ctrl+Alt+Shift+G: Pointer Lock   ·   Ctrl+Alt+Shift+Q: Exit Fullscreen";
 
 /// RAII pointer-lock guard guaranteeing `ClipCursor(NULL)` + `ShowCursor(TRUE)` on drop.
 struct PointerLockGuard {
@@ -121,13 +146,17 @@ impl Drop for PointerLockGuard {
 /// Mutable state owned exclusively by the D3D11 viewer window thread (referenced via `GWLP_USERDATA`).
 pub(super) struct ViewerWindowState {
     hwnd: HWND,
+    base_title: String,
     pointer_lock: PointerLockGuard,
+    shared_viewport: Rc<Cell<PresentedViewport>>,
     pub(super) should_close: bool,
     pub(super) resized: Option<(u32, u32)>,
     on_input: Arc<dyn Fn(GamingInputPacket) + Send + Sync>,
     start_instant: Instant,
     input_seq: u32,
     buttons_mask: u8,
+    abs_drag_buttons: u8,
+    last_abs_u16: Option<(u16, u16)>,
     modifiers_mask: u8,
     active_keys: [u8; 6],
     active_count: u8,
@@ -136,26 +165,54 @@ pub(super) struct ViewerWindowState {
 impl ViewerWindowState {
     pub(super) fn new(
         hwnd: HWND,
+        base_title: String,
         pointer_locked_atomic: Arc<AtomicBool>,
+        shared_viewport: Rc<Cell<PresentedViewport>>,
         on_input: Arc<dyn Fn(GamingInputPacket) + Send + Sync>,
     ) -> Self {
         Self {
             hwnd,
+            base_title,
             pointer_lock: PointerLockGuard::new(pointer_locked_atomic),
+            shared_viewport,
             should_close: false,
             resized: None,
             on_input,
             start_instant: Instant::now(),
             input_seq: 0,
             buttons_mask: 0,
+            abs_drag_buttons: 0,
+            last_abs_u16: None,
             modifiers_mask: 0,
             active_keys: [0u8; 6],
             active_count: 0,
         }
     }
 
+    fn update_window_title(&self) {
+        let title_wide = to_wide_null(&format_viewer_window_title(
+            &self.base_title,
+            self.pointer_lock.is_locked(),
+        ));
+        // SAFETY: `self.hwnd` is a valid live window on this UI thread and `title_wide` is NUL-terminated.
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, title_wide.as_ptr());
+        }
+    }
+
     pub(super) fn release_pointer_lock(&mut self) {
+        let was_locked = self.pointer_lock.is_locked();
+        self.abs_drag_buttons = 0;
         self.pointer_lock.set(self.hwnd, false);
+        if was_locked {
+            self.update_window_title();
+        }
+    }
+
+    fn set_pointer_lock(&mut self, lock: bool) {
+        self.abs_drag_buttons = 0;
+        self.pointer_lock.set(self.hwnd, lock);
+        self.update_window_title();
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -187,6 +244,11 @@ impl ViewerWindowState {
     }
 
     fn handle_raw_mouse(&mut self, rm: &RAWMOUSE) {
+        // Only emit relative Raw Input mouse packets while Pointer Lock is active;
+        // unlocked mode uses client-coordinate `MouseAbs` via standard Win32 mouse messages.
+        if !self.pointer_lock.is_locked() {
+            return;
+        }
         // SAFETY: `RAWMOUSE::Anonymous.Anonymous` holds `usButtonFlags` & `usButtonData` per Win32 ABI.
         let (bf, button_data) = unsafe {
             (
@@ -244,6 +306,104 @@ impl ViewerWindowState {
         (self.on_input)(pkt);
     }
 
+    fn handle_abs_mouse_move(&mut self, cx: f32, cy: f32) {
+        if self.pointer_lock.is_locked() {
+            return;
+        }
+        let is_dragging = self.abs_drag_buttons != 0;
+        let vp = self.shared_viewport.get();
+        let Some((x_u16, y_u16)) = vp.map_client_to_u16(cx, cy, is_dragging) else {
+            return;
+        };
+        if self.last_abs_u16 == Some((x_u16, y_u16)) {
+            return;
+        }
+        self.last_abs_u16 = Some((x_u16, y_u16));
+        let seq = self.next_seq();
+        (self.on_input)(GamingInputPacket::MouseAbs {
+            input_seq: seq,
+            ts_us_low: self.ts_us_low(),
+            x_u16,
+            y_u16,
+            action: 0,
+            button: 0,
+            wheel_v: 0,
+        });
+    }
+
+    fn handle_abs_mouse_button(&mut self, cx: f32, cy: f32, button: u8, pressed: bool) {
+        if self.pointer_lock.is_locked() {
+            return;
+        }
+        let mask = 1u8 << button.min(2);
+        let vp = self.shared_viewport.get();
+        if pressed {
+            let Some((x_u16, y_u16)) = vp.map_client_to_u16(cx, cy, false) else {
+                return;
+            };
+            self.abs_drag_buttons |= mask;
+            self.last_abs_u16 = Some((x_u16, y_u16));
+            let seq = self.next_seq();
+            (self.on_input)(GamingInputPacket::MouseAbs {
+                input_seq: seq,
+                ts_us_low: self.ts_us_low(),
+                x_u16,
+                y_u16,
+                action: 1,
+                button,
+                wheel_v: 0,
+            });
+        } else if (self.abs_drag_buttons & mask) != 0 {
+            self.abs_drag_buttons &= !mask;
+            let Some((x_u16, y_u16)) = vp.map_client_to_u16(cx, cy, true) else {
+                return;
+            };
+            self.last_abs_u16 = Some((x_u16, y_u16));
+            let seq = self.next_seq();
+            (self.on_input)(GamingInputPacket::MouseAbs {
+                input_seq: seq,
+                ts_us_low: self.ts_us_low(),
+                x_u16,
+                y_u16,
+                action: 2,
+                button,
+                wheel_v: 0,
+            });
+        }
+    }
+
+    fn handle_abs_mouse_wheel(&mut self, screen_x: i32, screen_y: i32, wheel_v: i16) {
+        if self.pointer_lock.is_locked() || wheel_v == 0 {
+            return;
+        }
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        // SAFETY: `self.hwnd` is a valid live window on this UI thread.
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let vp = self.shared_viewport.get();
+        let Some((x_u16, y_u16)) = vp
+            .map_client_to_u16(pt.x as f32, pt.y as f32, false)
+            .or(self.last_abs_u16)
+        else {
+            return;
+        };
+        self.last_abs_u16 = Some((x_u16, y_u16));
+        let seq = self.next_seq();
+        (self.on_input)(GamingInputPacket::MouseAbs {
+            input_seq: seq,
+            ts_us_low: self.ts_us_low(),
+            x_u16,
+            y_u16,
+            action: 3,
+            button: 0,
+            wheel_v,
+        });
+    }
+
     fn handle_raw_keyboard(&mut self, rk: &RAWKEYBOARD) {
         let pressed = (u32::from(rk.Flags) & RI_KEY_BREAK) == 0;
         let is_e0 = (u32::from(rk.Flags) & RI_KEY_E0) != 0;
@@ -278,14 +438,14 @@ impl ViewerWindowState {
         let ctrl_alt_shift = (self.modifiers_mask & 0x07) == 0x07;
         if pressed && ctrl_alt_shift && vkey == b'G' as u16 {
             let next = !self.pointer_lock.is_locked();
-            self.pointer_lock.set(self.hwnd, next);
+            self.set_pointer_lock(next);
             return;
         }
         if pressed
             && ((ctrl_alt_shift && vkey == b'Q' as u16)
                 || ((self.modifiers_mask & 0x04) != 0 && vkey == 0x73))
         {
-            self.pointer_lock.set(self.hwnd, false);
+            self.release_pointer_lock();
             self.should_close = true;
             // SAFETY: Asynchronous `PostMessageW(WM_CLOSE)` does not re-enter `WndProc`.
             unsafe {
@@ -368,6 +528,55 @@ unsafe extern "system" fn viewer_wnd_proc(
                 }
                 return 0;
             }
+            WM_MOUSEMOVE => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_move(cx, cy);
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_button(cx, cy, 0, true);
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_button(cx, cy, 0, false);
+                return 0;
+            }
+            WM_RBUTTONDOWN => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_button(cx, cy, 1, true);
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_button(cx, cy, 1, false);
+                return 0;
+            }
+            WM_MBUTTONDOWN => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_button(cx, cy, 2, true);
+                return 0;
+            }
+            WM_MBUTTONUP => {
+                let cx = (lparam & 0xFFFF) as i16 as f32;
+                let cy = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                (*ptr).handle_abs_mouse_button(cx, cy, 2, false);
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let sx = (lparam & 0xFFFF) as i16 as i32;
+                let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let wheel_v = ((wparam >> 16) & 0xFFFF) as i16;
+                (*ptr).handle_abs_mouse_wheel(sx, sy, wheel_v);
+                return 0;
+            }
             WM_KILLFOCUS => {
                 // SAFETY: Short-lived exclusive borrow; no re-entrant Win32 calls inside `release_pointer_lock`.
                 (*ptr).release_pointer_lock();
@@ -380,9 +589,30 @@ unsafe extern "system" fn viewer_wnd_proc(
                 }
                 return 0;
             }
+            WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                // Re-query the physical monitor bounds and sync window + SwapChain without holding
+                // `&mut ViewerWindowState` across `SetWindowPos` (which synchronously sends `WM_SIZE`).
+                if let Some(rc) = query_monitor_rect_for_hwnd(hwnd) {
+                    let mw = (rc.right - rc.left).max(320);
+                    let mh = (rc.bottom - rc.top).max(240);
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        rc.left,
+                        rc.top,
+                        mw,
+                        mh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if let Some((cw, ch)) = query_client_size(hwnd) {
+                    (*ptr).resized = Some((cw, ch));
+                }
+                return 0;
+            }
             WM_SIZE => {
-                let w = (lparam & 0xFFFF) as u32;
-                let h = ((lparam >> 16) & 0xFFFF) as u32;
+                let (w, h) = query_client_size(hwnd)
+                    .unwrap_or(((lparam & 0xFFFF) as u32, ((lparam >> 16) & 0xFFFF) as u32));
                 if w > 0 && h > 0 {
                     // SAFETY: Short-lived exclusive borrow recording resize dimensions.
                     (*ptr).resized = Some((w, h));
@@ -419,13 +649,87 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Create the borderless fullscreen Win32 window and register Raw Input for mouse + keyboard.
-pub(super) fn create_borderless_window(title: &str) -> Result<(HWND, u32, u32), String> {
+/// Query physical `rcMonitor` of the monitor containing `hwnd`.
+unsafe fn query_monitor_rect_for_hwnd(hwnd: HWND) -> Option<RECT> {
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if hmon.is_null() {
+        return None;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi) != 0
+        && mi.rcMonitor.right > mi.rcMonitor.left
+        && mi.rcMonitor.bottom > mi.rcMonitor.top
+    {
+        Some(mi.rcMonitor)
+    } else {
+        None
+    }
+}
+
+/// Query the physical `rcMonitor` of the monitor currently under the cursor or active foreground
+/// window, falling back to primary screen metrics if unavailable.
+unsafe fn query_target_monitor_rect() -> RECT {
+    let mut pt = POINT { x: 0, y: 0 };
+    let hmon = if GetCursorPos(&mut pt) != 0 {
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+    } else {
+        null_mut()
+    };
+    let hmon = if !hmon.is_null() {
+        hmon
+    } else {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() {
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        } else {
+            null_mut()
+        }
+    };
+    if !hmon.is_null() {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0
+            && mi.rcMonitor.right > mi.rcMonitor.left
+            && mi.rcMonitor.bottom > mi.rcMonitor.top
+        {
+            return mi.rcMonitor;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: GetSystemMetrics(SM_CXSCREEN).max(640),
+        bottom: GetSystemMetrics(SM_CYSCREEN).max(360),
+    }
+}
+
+/// Query current Win32 client area dimensions `(width, height)`.
+unsafe fn query_client_size(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetClientRect(hwnd, &mut rc) != 0 {
+        let w = (rc.right - rc.left).max(0) as u32;
+        let h = (rc.bottom - rc.top).max(0) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+/// Create the borderless fullscreen Win32 window positioned on the active monitor's physical
+/// `rcMonitor` and return `(hwnd, client_w, client_h, monitor_rect)`.
+pub(super) fn create_borderless_window(title: &str) -> Result<(HWND, u32, u32, RECT), String> {
     let class_name = to_wide_null("W2wD3d11GamingViewerClass");
-    let win_title = to_wide_null(title);
+    let win_title = to_wide_null(&format_viewer_window_title(title, false));
 
     // SAFETY: Standard Win32 window class registration & borderless popup creation on UI thread.
-    let (hwnd, screen_w, screen_h) = unsafe {
+    let (hwnd, client_w, client_h, mon_rc) = unsafe {
         let hinstance = GetModuleHandleW(null());
         let wnd_class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -443,30 +747,158 @@ pub(super) fn create_borderless_window(title: &str) -> Result<(HWND, u32, u32), 
         };
         let _ = RegisterClassExW(&wnd_class);
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(640);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(360);
+        let mon_rc = query_target_monitor_rect();
+        let win_w = (mon_rc.right - mon_rc.left).max(640);
+        let win_h = (mon_rc.bottom - mon_rc.top).max(360);
 
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             class_name.as_ptr(),
             win_title.as_ptr(),
             WS_POPUP | WS_VISIBLE,
-            0,
-            0,
-            screen_w,
-            screen_h,
+            mon_rc.left,
+            mon_rc.top,
+            win_w,
+            win_h,
             null_mut(),
             null_mut(),
             hinstance,
             null(),
         );
-        (hwnd, screen_w as u32, screen_h as u32)
+        let (cw, ch) = if hwnd.is_null() {
+            (win_w as u32, win_h as u32)
+        } else {
+            query_client_size(hwnd).unwrap_or((win_w as u32, win_h as u32))
+        };
+        (hwnd, cw, ch, mon_rc)
     };
 
     if hwnd.is_null() {
         return Err("CreateWindowExW failed for D3D11 Gaming Viewer".into());
     }
-    Ok((hwnd, screen_w, screen_h))
+    Ok((hwnd, client_w, client_h, mon_rc))
+}
+
+unsafe extern "system" fn osd_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_PAINT {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_null() {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let _ = GetClientRect(hwnd, &mut rc);
+            // Dark slate pill background (RGB(18, 24, 38) -> BGR 0x00261812)
+            let bg_brush = CreateSolidBrush(0x0026_1812);
+            let border_brush = CreateSolidBrush(0x006A_4E38);
+            if !bg_brush.is_null() {
+                FillRect(hdc, &rc, bg_brush);
+                let _ = DeleteObject(bg_brush as _);
+            }
+            if !border_brush.is_null() {
+                FrameRect(hdc, &rc, border_brush);
+                let _ = DeleteObject(border_brush as _);
+            }
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            let old_font = if !font.is_null() {
+                SelectObject(hdc, font)
+            } else {
+                null_mut()
+            };
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, 0x00F8_FAFC);
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 && len < 256 {
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if got > 0 {
+                    DrawTextW(
+                        hdc,
+                        buf.as_ptr(),
+                        got,
+                        &mut rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+            }
+            if !old_font.is_null() {
+                SelectObject(hdc, old_font);
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Create a transient, click-through, non-activating 3-second shortcut OSD banner at the top of
+/// `mon_rc`. Destroyed automatically after 3 seconds so Flip-Model Independent Flip runs unimpeded.
+pub(super) fn create_shortcut_osd_window(mon_rc: RECT, text: &str) -> HWND {
+    let class_name = to_wide_null("W2wD3d11ShortcutOsdClass");
+    let text_wide = to_wide_null(text);
+    // SAFETY: Standard Win32 non-activating tool window created on the viewer UI thread.
+    unsafe {
+        let hinstance = GetModuleHandleW(null());
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(osd_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let mon_w = (mon_rc.right - mon_rc.left).max(320);
+        let osd_w = 540.min(mon_w - 32).max(240);
+        let osd_h = 34;
+        let osd_x = mon_rc.left + (mon_w - osd_w) / 2;
+        let osd_y = mon_rc.top + 18;
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            text_wide.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            osd_x,
+            osd_y,
+            osd_w,
+            osd_h,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        hwnd
+    }
+}
+
+/// Destroy the transient shortcut OSD window if still open.
+pub(super) fn destroy_osd_window(osd_hwnd: &mut HWND) {
+    if !osd_hwnd.is_null() {
+        // SAFETY: `osd_hwnd` was created on this UI thread and is cleared immediately after destroy.
+        unsafe {
+            let _ = DestroyWindow(*osd_hwnd);
+        }
+        *osd_hwnd = null_mut();
+    }
 }
 
 pub(super) fn attach_state_and_register_raw_input(hwnd: HWND, state: &mut ViewerWindowState) {

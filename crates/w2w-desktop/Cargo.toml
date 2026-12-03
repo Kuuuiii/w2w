@@ -32,6 +32,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
@@ -42,4 +43,4 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
+x11rb = { version = "0.13", default-features = false, features = ["xtest", "randr"] }

@@ -25,7 +25,7 @@ pub const MEDIA_FRAME_HEADER_LEN: usize = 24;
 /// Fixed binary header size of [`crate::MediaChunk`] in bytes.
 pub const MEDIA_CHUNK_HEADER_LEN: usize = 12;
 
-/// Target platform identifier shared across Windows, Linux, macOS, and Android.
+/// Target platform identifier shared across Windows, Linux, macOS, Android, and iOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
@@ -34,6 +34,7 @@ pub enum Platform {
     #[serde(rename = "macos", alias = "darwin")]
     MacOS,
     Android,
+    Ios,
 }
 
 impl Platform {
@@ -51,10 +52,15 @@ impl Platform {
         {
             Platform::Android
         }
+        #[cfg(target_os = "ios")]
+        {
+            Platform::Ios
+        }
         #[cfg(all(
             not(target_os = "windows"),
             not(target_os = "macos"),
-            not(target_os = "android")
+            not(target_os = "android"),
+            not(target_os = "ios")
         ))]
         {
             Platform::Linux
@@ -68,6 +74,7 @@ impl Platform {
             Platform::Linux => "linux",
             Platform::MacOS => "macos",
             Platform::Android => "android",
+            Platform::Ios => "ios",
         }
     }
 }

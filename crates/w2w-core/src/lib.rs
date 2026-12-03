@@ -352,6 +352,17 @@ mod tests {
         assert!(
             diag.suggested_action.contains("Wi-Fi") || diag.suggested_action.contains("Tailscale")
         );
+
+        let remote_ios = NetworkProfile {
+            platform: Platform::Ios,
+            ..remote_android
+        };
+        let ios_diag = diagnose_connection(&local, &remote_ios, None);
+        assert_eq!(ios_diag.severity, DiagnosticSeverity::Warning);
+        assert!(
+            ios_diag.suggested_action.contains("Wi-Fi")
+                || ios_diag.suggested_action.contains("Tailscale")
+        );
     }
 
     #[test]

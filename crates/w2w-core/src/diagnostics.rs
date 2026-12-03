@@ -2,8 +2,8 @@ use w2w_proto::{DiagnosticSeverity, DiagnosticTriplet, NatType, NetworkProfile, 
 
 /// Generate a structured [`DiagnosticTriplet`] from local and remote network profiles.
 ///
-/// Produces neutral, actionable connection guidance, including a warning when an Android
-/// cellular endpoint has no Overlay interface available.
+/// Produces neutral, actionable connection guidance, including a warning when a mobile
+/// (Android / iOS) cellular endpoint has no Overlay interface available.
 pub fn diagnose_connection(
     local: &NetworkProfile,
     remote: &NetworkProfile,
@@ -14,11 +14,12 @@ pub fn diagnose_connection(
 
     let both_have_overlay = !local.overlay_ips.is_empty() && !remote.overlay_ips.is_empty();
     let both_have_ipv6 = local.has_global_ipv6 && remote.has_global_ipv6;
-    let android_cellular_no_overlay =
-        (local.platform == Platform::Android && local.is_cellular && local.overlay_ips.is_empty())
-            || (remote.platform == Platform::Android
-                && remote.is_cellular
-                && remote.overlay_ips.is_empty());
+    let mobile_cellular_no_overlay = (matches!(local.platform, Platform::Android | Platform::Ios)
+        && local.is_cellular
+        && local.overlay_ips.is_empty())
+        || (matches!(remote.platform, Platform::Android | Platform::Ios)
+            && remote.is_cellular
+            && remote.overlay_ips.is_empty());
 
     // 1. UDP completely blocked on either side
     if local.nat_type == NatType::UdpBlocked || remote.nat_type == NatType::UdpBlocked {
@@ -35,8 +36,8 @@ pub fn diagnose_connection(
         };
     }
 
-    // 2. Android cellular without Overlay
-    if android_cellular_no_overlay {
+    // 2. Mobile (Android/iOS) cellular without Overlay
+    if mobile_cellular_no_overlay {
         let severity = if failure_hint.is_some() {
             DiagnosticSeverity::Error
         } else {
@@ -46,10 +47,10 @@ pub fn diagnose_connection(
             local_net,
             remote_net,
             failure_reason: failure_hint
-                .unwrap_or("Android endpoint is on cellular (4G/5G) without an Overlay interface; carrier-grade NAT and short UDP timeouts may disrupt direct P2P.")
+                .unwrap_or("Mobile (Android/iOS) endpoint is on cellular (4G/5G) without an Overlay interface; carrier-grade NAT and short UDP timeouts may disrupt direct P2P.")
                 .to_string(),
             suggested_action:
-                "Switch Android to Wi-Fi, or enable an Overlay mesh (Tailscale / EasyTier / ZeroTier) on both devices for direct routing."
+                "Switch mobile device to Wi-Fi, or enable an Overlay mesh (Tailscale / EasyTier / ZeroTier) on both devices for direct routing."
                     .to_string(),
             severity,
         };

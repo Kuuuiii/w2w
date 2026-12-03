@@ -125,6 +125,14 @@ pub static JA: Strings = Strings {
     btn_fullscreen_d3d11: "フルスクリーン D3D11 240Hz",
     btn_close_d3d11: "D3D11 フルスクリーン終了",
     pointer_lock_hint: "ポインターロック: Ctrl+Alt+Shift+G ・ 終了: Ctrl+Alt+Shift+Q",
+    viewer_more: "その他 ▾",
+    viewer_pan_hint: "Alt+ドラッグで表示領域を移動・Ctrl+Alt+Shift+ホイールでズーム・Ctrl+Alt+Shift+0 リセット",
+    btn_viewer_fullscreen: "⛶ 全画面",
+    btn_viewer_exit_fullscreen: "⛶ 全画面終了",
+    viewer_fullscreen_hint: "全画面切替: Ctrl+Alt+Shift+F ・ HUD: Ctrl+Alt+Shift+H ・ ズーム: Ctrl+Alt+Shift+ホイール ・ リセット: Ctrl+Alt+Shift+0",
+    viewer_hud_pin: "📌 固定",
+    viewer_hud_pinned: "📌 固定中",
+    viewer_hud_handle_hint: "クリックまたはホバーで HUD を表示・横ドラッグで移動・Ctrl+Alt+Shift+H",
 
     // Logs Tab
     section_logs_title: "診断ログ",

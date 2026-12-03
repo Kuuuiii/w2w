@@ -50,9 +50,44 @@ fn attach_parent_console_if_cli_mode() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn enable_windows_dpi_awareness() {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    // Runtime Per-Monitor V2 DPI fallback in case the executable was built without rc.exe/windres
+    // embedding the application manifest.
+    // SAFETY: `user32.dll` is loaded in GUI processes; all symbols are NUL-terminated CStr literals
+    // and the transmuted function pointer types match the exact Win32 ABI.
+    unsafe {
+        let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            return;
+        }
+        if let Some(proc) = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast())
+        {
+            type SetDpiCtxFn = unsafe extern "system" fn(*mut c_void) -> i32;
+            let set_dpi_ctx: SetDpiCtxFn = std::mem::transmute(proc);
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == ((DPI_AWARENESS_CONTEXT)-4)
+            let ok = set_dpi_ctx(-4isize as *mut c_void);
+            if ok != 0 {
+                return;
+            }
+        }
+        if let Some(proc) = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast()) {
+            type SetDpiAwareFn = unsafe extern "system" fn() -> i32;
+            let set_dpi_aware: SetDpiAwareFn = std::mem::transmute(proc);
+            let _ = set_dpi_aware();
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
-    attach_parent_console_if_cli_mode();
+    {
+        enable_windows_dpi_awareness();
+        attach_parent_console_if_cli_mode();
+    }
 
     let args = CliArgs::parse();
     init_logger();
