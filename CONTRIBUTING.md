@@ -1,6 +1,6 @@
 # Contributing to w2w
 
-Thank you for your interest in contributing to **w2w**! Because w2w runs across five operating systems (**Windows, macOS, Linux, Android, and iOS**) with real-time GPU/audio pipelines and strict security invariants, please review these guidelines before opening a pull request.
+Thank you for your interest in contributing to **w2w**! Because w2w prioritizes four core operating systems (**Windows, macOS, Linux, and Android**; plus a paused experimental **iOS Beta** prototype in `ios/`) with real-time GPU/audio pipelines and strict security invariants, please review these guidelines before opening a pull request.
 
 ---
 
@@ -50,9 +50,9 @@ cd android
 ./gradlew :app:assembleRelease
 ```
 
-### iOS & iPadOS (`ios/`, macOS / CI `macos-15`)
+### iOS & iPadOS (`ios/`, Experimental Beta · Paused)
 
-Install Xcode 15+ (Swift 5.9+, iOS 16+ SDK) and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`). Run the exact verification steps enforced by the `ios-ci` job on `macos-15`:
+> **Status**: iOS development is currently paused (no physical test hardware; `ios-ci` is opt-in via manual `workflow_dispatch` with `run_ios_experimental=true` and does not block 4-platform PRs). Contributors with macOS + Xcode 15+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) can still run local verification:
 
 ```bash
 # 1. Run pure-Swift W2wCoreKit unit tests (protocol, crypto, FEC, ADPCM, viewport)

@@ -570,13 +570,13 @@ view-only mode (full controller mode works against Windows/macOS/Linux/Android h
         Create-TarGz -SourceDir $iosStage -ArchivePath $iosTarPath
 
         $ProducedArtifacts.Add(@{
-            Platform = "iOS / iPadOS (Source Kit)"
+            Platform = "iOS / iPadOS (Beta · Source Kit, Paused)"
             FileName = $iosTarName
             Path     = $iosTarPath
-            Note     = "XcodeGen project.yml, SwiftUI/VideoToolbox W2wApp, ReplayKit extension, and W2wCoreKit (build on macOS / Xcode)"
+            Note     = "Experimental Beta (paused, unverified on physical iOS hardware): XcodeGen project.yml, W2wApp, ReplayKit extension, and W2wCoreKit"
         })
-        $MissingPlatforms.Add("iOS signed .ipa (requires macOS + Xcode 16+ & Apple Developer signing)")
-        Write-Host "  [OK] Created $iosTarName (source kit; signed .ipa built on macOS / Xcode)" -ForegroundColor Green
+        $MissingPlatforms.Add("iOS signed .ipa (Experimental Beta paused — no physical iOS device QA)")
+        Write-Host "  [OK] Created $iosTarName (Experimental Beta source kit; iOS development paused)" -ForegroundColor Green
     } else {
         $MissingPlatforms.Add("iOS / iPadOS (ios/ directory not found)")
         Write-Host "  [SKIP] iOS directory not found." -ForegroundColor DarkYellow
@@ -628,7 +628,7 @@ $missingBullets
 
 > Release Date (UTC): $releaseDateUtc
 > License: AGPL-3.0-only (GNU Affero General Public License v3.0)
-> Overview: Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, Android, and iOS/iPadOS (5-platform interoperability).
+> Overview: Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, and Android (4x4 host & controller core support; iOS experimental Beta paused).
 
 ---
 

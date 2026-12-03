@@ -1,8 +1,8 @@
 # w2w Technical Specification (`SPEC.md`)
 
-> **Version**: `v1.3.0` (5-Platform Interoperability + Canvas-First Immersive Viewport + Gaming Mode 240 Hz + Low-Latency A/V + Streamer Privacy Mask)
+> **Version**: `v1.3.2` (4-Platform Core Interoperability + Canvas-First Immersive Viewport + Gaming Mode 240 Hz + Low-Latency A/V + Streamer Privacy Mask; iOS Experimental Beta Paused)
 > **License**: `AGPL-3.0-only`
-> **Core Principles**: Open-source · Free · Zero-login · Zero official relay · Zero official public signaling · **5-Platform Interoperability across Windows, macOS, Linux, Android, and iOS** (full Controller on all 5 platforms; interactive Host on Windows/macOS/Linux/Android; view-only ReplayKit screen & audio broadcast Host on iOS)
+> **Core Principles**: Open-source · Free · Zero-login · Zero official relay · Zero official public signaling · **4-Platform Core Interoperability across Windows, macOS, Linux, and Android** (full 4×4 Host & Controller; `ios/` native Swift prototype preserved as Experimental Beta / Paused pending physical device QA)
 
 For module dependency graphs, dataflow diagrams, and `unsafe` boundary audits, see [ARCHITECTURE.md](ARCHITECTURE.md). For threat model and transport encryption guarantees, see [SECURITY.md](SECURITY.md).
 
@@ -17,7 +17,7 @@ w2w follows a clean multi-layer architecture sharing a single wire protocol spec
 - **`crates/w2w-desktop`**: Windows, macOS, and Linux unified host + controller application (`eframe`/`egui` Canvas-First UI + decoupled controller RX/decode threads + auto-enabled pure-COM Windows DXGI/MF/D3D11/WASAPI + Linux X11 `x11rb/randr` / Wayland / PipeWire + macOS CoreGraphics/ScreenCaptureKit).
 - **`crates/w2w-netcheck`**: Network reachability probe measuring IPv6 inbound reachability, NAT type, Overlay NICs, and 10-minute 2 Mbps steady-state stability with 2×20 s silent conntrack-aging windows.
 - **`android/`**: Native Kotlin + Jetpack Compose app (`MediaProjection` with peer-FPS cap, `MediaCodec` H.264/HEVC incl. Kirin `OMX.hisi` keys, GLES `SurfaceTexture` zero-copy zoom/pan, DPB-safe queue, `AccessibilityService`, `AudioPlaybackCapture` + watermark-monitored `AudioTrack`, `W2wNative` JNI bridge).
-- **`ios/`**: Native Swift 5.9+ / SwiftUI / UIKit app (`iOS 16.0+`, zero external dependencies) organized into `W2wCoreKit` (pure SwiftPM protocol, `CryptoKit` P-256/HKDF/AES-GCM, FEC, ADPCM, `ViewportTransform`), `W2wApp` (Canvas-First `VideoToolbox` H.264/HEVC + `AVAudioEngine` + Direct Touch/Trackpad/Pinch-Zoom/`GCKeyboard`/`GCMouse`), and `W2wBroadcastExtension` (ReplayKit view-only screen & audio Host over App Group Unix socket).
+- **`ios/` (Experimental Beta · Paused)**: Prototype native Swift 5.9+ / SwiftUI / UIKit app (`iOS 16.0+`, zero external dependencies) organized into `W2wCoreKit`, `W2wApp`, and `W2wBroadcastExtension` (ReplayKit view-only Host). Development is paused without physical iOS hardware verification; CI is manual-only.
 
 ---
 

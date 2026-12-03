@@ -5,24 +5,26 @@
 <div align="center">
   <img src="assets/icons/w2w-icon-256.png" width="112" height="112" alt="w2w Logo" />
   <h1>w2w — 跨平台纯 P2P 远程桌面</h1>
-  <p><strong>开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令<br/>Windows / macOS / Linux / Android / iOS 五端互通</strong></p>
+  <p><strong>开源（GNU AGPL-3.0）· 免费 · 免登录 · 零官方中转 · 零官方公共信令<br/>Windows / macOS / Linux / Android 四端互通（iOS 测试版 · 暂停开发）</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-teal.svg" alt="Version v1.3.2" /></a>
-    <a href="#下载与使用指南"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platforms" /></a>
-    <a href="#五端分级连通率说明"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
+    <a href="#下载与使用指南"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg" alt="Platforms" /></a>
+    <a href="ios/README.md"><img src="https://img.shields.io/badge/iOS-%E6%B5%8B%E8%AF%95%E7%89%88%20(%E6%9A%82%E5%81%9C)-lightgrey.svg" alt="iOS 测试版（暂停）" /></a>
+    <a href="#四端分级连通率说明"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
   </p>
 </div>
 
-**w2w** 是一款面向全球用户的开源免费纯 P2P 跨平台远程桌面工具：无需注册账号、不经过任何官方中转服务器、不依赖官方公共信令服务。通过**局域网自动发现 → 本机已有 Overlay 组网自动借道 → 跨公网离线紧凑连接码（`w2w1:...`）**三级通道，在 **Windows、macOS、Linux、Android 与 iOS** 之间建立直接连接，实现**五端互通**（五端完整主控，Windows/macOS/Linux/Android 完整交互式被控，iOS 通过 ReplayKit 提供屏幕与音频只读投屏被控）。
+**w2w** 是一款面向全球用户的开源免费纯 P2P 跨平台远程桌面工具：无需注册账号、不经过任何官方中转服务器、不依赖官方公共信令服务。通过**局域网自动发现 → 本机已有 Overlay 组网自动借道 → 跨公网离线紧凑连接码（`w2w1:...`）**三级通道，在 **Windows、macOS、Linux 与 Android** 之间建立直接连接，实现**四端完整主控与被控互通**。
+
+> **iOS 端状态说明（测试版 · 暂停开发）**：`v1.3.0` 引入的原生 iOS / iPadOS 实验源码（`ios/`）已统一调整为 **测试版（Beta）并暂停开发**。由于当前暂无 iOS 实体真机验证且 GitHub `ios-ci` 存在构建问题，项目现阶段**优先聚焦原有四端（Windows / macOS / Linux / Android）**的稳定性与体验打磨；`ios-ci` 已调整为手动触发（不阻塞主线 CI）。
 
 ---
 
-## 核心亮点（v1.2.x – Unreleased）
+## 核心亮点（v1.2.x – v1.3.2）
 
-- **五端互通 — 原生 iOS & iPadOS 客户端（`ios/`）**：
-  - **完整主控端（`W2wApp` + `W2wCoreKit`）**：原生 Swift 5.9+ / SwiftUI / UIKit 客户端（iOS 16+），无缝连接 Windows / macOS / Linux / Android / iOS 被控端；内置 **VideoToolbox** 硬件 H.264/HEVC 解码（`AVSampleBufferDisplayLayer`）、**AVAudioEngine** 低延迟 IMA-ADPCM 音频播放、Canvas-First 沉浸式视口（直触 / 虚拟触控板 / 双指缩放 / 12pt 边缘磁吸 / 外接 `GCKeyboard` & `GCMouse`）、`W2U`/`W2I` 加密游戏 UDP、局域网发现、二维码扫描与主播隐私遮罩。
-  - **iOS 被控端 ReplayKit 投屏（`W2wBroadcastExtension`）**：通过 `RPBroadcastSampleHandler` + `VTCompressionSession`（实时 H.264/HEVC）与 IMA-ADPCM 经 App Group Unix 域套接字实时广播屏幕与音频，同样强制执行 4 位 SAS 授权确认。**诚实边界说明**：受 Apple iOS 系统沙盒限制（非越狱设备不允许第三方应用注入全局系统触控），iOS 被控端为安全**只读投屏模式**。
+- **实验性 iOS & iPadOS 客户端（`ios/`，测试版 · 暂停开发）**：
+  - 原生 Swift 5.9+ / SwiftUI / `VideoToolbox` / ReplayKit 原型源码保留在 `ios/` 目录供社区参考（`W2wApp` 主控 + `W2wBroadcastExtension` 只读投屏被控）。**目前暂停维护且未经 iOS 真机验证**，优先保障 Windows / macOS / Linux / Android 四端质量。
 - **跨端 Canvas-First 沉浸式视口全面升级（P0 / P1 / P2）**：
   - **Android**：真全屏沉浸式（隐藏状态栏/导航栏、消除 `Scaffold` 灰边与重复 `statusBarsPadding`）、横屏 `FIT` 水平避让挖孔且垂直 0 边距、可拖拽贴边自动淡隐悬浮胶囊、12dp 边缘磁吸容错（Edge Snap）、`systemGestureExclusionRects` 防边缘误触返回、基于 GLES `SurfaceTexture` 的零拷贝双指捏合缩放与 `FILL` 平移。
   - **桌面端（Win/macOS/Linux `egui`）**：连接态 0 灰边单行紧凑工具栏、跨平台一键沉浸全屏（`Ctrl+Alt+Shift+F`）、顶部可拖拽微拉手 HUD、光标锚点缩放、接入 `DisplayInfo.content_*` 有效画面区域，并修复 `Fill` 模式无法平移与 `Ctrl` 误发 Win 键问题。
@@ -35,7 +37,7 @@
   - **Android 高刷与跨端音视频稳态优化**：解锁 144/165 Hz 高刷与硬件 HEVC；Android Host 通过 `KEY_MAX_FPS_TO_ENCODER` + `Surface.setFrameRate` 实现真实按对端刷新率限帧（彻底解决 144 Hz 手机向 60 Hz 平板超发与码率翻倍）；补齐海思麒麟（`OMX.hisi`）低延迟解码键；引入 DPB 安全恢复队列杜绝错删 P 帧花屏与 IDR 风暴；`ControllerAudioPlayer` 播放水位监控自动回弹压低音频延迟；支持 Android 8+ 外接键鼠 `requestPointerCapture()`。
 - **实时低延迟系统音频流**：
   - **48 kHz 立体声 10 ms IMA-ADPCM（`487 B/包`）+ PCM16**：每帧音频完整装入单个加密 `W2U` UDP 数据报（`0x07`）或 DirectStream TCP `"WA"` 帧，单包自同步（丢包不失步，稳态信噪比约 ~43 dB）。
-  - **五端原生音频后端**：Windows 纯 COM **WASAPI Loopback 采集与共享模式低延迟播放**（零 `.lib` 链接）、**Android 10+ `AudioPlaybackCapture`** + 低延迟 `AudioTrack`、**iOS `AVAudioEngine`** 低延迟播放与 ReplayKit 音频广播、**Linux PipeWire / PulseAudio**（`parec` / `pacat`，兼容 musl 静态构建；macOS 为编译安全占位适配层）。
+  - **多端原生音频后端**：Windows 纯 COM **WASAPI Loopback 采集与共享模式低延迟播放**（零 `.lib` 链接）、**Android 10+ `AudioPlaybackCapture`** + 低延迟 `AudioTrack`、**Linux PipeWire / PulseAudio**（`parec` / `pacat`，兼容 musl 静态构建；macOS 为编译安全占位适配层；iOS 测试版含 `AVAudioEngine` 原型）。
 - **直播 / 隐私遮罩模式（Streamer / Privacy Mask Mode）**：
   - 桌面端、Android 与 iOS 顶部一键眼睛开关即时遮罩 IPv4 / IPv6 / Overlay 地址、离线连接码与二维码；同时「复制」按钮仍在后台复制真实地址/连接码，防止直播或录屏泄露端点。
 
@@ -47,7 +49,7 @@
 |---|---|---|---|
 | **Windows 桌面端（实机主控 & 被控）** | Windows 10/11 x86_64 · Rust 1.78+（`x86_64-pc-windows-gnu` 与 CI `msvc`） | **NVIDIA GeForce RTX 5060 Ti** · `1920×1080 @ 144 Hz` · DXGI 1.5 · 硬件 H.264/HEVC MFT 编码 & DXVA H.264 解码 · WASAPI Loopback/Render | 1080p@240fps 零拷贝 GPU MFT 实测基准、本机 WASAPI 环回/播放实时音频测试、无头 `str0m` DTLS-SRTP 自测、全工作区 Rust 单元测试全通过 |
 | **Android 真机（USB 实机验证）** | **Android 16**（`API 36`）· JDK 17+ / Gradle · `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` | **realme RMX3888** · `1264×2780 @ 144 Hz` 高刷屏 · 高通 `c2.qti.hevc.decoder.low_latency` 硬解 · `AudioPlaybackCapture` + 低延迟 `AudioTrack` | Release APK 真机冷启动零崩溃、Kotlin 单元测试（含 Rust↔Kotlin 逐字节一致的 HKDF-SHA256 与 IMA-ADPCM 向量）、`lintDebug` + `lintVitalRelease` 零错误 |
-| **iOS & iPadOS（`ios/`）** | **iOS 16.0+** · Swift 5.9+ / Xcode 15+ · CI `macos-15` | `VideoToolbox` H.264/HEVC · `AVAudioEngine` · `GCKeyboard` / `GCMouse` · ReplayKit `RPBroadcastSampleHandler` | `W2wCoreKit` SwiftPM 单元测试（`swift test`：逐字节对齐 `W2`/`WK`/`WA`/`W2U`/`W2I`、HKDF-SHA256、IMA-ADPCM、`ViewportTransform`）、`xcodegen generate` + CI 无签名模拟器编译、`Info.plist` 合规校验 |
+| **iOS & iPadOS（`ios/`，测试版 · 暂停）** | **iOS 16.0+** · Swift 5.9+ / Xcode 15+ · 仅手动 CI | `VideoToolbox` H.264/HEVC · `AVAudioEngine` · ReplayKit `RPBroadcastSampleHandler` | **测试版（暂停开发）** — 暂无 iOS 实体真机测试，`ios-ci` 默认关闭（仅 `workflow_dispatch` 手动勾选触发） |
 | **Linux（x86_64）** | 静态 `x86_64-unknown-linux-musl` + CI `ubuntu-latest`（`gnu`） | X11（`XShm`/`XTest`/`x11rb/randr`）、Wayland（`xdg-desktop-portal` + PipeWire）、`parec`/`pacat` 音频 | 完整 Release 二进制交叉编译通过 + `clippy -D warnings` 零警告 |
 | **macOS（Apple Silicon / Intel）** | `aarch64-apple-darwin` 交叉检查 + CI `macos-15` | CoreGraphics / ScreenCaptureKit / `w2w.app`（完整 `Info.plist`） | 零警告编译检查 + `Info.plist` 合规校验 |
 
@@ -73,7 +75,7 @@
 | **Linux** | 主流 x86_64 发行版（X11 或 Wayland） | X11 `XShm`（`x11rb/randr` 主屏）/ Wayland `xdg-desktop-portal` + PipeWire | 需安装 `pipewire-pulse` 或 `pulseaudio-utils`（`parec` / `pacat`） | X11 `XTest` / Wayland portal |
 | **macOS** | macOS 12.3+（Apple Silicon 或 Intel） | 屏幕录制 API | 编译安全占位层（原生 CoreAudio Tap 已列入后续版本） | 辅助功能 API（`CGEvent`） |
 | **Android** | Android 8.0+（API 26）；被控采集声音需 **Android 10+（API 29）** | `MediaProjection` + 硬件 `MediaCodec`（`video/avc` & `video/hevc`、麒麟 `OMX.hisi` 低延迟键、GLES `SurfaceTexture`） | 被控：Android 10+ `AudioPlaybackCapture`（`RECORD_AUDIO`）· 主控：低延迟 `AudioTrack`（水位自动回弹） | 无障碍服务（被控）· 直触 / 触控板 / 捏合缩放 / `requestPointerCapture()`（主控） |
-| **iOS & iPadOS** | iOS 16.0+ / iPadOS 16.0+（arm64） | 主控：`VideoToolbox` H.264/HEVC（`AVSampleBufferDisplayLayer`）· 被控：ReplayKit `VTCompressionSession` | 主控：`AVAudioEngine` 低延迟 IMA-ADPCM · 被控：ReplayKit 音频经 App Group Unix 套接字广播 | 主控：直触 / 触控板 / 捏合缩放 / `GCKeyboard` & `GCMouse` · **被控：只读投屏**（Apple iOS 沙盒禁止第三方注入全局触控） |
+| **iOS & iPadOS（测试版 · 暂停）** | iOS 16.0+ / iPadOS 16.0+（arm64） | 主控：`VideoToolbox` H.264/HEVC · 被控：ReplayKit `VTCompressionSession` *（未经真机验证）* | 主控：`AVAudioEngine` · 被控：ReplayKit 音频 *（测试版）* | 主控：直触 / 触控板 / `GCKeyboard` · **被控：只读投屏** *（暂停开发）* |
 
 ### 分档硬件与网络性能要求
 
@@ -99,18 +101,18 @@ w2w 在不同网络与延迟档位下使用三条传输路径，各路径真实�
 
 ---
 
-## 五端分级连通率说明
+## 四端分级连通率说明
 
-纯无中转 P2P 连通率受物理网络环境（CGNAT、运营商 IPv6 防火墙、路由器 conntrack 老化、企业/校园网 UDP 封锁）制约：
+纯无中转 P2P 连通率受物理网络环境（CGNAT、运营商 IPv6 防火墙、路由器 conntrack 老化、企业/校园网 UDP 封锁）制约（以下核心保证覆盖 Windows / macOS / Linux / Android 四端；iOS 为暂停中的测试版）：
 
-| 链路场景 | 覆盖的五端组合 | 预期连通率 | 保证级别 |
+| 链路场景 | 覆盖的四端组合 | 预期连通率 | 保证级别 |
 |---|---|---|---|
-| **同局域网（LAN）** | 任意五端组合（Windows/macOS/Linux/Android/iOS；iOS 被控为只读投屏） | **~100%** | **核心保证**（UDP `47820` 自动发现，免复制直连） |
-| **已有 Overlay（Tailscale / ZeroTier / EasyTier / WireGuard）** | 任意五端组合（含蜂窝网 Android / iOS） | **~95%+** | **核心保证**（自动识别虚拟网卡，绝不抢占 Android `VpnService`） |
-| **家庭宽带 ↔ 家庭宽带 / Wi-Fi 移动端（同运营商）** | 五端互通 | ~65%–80%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
-| **家庭宽带 ↔ 家庭宽带（跨运营商）** | 五端互通 | ~55%–70%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
-| **移动蜂窝网主控 → 家庭宽带被控** | Android / iOS / 笔记本 → 桌面端 | ~45%–60%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
-| **任意端 → 4G/5G 蜂窝网移动端被控** | 任意端 → 蜂窝网 Android / iOS | **<20%–40%**（强依赖移动 IPv6 入站与前台保活） | **不保证高可用** — 建议切 Wi-Fi 或启用 Overlay |
+| **同局域网（LAN）** | 任意四端组合（Windows/macOS/Linux/Android） | **~100%** | **核心保证**（UDP `47820` 自动发现，免复制直连） |
+| **已有 Overlay（Tailscale / ZeroTier / EasyTier / WireGuard）** | 任意四端组合（含蜂窝网 Android） | **~95%+** | **核心保证**（自动识别虚拟网卡，绝不抢占 Android `VpnService`） |
+| **家庭宽带 ↔ 家庭宽带 / Wi-Fi 移动端（同运营商）** | 四端互通 | ~65%–80%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
+| **家庭宽带 ↔ 家庭宽带（跨运营商）** | 四端互通 | ~55%–70%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
+| **移动蜂窝网主控 → 家庭宽带被控** | Android / 笔记本 → 桌面端 | ~45%–60%（可用 `w2w-netcheck` 实测） | 尽力直连 + 诊断三元组 |
+| **任意端 → 4G/5G 蜂窝网移动端被控** | 任意端 → 蜂窝网 Android | **<20%–40%**（强依赖移动 IPv6 入站与前台保活） | **不保证高可用** — 建议切 Wi-Fi 或启用 Overlay |
 | **严格防火墙网（企业 / 校园 / 酒店）** | 任意组合 | **0%–15%** | **不承诺**（若封禁非 DNS UDP，需走已有 VPN/Overlay） |
 
 任何链路建连失败时，w2w 均会输出结构化 **`DiagnosticTriplet`**（`local_net`、`remote_net`、`failure_reason`、`suggested_action`），明确给出原因与建议切换方案。
@@ -135,7 +137,7 @@ w2w 面向全球用户采用中立、透明、最小暴露面的安全原则：
 ## 文档索引
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Rust 4-crate、Android 与 iOS（`W2wCoreKit` / `W2wApp` / `W2wBroadcastExtension`）分层 Mermaid 架构图、Gaming Mode 与音频数据流、完整线协议契约与 `unsafe` 边界清单。
-- [SPEC.md](SPEC.md) — 五端精简技术规格说明书与各平台能力边界表。
+- [SPEC.md](SPEC.md) — 四端核心技术规格说明书与各平台能力边界表（含暂停中的 iOS 测试版说明）。
 - [SECURITY.md](SECURITY.md) — 传输加密矩阵、会话安全不变量与漏洞披露方式。
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 本地开发配置（Rust / Android / iOS）、CI 质量门禁、模块边界纪律与 PR 检查清单。
 - [CHANGELOG.md](CHANGELOG.md) — 版本变更记录（`v1.3.2`、`v1.3.1`、`v1.3.0`、`v1.2.1`、`v1.2.0`、`v1.1.0`、`v1.0.4`、`v1.0.0`）。
@@ -155,7 +157,7 @@ w2w 面向全球用户采用中立、透明、最小暴露面的安全原则：
 | **Linux (x86_64)** | `w2w-v1.3.2-linux-x86_64.tar.gz` | `w2w-desktop`、`w2w-netcheck`、`w2w.desktop`、`install.sh`、图标、`README.md`、`LICENSE` |
 | **macOS (Apple Silicon / Intel)** | `w2w-v1.3.2-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app`（含 `w2w-desktop`、`w2w-netcheck` 与完整 `Info.plist`） |
 | **Android (Universal)** | `w2w-v1.3.2-android-universal.apk` | 含 `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` 的通用安装包 |
-| **iOS & iPadOS (arm64)** | 通过 `ios/project.yml` 源码构建（Xcode 15+ 与 XcodeGen） | `W2wApp` + 内嵌 `W2wBroadcastExtension` + `W2wCoreKit`（`macos-15` CI 自动验证 `swift test` 与无签名模拟器编译；真机部署请使用个人/团队 Apple Developer 签名） |
+| **iOS & iPadOS（测试版 · 暂停）** | 实验源码套件（`ios/project.yml`，暂不提供预编译 `.ipa`） | `W2wApp` + `W2wBroadcastExtension` + `W2wCoreKit` 原型代码（**已暂停开发，无真机验证，默认关闭 CI**） |
 
 下载后校验 SHA-256：
 
@@ -310,7 +312,9 @@ cd android
 ./gradlew :app:assembleRelease
 ```
 
-### 编译与测试 iOS（`ios/`，macOS / CI `macos-15`）
+### 编译与测试 iOS（`ios/`，测试版 · 暂停开发）
+
+> **暂停说明**：由于暂无 iOS 实体设备测试，iOS 端开发现已暂停，`ios-ci` 改为手动触发。以下构建命令仅保留供具备 macOS + Xcode 环境的社区贡献者参考：
 
 ```bash
 # 1. 运行纯 Swift W2wCoreKit 协议、加密、FEC、ADPCM 与视口单元测试

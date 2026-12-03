@@ -5,24 +5,26 @@
 <div align="center">
   <img src="assets/icons/w2w-icon-256.png" width="112" height="112" alt="w2w Logo" />
   <h1>w2w — Cross-Platform Peer-to-Peer Remote Desktop</h1>
-  <p><strong>Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling<br/>5-Platform Interoperability across Windows, macOS, Linux, Android, and iOS</strong></p>
+  <p><strong>Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling<br/>Windows / macOS / Linux / Android 4-Platform Interoperability (iOS Beta · Paused)</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.2-teal.svg" alt="Version v1.3.2" /></a>
-    <a href="#download--usage"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platforms" /></a>
+    <a href="#download--usage"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-brightgreen.svg" alt="Platforms" /></a>
+    <a href="ios/README.md"><img src="https://img.shields.io/badge/iOS-Beta%20(Paused)-lightgrey.svg" alt="iOS Beta Paused" /></a>
     <a href="#connectivity-tiers"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
   </p>
 </div>
 
-**w2w** is a free, open-source, pure peer-to-peer remote desktop application built for users who want direct control over their own devices and links—with no account registration, no official relay servers, and no official public signaling infrastructure. It automatically discovers peers via **LAN broadcast → existing Overlay networks (Tailscale / ZeroTier / EasyTier / WireGuard) → offline compact connection codes (`w2w1:...`)**, delivering **5-platform interoperability across Windows, macOS, Linux, Android, and iOS** (full Controller across all 5 platforms, full interactive Host on Windows/macOS/Linux/Android, and ReplayKit screen & audio broadcast Host on iOS).
+**w2w** is a free, open-source, pure peer-to-peer remote desktop application built for users who want direct control over their own devices and links—with no account registration, no official relay servers, and no official public signaling infrastructure. It automatically discovers peers via **LAN broadcast → existing Overlay networks (Tailscale / ZeroTier / EasyTier / WireGuard) → offline compact connection codes (`w2w1:...`)**, delivering **full 4×4 host & controller interoperability across Windows, macOS, Linux, and Android**.
+
+> **iOS Status (Experimental Beta · Development Paused)**: Native iOS/iPadOS source (`ios/`) introduced in `v1.3.0` is now marked **Beta / Experimental** and **paused** while development prioritizes the 4 core platforms (Windows, macOS, Linux, Android), as maintainers currently do not have physical iOS hardware for device testing and `ios-ci` is set to manual-only (`workflow_dispatch`).
 
 ---
 
-## Highlights (v1.2.x – Unreleased)
+## Highlights (v1.2.x – v1.3.2)
 
-- **5-Platform Interoperability — Native iOS & iPadOS Client (`ios/`)**:
-  - **Full Controller (`W2wApp` + `W2wCoreKit`)**: Native Swift 5.9+ / SwiftUI / UIKit client (iOS 16+) connecting seamlessly to Windows, macOS, Linux, Android, and iOS peers with hardware **VideoToolbox** H.264/HEVC decoding (`AVSampleBufferDisplayLayer`), **AVAudioEngine** low-latency IMA-ADPCM playback, Canvas-First immersive viewer (Direct Touch, Virtual Trackpad, Pinch-Zoom, 12pt Edge Snap, `GCKeyboard` & `GCMouse`), encrypted `W2U`/`W2I` Gaming UDP, LAN discovery, QR scanner, and Privacy Mask.
-  - **iOS Host via ReplayKit (`W2wBroadcastExtension`)**: Broadcasts real-time screen (`VTCompressionSession` H.264/HEVC) and audio (`IMA-ADPCM`) over an App Group Unix domain socket with mandatory 4-digit SAS approval. **Honest OS Boundary**: Because Apple's iOS sandbox prohibits third-party apps from injecting global system-wide touches on non-jailbroken devices, iOS Host operates in safe **view-only screen & audio broadcast** mode.
+- **Experimental iOS & iPadOS Client (`ios/`, Beta · Development Paused)**:
+  - **Controller (`W2wApp` + `W2wCoreKit`, Beta)** & **ReplayKit View-Only Host (`W2wBroadcastExtension`, Beta)**: Prototype Swift 5.9+ / SwiftUI / `VideoToolbox` / `AVAudioEngine` client and ReplayKit broadcast extension retained in `ios/` for community reference. **Paused & unverified on physical iOS hardware**; active development focuses on Windows, macOS, Linux, and Android.
 - **Cross-Platform Canvas-First Immersive Viewport (P0 / P1 / P2)**:
   - **Android**: True edge-to-edge immersive fullscreen (hidden status/navigation bars, eliminated `Scaffold` gray border and duplicate `statusBarsPadding`), landscape `FIT` horizontal cutout avoidance with zero vertical margins, draggable edge-snapping auto-fading floating pill, 12dp Edge Snap tolerance, `systemGestureExclusionRects` accidental-back prevention, and zero-copy GLES `SurfaceTexture` pinch-to-zoom & `FILL` panning.
   - **Desktop (`egui` on Windows / macOS / Linux)**: Zero-border single-row compact toolbar while connected, cross-platform one-key immersive fullscreen (`Ctrl+Alt+Shift+F`), draggable top micro-handle HUD, cursor-anchored zoom, `DisplayInfo.content_*` active-rect alignment, and fixes for `Fill` panning and `Ctrl` misfiring the Windows key.
@@ -47,7 +49,7 @@ Builds, protocols, and GPU/audio pipelines were verified on the following softwa
 |---|---|---|---|
 | **Windows Desktop (Live Host & Controller)** | Windows 10/11 x86_64 · Rust 1.78+ (`x86_64-pc-windows-gnu` & CI `msvc`) | **NVIDIA GeForce RTX 5060 Ti** · `1920×1080 @ 144 Hz` · DXGI 1.5 · HW H.264/HEVC MFT encoder & DXVA H.264 decoder · WASAPI Loopback & Render | Zero-copy 240 FPS GPU MFT benchmark, live WASAPI loopback/render test, headless `str0m` DTLS-SRTP self-test, workspace Rust test suite |
 | **Android Device (Live USB QA)** | **Android 16** (`API 36`) · JDK 17+ / Gradle · `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` | **realme RMX3888** · `1264×2780 @ 144 Hz` OLED · Qualcomm `c2.qti.hevc.decoder.low_latency` · `AudioPlaybackCapture` + Low-Latency `AudioTrack` | Release APK cold-boot & runtime stability, Kotlin unit tests (incl. bit-exact Rust↔Kotlin HKDF-SHA256 & IMA-ADPCM vectors), `lintDebug` + `lintVitalRelease` |
-| **iOS & iPadOS (`ios/`)** | **iOS 16.0+** · Swift 5.9+ / Xcode 15+ · CI `macos-15` | `VideoToolbox` H.264/HEVC · `AVAudioEngine` · `GCKeyboard` / `GCMouse` · ReplayKit `RPBroadcastSampleHandler` | `W2wCoreKit` SwiftPM unit tests (`swift test`: bit-exact `W2`/`WK`/`WA`/`W2U`/`W2I`, HKDF-SHA256, IMA-ADPCM, `ViewportTransform`), `xcodegen generate` + unsigned Simulator build in CI, `Info.plist` hygiene check |
+| **iOS & iPadOS (`ios/`, Beta · Paused)** | **iOS 16.0+** · Swift 5.9+ / Xcode 15+ · Manual CI only | `VideoToolbox` H.264/HEVC · `AVAudioEngine` · ReplayKit `RPBroadcastSampleHandler` | **Experimental Beta (Paused)** — no physical iOS device QA; `ios-ci` disabled on push/PR (`workflow_dispatch` opt-in only) |
 | **Linux (x86_64)** | Static `x86_64-unknown-linux-musl` + CI `ubuntu-latest` (`gnu`) | X11 (`XShm`/`XTest`/`x11rb/randr`), Wayland (`xdg-desktop-portal` + PipeWire), `parec`/`pacat` audio | Full Release binary build + `clippy -D warnings` |
 | **macOS (Apple Silicon / Intel)** | `aarch64-apple-darwin` cross-check + CI `macos-15` | CoreGraphics / ScreenCaptureKit / `w2w.app` bundle (`Info.plist`) | Zero-warning compile check + `Info.plist` hygiene verification |
 
@@ -73,7 +75,7 @@ Builds, protocols, and GPU/audio pipelines were verified on the following softwa
 | **Linux** | Modern x86_64 distro (X11 or Wayland) | X11 `XShm` (`x11rb/randr` primary display) / Wayland `xdg-desktop-portal` + PipeWire | `pipewire-pulse` or `pulseaudio-utils` (`parec` / `pacat`) | X11 `XTest` / Wayland portal |
 | **macOS** | macOS 12.3+ (Apple Silicon or Intel) | Screen Recording API | Compile-safe stub (native CoreAudio tap planned) | Accessibility API (`CGEvent`) |
 | **Android** | Android 8.0+ (API 26); **Android 10+ (API 29)** for host audio | `MediaProjection` + hardware `MediaCodec` (`video/avc` & `video/hevc`, Kirin `OMX.hisi` low-latency keys, GLES `SurfaceTexture`) | Host: Android 10+ `AudioPlaybackCapture` (`RECORD_AUDIO`) · Controller: Low-Latency `AudioTrack` (watermark auto-recovery) | Accessibility Service (host) · Direct Touch / Trackpad / Pinch-Zoom / `requestPointerCapture()` (controller) |
-| **iOS & iPadOS** | iOS 16.0+ / iPadOS 16.0+ (arm64) | Controller: `VideoToolbox` H.264/HEVC (`AVSampleBufferDisplayLayer`) · Host: ReplayKit `VTCompressionSession` | Controller: `AVAudioEngine` low-latency IMA-ADPCM · Host: ReplayKit audio over App Group Unix socket | Controller: Direct Touch / Trackpad / Pinch-Zoom / `GCKeyboard` & `GCMouse` · **Host: View-only broadcast** (iOS sandbox prohibits 3rd-party global touch injection) |
+| **iOS & iPadOS (Beta · Paused)** | iOS 16.0+ / iPadOS 16.0+ (arm64) | Controller: `VideoToolbox` H.264/HEVC · Host: ReplayKit `VTCompressionSession` *(unverified on physical hardware)* | Controller: `AVAudioEngine` · Host: ReplayKit audio *(Beta)* | Controller: Touch / Trackpad / `GCKeyboard` · **Host: View-only broadcast** *(development paused)* |
 
 ### Hardware & Network Performance Profiles
 
@@ -105,12 +107,12 @@ Pure serverless P2P reachability is bounded by real-world network physics (CGNAT
 
 | Network Scenario | Platform Matrix | Expected Reachability | Guarantee Tier |
 |---|---|---|---|
-| **Same LAN** | Any 5-platform pair (Windows/macOS/Linux/Android/iOS; iOS Host view-only) | **~100%** | **Core guarantee** (UDP `47820` auto-discovery, zero copy-paste) |
-| **Existing Overlay (Tailscale / ZeroTier / EasyTier / WireGuard)** | Any 5-platform pair (including cellular Android/iOS) | **~95%+** | **Core guarantee** (auto-detects virtual NICs; never hijacks Android `VpnService`) |
-| **Home Broadband ↔ Home Broadband / Wi-Fi Mobile (same ISP)** | 5-platform | ~65%–80% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
-| **Home Broadband ↔ Home Broadband (cross-ISP)** | 5-platform | ~55%–70% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
-| **Cellular Controller → Home Broadband Host** | Android / iOS / Laptop → Desktop | ~45%–60% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
-| **Any Peer → 4G/5G Cellular Mobile Host** | Any → Cellular Android / iOS | **<20%–40%** (depends on mobile IPv6 inbound & background survival) | **Not guaranteed** — switch to Wi-Fi or use an Overlay VPN |
+| **Same LAN** | Any 4-platform pair (Windows/macOS/Linux/Android; iOS Beta paused) | **~100%** | **Core guarantee** (UDP `47820` auto-discovery, zero copy-paste) |
+| **Existing Overlay (Tailscale / ZeroTier / EasyTier / WireGuard)** | Any 4-platform pair (including cellular Android) | **~95%+** | **Core guarantee** (auto-detects virtual NICs; never hijacks Android `VpnService`) |
+| **Home Broadband ↔ Home Broadband / Wi-Fi Mobile (same ISP)** | 4-platform | ~65%–80% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
+| **Home Broadband ↔ Home Broadband (cross-ISP)** | 4-platform | ~55%–70% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
+| **Cellular Controller → Home Broadband Host** | Android / Laptop → Desktop | ~45%–60% (verify with `w2w-netcheck`) | Best-effort direct P2P + structured diagnostics |
+| **Any Peer → 4G/5G Cellular Mobile Host** | Any → Cellular Android | **<20%–40%** (depends on mobile IPv6 inbound & background survival) | **Not guaranteed** — switch to Wi-Fi or use an Overlay VPN |
 | **Strict Firewall (Enterprise / Campus / Hotel)** | Any | **0%–15%** | **Not guaranteed** when non-DNS UDP is blocked |
 
 Whenever any path fails, w2w emits a structured **`DiagnosticTriplet`** (`local_net`, `remote_net`, `failure_reason`, `suggested_action`) explaining the root cause and recommended recovery action.
@@ -135,7 +137,7 @@ Full details and vulnerability reporting procedures are in [SECURITY.md](SECURIT
 ## Documentation Map
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Rust, Android, and iOS (`W2wCoreKit` / `W2wApp` / `W2wBroadcastExtension`) Mermaid DAGs, Gaming Mode & Audio pipeline, complete wire protocol reference, and `unsafe` boundary map.
-- [SPEC.md](SPEC.md) — Concise 5-platform technical specification and platform capability matrix.
+- [SPEC.md](SPEC.md) — Concise 4-platform core technical specification & capability matrix (plus paused iOS Beta notes).
 - [SECURITY.md](SECURITY.md) — Transport encryption matrix, session security invariants, and disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup (Rust, Android, iOS), quality gates, module boundaries, and PR checklist.
 - [CHANGELOG.md](CHANGELOG.md) — Version history (`v1.3.2`, `v1.3.1`, `v1.3.0`, `v1.2.1`, `v1.2.0`, `v1.1.0`, `v1.0.4`, `v1.0.0`).
@@ -155,7 +157,7 @@ Download platform packages and `SHA256SUMS.txt` from **GitHub Releases**:
 | **Linux (x86_64)** | `w2w-v1.3.2-linux-x86_64.tar.gz` | `w2w-desktop`, `w2w-netcheck`, `w2w.desktop`, `install.sh`, icons, `README.md`, `LICENSE` |
 | **macOS (Apple Silicon / Intel)** | `w2w-v1.3.2-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app` (`w2w-desktop`, `w2w-netcheck`, complete `Info.plist`) |
 | **Android (Universal)** | `w2w-v1.3.2-android-universal.apk` | Universal APK bundling `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` |
-| **iOS & iPadOS (arm64)** | Source build via `ios/project.yml` (Xcode 15+ & XcodeGen) | `W2wApp` + embedded `W2wBroadcastExtension` + `W2wCoreKit` (CI verifies `swift test` + unsigned Simulator build on `macos-15`; sign with your Apple Developer Team for device install) |
+| **iOS & iPadOS (Beta · Paused)** | Experimental source kit (`ios/project.yml`, no prebuilt `.ipa`) | Prototype `W2wApp` + `W2wBroadcastExtension` + `W2wCoreKit` (**development paused, no physical device testing; CI disabled by default**) |
 
 Verify checksums before running:
 
@@ -312,7 +314,9 @@ cd android
 ./gradlew :app:assembleRelease
 ```
 
-### Build & Test iOS (`ios/`, macOS / CI `macos-15`)
+### Build & Test iOS (`ios/`, Experimental Beta · Paused)
+
+> **Paused**: iOS development is currently on hold (no physical iPhone/iPad test device available; `ios-ci` is manual-only). Commands below are retained for community contributors who have macOS + Xcode:
 
 ```bash
 # 1. Run pure-Swift W2wCoreKit protocol, crypto, FEC, ADPCM & viewport unit tests

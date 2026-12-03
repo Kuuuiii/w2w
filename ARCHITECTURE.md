@@ -1,6 +1,6 @@
 # w2w Architecture Guide
 
-This document describes the module boundaries, 5-platform dependency graphs (**Windows, macOS, Linux, Android, and iOS**), Canvas-First viewport & low-latency A/V pipelines, complete wire protocol contracts, and `unsafe` isolation invariants of **w2w**.
+This document describes the module boundaries, 4-platform core dependency graphs (**Windows, macOS, Linux, and Android**; plus the paused experimental **iOS Beta** prototype in `ios/`), Canvas-First viewport & low-latency A/V pipelines, complete wire protocol contracts, and `unsafe` isolation invariants of **w2w**.
 
 ---
 

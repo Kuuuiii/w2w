@@ -8,6 +8,12 @@ on:
       - dev
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_ios_experimental:
+        description: "Run paused experimental iOS (Beta) CI job on macos-15"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -214,9 +220,14 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # Experimental iOS (Beta) — development currently paused (prioritizing the 4 core platforms:
+  # Windows / macOS / Linux / Android; no physical iOS device available for verification).
+  # Trigger manually via workflow_dispatch with run_ios_experimental=true when resuming iOS work.
   ios-ci:
-    name: iOS W2wCoreKit Swift Tests & Simulator Build
+    name: iOS W2wCoreKit & Simulator Build (Beta / Paused)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_ios_experimental == true
     needs: hygiene-check
+    continue-on-error: true
     runs-on: macos-15
     steps:
       - name: Checkout repository

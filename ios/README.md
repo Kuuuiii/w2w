@@ -1,6 +1,9 @@
-# w2w for iOS & iPadOS
+# w2w for iOS & iPadOS (Experimental Beta · Paused / 测试版 · 暂停开发)
 
-Native Swift 5.9+ / SwiftUI / UIKit / VideoToolbox / CryptoKit / ReplayKit client for **w2w**, achieving full 5-platform wire interoperability across **Windows, Linux, macOS, Android, and iOS**.
+> **Status: Experimental Beta — Development Paused**
+> iOS / iPadOS development is currently **paused** so maintainers can prioritize the 4 core platforms (**Windows, macOS, Linux, Android**). No physical iOS test hardware is currently available and GitHub `ios-ci` is switched to manual-only (`workflow_dispatch` with `run_ios_experimental=true`). Prototype source code is preserved here for community contributors with macOS + Xcode + iOS devices.
+
+Native Swift 5.9+ / SwiftUI / UIKit / VideoToolbox / CryptoKit / ReplayKit prototype client for **w2w** targeting wire interoperability with **Windows, Linux, macOS, and Android**.
 
 ## Architecture
 
