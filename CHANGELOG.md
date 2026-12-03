@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.1] - 2026-12-03
+
+### Fixed
+- **Android Controller Top HUD Status-Bar & Cutout Occlusion**: Fixed the viewer's top floating control bar (`ViewerTopHud`) being covered by the phone's system status bar and front camera cutout when controlling a remote device. `ViewerTopHud` now always applies `statusBarsIgnoringVisibility ∪ displayCutout` top/horizontal safe insets with a floating capsule layout (without shrinking the underlying edge-to-edge video canvas).
+- **Android Immersive Bar Resilience & Floating Pill Safe Bounds**: Re-enforced immersive system-bar hiding across `ON_RESUME`, window focus regain, and soft-keyboard dismissal; forced light-on-dark status/navigation icons while in the black viewer stage; constrained `ViewerFloatingPill` drag bounds and `ViewerConnectHintPill` inside status-bar/cutout/navigation-bar safe insets.
+- **iOS Landscape Top HUD Safe Area**: Aligned `ViewerView`'s top HUD padding to respect `max(safeAreaInsets.top, 6)` in landscape as well as portrait.
+
+---
+
 ## [1.3.0] - 2026-12-03
 
 ### Added

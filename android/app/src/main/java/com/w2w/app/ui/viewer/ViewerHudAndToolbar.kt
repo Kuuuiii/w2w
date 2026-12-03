@@ -11,6 +11,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,11 +21,14 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -79,6 +83,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -127,9 +132,11 @@ enum class ViewerOrientationMode {
 
 /**
  * Compact single-row floating top HUD shown while connecting or when explicitly expanded from
- * [ViewerFloatingPill]. Respects horizontal display cutouts without re-applying status-bar
- * insets (immersive full-screen viewer).
+ * [ViewerFloatingPill]. Always clears the phone's top status bar (even when transient or forced
+ * visible by OEM ROMs) and display cutout in both portrait and landscape without shrinking the
+ * underlying full-bleed video stage.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ViewerTopHud(
     modifier: Modifier,
@@ -161,22 +168,29 @@ fun ViewerTopHud(
         privacyMaskEnabled -> PrivacyMaskUtils.maskAddressesInText(snapshot.remoteName)
         else -> snapshot.remoteName
     }
+    val topHudSafeInsets = WindowInsets.statusBarsIgnoringVisibility
+        .union(WindowInsets.displayCutout)
+        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
 
-    Surface(
-        color = Color.Black.copy(alpha = 0.78f),
-        shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
-        border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.14f)),
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .windowInsetsPadding(topHudSafeInsets)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Surface(
+            color = Color.Black.copy(alpha = 0.80f),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.16f)),
+            modifier = Modifier.fillMaxWidth()
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
             // Compact scrollable identity + control pills in a single row (~44dp total height)
             Row(
                 modifier = Modifier
@@ -391,6 +405,7 @@ fun ViewerTopHud(
                 )
             }
         }
+        }
     }
 }
 
@@ -398,8 +413,9 @@ fun ViewerTopHud(
  * Draggable translucent floating handle shown when [ViewerTopHud] is collapsed.
  * Defaults to the right-edge vertical center (sitting inside the landscape pillarbox black bar
  * so zero pixels of a 16:9 remote desktop are occluded), snaps to left/right edge on drag end,
- * and fades to low opacity when idle.
+ * respects status bar / display cutout / navigation bar safe bounds, and fades when idle.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ViewerFloatingPill(
     rootSize: IntSize,
@@ -407,10 +423,16 @@ fun ViewerFloatingPill(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val pillSizeDp = 40.dp
     val pillSizePx = with(density) { pillSizeDp.toPx() }
     val marginPx = with(density) { 10.dp.toPx() }
-    val cutoutPaddingPx = with(density) { 12.dp.toPx() }
+    val safeTopInsets = WindowInsets.statusBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+    val safeBottomInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+    val safeLeftPx = safeTopInsets.getLeft(density, layoutDirection).toFloat()
+    val safeRightPx = safeTopInsets.getRight(density, layoutDirection).toFloat()
+    val safeTopPx = safeTopInsets.getTop(density).toFloat()
+    val safeBottomPx = safeBottomInsets.getBottom(density).toFloat()
 
     val prefs = remember(context) {
         context.getSharedPreferences(VIEWER_PREFS_NAME, Context.MODE_PRIVATE)
@@ -442,10 +464,10 @@ fun ViewerFloatingPill(
         label = "floatingPillAlpha"
     )
 
-    val maxX = (rootSize.width - pillSizePx - marginPx).coerceAtLeast(marginPx)
-    val minX = marginPx
-    val maxY = (rootSize.height - pillSizePx - cutoutPaddingPx).coerceAtLeast(cutoutPaddingPx)
-    val minY = cutoutPaddingPx
+    val minX = safeLeftPx + marginPx
+    val maxX = (rootSize.width - pillSizePx - safeRightPx - marginPx).coerceAtLeast(minX)
+    val minY = safeTopPx + marginPx
+    val maxY = (rootSize.height - pillSizePx - safeBottomPx - marginPx).coerceAtLeast(minY)
 
     val resolvedX = if (isDragging) {
         dragX.coerceIn(minX, maxX)
@@ -528,7 +550,9 @@ fun ViewerConnectHintPill(modifier: Modifier = Modifier) {
         color = Color.Black.copy(alpha = 0.72f),
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.22f)),
-        modifier = modifier.padding(bottom = 14.dp)
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(bottom = 14.dp)
     ) {
         Text(
             text = context.getString(R.string.viewer_pill_hint),

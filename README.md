@@ -8,7 +8,7 @@
   <p><strong>Open-source (GNU AGPL-3.0) · Free · Zero-login · Zero official relay · Zero official public signaling<br/>5-Platform Interoperability across Windows, macOS, Linux, Android, and iOS</strong></p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.0-teal.svg" alt="Version v1.3.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v1.3.1-teal.svg" alt="Version v1.3.1" /></a>
     <a href="#download--usage"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-brightgreen.svg" alt="Platforms" /></a>
     <a href="#connectivity-tiers"><img src="https://img.shields.io/badge/architecture-Zero%20Official%20Relay-orange.svg" alt="Zero Official Relay" /></a>
   </p>
@@ -138,7 +138,7 @@ Full details and vulnerability reporting procedures are in [SECURITY.md](SECURIT
 - [SPEC.md](SPEC.md) — Concise 5-platform technical specification and platform capability matrix.
 - [SECURITY.md](SECURITY.md) — Transport encryption matrix, session security invariants, and disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup (Rust, Android, iOS), quality gates, module boundaries, and PR checklist.
-- [CHANGELOG.md](CHANGELOG.md) — Version history (`v1.3.0`, `v1.2.1`, `v1.2.0`, `v1.1.0`, `v1.0.4`, `v1.0.0`).
+- [CHANGELOG.md](CHANGELOG.md) — Version history (`v1.3.1`, `v1.3.0`, `v1.2.1`, `v1.2.0`, `v1.1.0`, `v1.0.4`, `v1.0.0`).
 - [docs/adr/README.md](docs/adr/README.md) — Architecture Decision Records (ADRs).
 
 ---
@@ -151,17 +151,17 @@ Download platform packages and `SHA256SUMS.txt` from **GitHub Releases**:
 
 | Platform | Artifact | Contents |
 |---|---|---|
-| **Windows (x86_64)** | `w2w-v1.3.0-windows-x86_64.zip` | `w2w-desktop.exe`, `w2w-netcheck.exe`, `README.md`, `LICENSE` |
-| **Linux (x86_64)** | `w2w-v1.3.0-linux-x86_64.tar.gz` | `w2w-desktop`, `w2w-netcheck`, `w2w.desktop`, `install.sh`, icons, `README.md`, `LICENSE` |
-| **macOS (Apple Silicon / Intel)** | `w2w-v1.3.0-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app` (`w2w-desktop`, `w2w-netcheck`, complete `Info.plist`) |
-| **Android (Universal)** | `w2w-v1.3.0-android-universal.apk` | Universal APK bundling `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` |
+| **Windows (x86_64)** | `w2w-v1.3.1-windows-x86_64.zip` | `w2w-desktop.exe`, `w2w-netcheck.exe`, `README.md`, `LICENSE` |
+| **Linux (x86_64)** | `w2w-v1.3.1-linux-x86_64.tar.gz` | `w2w-desktop`, `w2w-netcheck`, `w2w.desktop`, `install.sh`, icons, `README.md`, `LICENSE` |
+| **macOS (Apple Silicon / Intel)** | `w2w-v1.3.1-macos-{arm64,x86_64}.{dmg,tar.gz}` | `w2w.app` (`w2w-desktop`, `w2w-netcheck`, complete `Info.plist`) |
+| **Android (Universal)** | `w2w-v1.3.1-android-universal.apk` | Universal APK bundling `arm64-v8a` + `armeabi-v7a` `libw2w_core.so` |
 | **iOS & iPadOS (arm64)** | Source build via `ios/project.yml` (Xcode 15+ & XcodeGen) | `W2wApp` + embedded `W2wBroadcastExtension` + `W2wCoreKit` (CI verifies `swift test` + unsigned Simulator build on `macos-15`; sign with your Apple Developer Team for device install) |
 
 Verify checksums before running:
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\w2w-v1.3.0-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\w2w-v1.3.1-windows-x86_64.zip -Algorithm SHA256
 ```
 
 ```bash
@@ -175,8 +175,8 @@ shasum -a 256 -c SHA256SUMS.txt
 ### 2. Linux Desktop Entry Installation
 
 ```bash
-tar -xzf w2w-v1.3.0-linux-x86_64.tar.gz
-cd w2w-v1.3.0-linux-x86_64
+tar -xzf w2w-v1.3.1-linux-x86_64.tar.gz
+cd w2w-v1.3.1-linux-x86_64
 ./install.sh                  # Installs into $HOME/.local/bin and desktop menu (no root needed)
 # Uninstall: ./install.sh --uninstall
 ```
@@ -339,12 +339,12 @@ xcodebuild \
 python3 packaging/check-hygiene.py --repo-root .
 
 # macOS bundle (.app, .tar.gz, .dmg)
-bash packaging/macos/package-macos.sh --version v1.3.0
+bash packaging/macos/package-macos.sh --version v1.3.1
 ```
 
 ```powershell
-# Windows local release bundle (dist/v1.3.0/)
-powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.3.0
+# Windows local release bundle (dist/v1.3.1/)
+powershell -ExecutionPolicy Bypass -File packaging/package-release.ps1 -Version v1.3.1
 ```
 
 ---

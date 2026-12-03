@@ -7,6 +7,8 @@ import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceView
+import android.view.ViewTreeObserver
+import android.view.Window
 import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -42,6 +44,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.w2w.app.controller.ControllerConnState
 import com.w2w.app.controller.ControllerSessionManager
 import com.w2w.app.controller.ControllerSessionSnapshot
@@ -193,14 +198,37 @@ fun ViewerScreen(
         }
     }
 
-    // Re-enforce immersive system-bar hiding across orientation changes on aggressive OEM ROMs
-    LaunchedEffect(isLandscape) {
-        val window = context.findActivity()?.window ?: return@LaunchedEffect
-        runCatching {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestShowTextInput by rememberUpdatedState(showTextInput)
+
+    // Re-enforce immersive system-bar hiding across orientation changes and soft-keyboard dismissal
+    LaunchedEffect(isLandscape, showTextInput) {
+        if (!showTextInput) {
+            val window = context.findActivity()?.window ?: return@LaunchedEffect
+            applyViewerImmersiveBars(window)
+        }
+    }
+
+    // Re-enforce immersive system-bar hiding when returning from background, permission sheets,
+    // or notification shade pulls on OEM ROMs (ColorOS/RealmeUI, HarmonyOS, MIUI, OneUI).
+    DisposableEffect(lifecycleOwner, localView) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !latestShowTextInput) {
+                context.findActivity()?.window?.let { applyViewerImmersiveBars(it) }
+            }
+        }
+        val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (hasFocus && !latestShowTextInput) {
+                context.findActivity()?.window?.let { applyViewerImmersiveBars(it) }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        localView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (localView.viewTreeObserver.isAlive) {
+                localView.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+            }
         }
     }
 
@@ -217,6 +245,9 @@ fun ViewerScreen(
         }
         val hadKeepScreenOn = window != null &&
             (window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        val prevInsetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val prevLightStatusBars = prevInsetsController?.isAppearanceLightStatusBars
+        val prevLightNavBars = prevInsetsController?.isAppearanceLightNavigationBars
 
         if (activity != null && window != null) {
             runCatching {
@@ -235,11 +266,7 @@ fun ViewerScreen(
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
                 window.attributes = lp
-
-                val controller = WindowCompat.getInsetsController(window, window.decorView)
-                controller.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(WindowInsetsCompat.Type.systemBars())
+                applyViewerImmersiveBars(window)
             }
         }
         onDispose {
@@ -262,6 +289,12 @@ fun ViewerScreen(
                     }
                     window.attributes = lp
                     val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    if (prevLightStatusBars != null) {
+                        controller.isAppearanceLightStatusBars = prevLightStatusBars
+                    }
+                    if (prevLightNavBars != null) {
+                        controller.isAppearanceLightNavigationBars = prevLightNavBars
+                    }
                     controller.show(WindowInsetsCompat.Type.systemBars())
                 }
             }
@@ -282,7 +315,6 @@ fun ViewerScreen(
     val latestConnected by rememberUpdatedState(snapshot.state == ControllerConnState.CONNECTED)
     val latestGamingMode by rememberUpdatedState(snapshot.gamingModeEnabled)
     val latestGlActive by rememberUpdatedState(snapshot.glRenderingActive)
-    val latestShowTextInput by rememberUpdatedState(showTextInput)
     val latestEdgeSnapPx by rememberUpdatedState(edgeSnapPx)
 
     // Layer 0: Pure black full-glass stage (zero system/Scaffold gray borders)
@@ -519,5 +551,16 @@ fun ViewerScreen(
                 }
             )
         }
+    }
+}
+
+private fun applyViewerImmersiveBars(window: Window) {
+    runCatching {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 }

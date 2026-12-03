@@ -149,7 +149,7 @@ struct ViewerView: View {
                             }
                         )
                         .padding(.horizontal, max(leftInset, rightInset, 8))
-                        .padding(.top, isLandscape ? 6 : max(rootGeo.safeAreaInsets.top, 8))
+                        .padding(.top, max(rootGeo.safeAreaInsets.top, 6))
                         Spacer()
                     }
                 } else {
