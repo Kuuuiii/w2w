@@ -1,0 +1,76 @@
+/* Tabs */
+"tab.home" = "Discover";
+"tab.host" = "Share";
+"tab.viewer" = "Viewer";
+"tab.logs" = "Logs";
+
+/* Home */
+"home.title" = "w2w";
+"home.privacy_on" = "Privacy Mask ON";
+"home.privacy_off" = "Privacy Mask OFF";
+"home.direct_connect" = "Direct Connect";
+"home.endpoint_placeholder" = "IP:Port, [IPv6]:Port, or w2w1: code";
+"home.btn_connect" = "Connect";
+"home.btn_scan_qr" = "Scan QR";
+"home.btn_paste" = "Paste";
+"home.discovered_peers" = "LAN & Overlay Devices";
+"home.refresh" = "Refresh";
+"home.no_peers" = "No devices found on LAN yet.\nEnsure w2w is open on the target device, or connect via IP / w2w1: code.";
+"home.host_ready" = "Host Ready";
+"home.standby" = "Standby";
+"home.local_network" = "Local Network";
+
+/* QR Scanner */
+"qr.title" = "Scan Connection QR";
+"qr.hint" = "Point camera at a w2w1: QR code or IP endpoint";
+"qr.no_camera" = "Camera permission is required to scan QR codes.";
+"qr.cancel" = "Cancel";
+
+/* Host */
+"host.title" = "Share This Screen";
+"host.status_ready" = "Host Ready — Waiting for Controller";
+"host.status_idle" = "Host Stopped";
+"host.status_streaming" = "Broadcasting Screen & Audio";
+"host.btn_start" = "Arm Host Listener";
+"host.btn_stop" = "Stop Hosting";
+"host.broadcast_picker" = "Start / Stop iOS Screen Broadcast";
+"host.offline_code" = "Offline Connection Code";
+"host.btn_copy_code" = "Copy Code";
+"host.copied" = "Copied";
+"host.ios_policy_title" = "iOS View-Only Screen Sharing Policy";
+"host.ios_policy_body" = "Apple iOS sandboxing supports real-time screen & audio broadcasting via ReplayKit, but does not allow third-party apps to inject global system touches. Remote controllers can view this iPhone/iPad smoothly in read-only mode.";
+"host.auth_title" = "Incoming Connection Request";
+"host.auth_sas_prompt" = "Verify this 4-digit SAS code matches the controller:";
+"host.auth_accept" = "Accept";
+"host.auth_reject" = "Reject";
+"host.connected_controller" = "Connected Controller";
+"host.btn_disconnect_peer" = "Disconnect Peer";
+
+/* Viewer */
+"viewer.unconnected_title" = "Remote Canvas";
+"viewer.state_connecting" = "Connecting to Host…";
+"viewer.state_awaiting" = "Waiting for Host Approval";
+"viewer.state_disconnected" = "Not Connected";
+"viewer.sas_label" = "4-Digit Verification Code (SAS)";
+"viewer.btn_disconnect" = "Disconnect";
+"viewer.btn_back_home" = "Back to Discover";
+"viewer.mode_direct" = "Touch";
+"viewer.mode_touchpad" = "Trackpad";
+"viewer.mode_fit" = "Fit";
+"viewer.mode_fill" = "Fill";
+"viewer.audio_on" = "Audio";
+"viewer.audio_muted" = "Muted";
+"viewer.gaming_on" = "UDP";
+"viewer.gaming_off" = "Game";
+"viewer.keyboard" = "Keys";
+"viewer.reset_zoom" = "1×";
+"viewer.pill_hint" = "Tap floating button to reopen menu or disconnect";
+"viewer.text_placeholder" = "Type text to send to remote host…";
+"viewer.right_click" = "Right Click";
+
+/* Logs */
+"logs.title" = "Diagnostics & Logs";
+"logs.copy" = "Copy Logs";
+"logs.clear" = "Clear";
+"logs.empty" = "No diagnostic log entries yet.";
+"logs.filter_all" = "All";

@@ -1,0 +1,76 @@
+/* Tabs */
+"tab.home" = "发现";
+"tab.host" = "共享";
+"tab.viewer" = "画布";
+"tab.logs" = "日志";
+
+/* Home */
+"home.title" = "w2w";
+"home.privacy_on" = "隐私打码已开启";
+"home.privacy_off" = "隐私打码已关闭";
+"home.direct_connect" = "直连设备";
+"home.endpoint_placeholder" = "输入 IP:端口、[IPv6]:端口 或 w2w1: 连接码";
+"home.btn_connect" = "连接";
+"home.btn_scan_qr" = "扫码";
+"home.btn_paste" = "粘贴";
+"home.discovered_peers" = "局域网与组网设备";
+"home.refresh" = "刷新";
+"home.no_peers" = "暂未发现局域网设备。\n请确认目标设备已打开 w2w，或直接输入 IP / w2w1: 连接码。";
+"home.host_ready" = "可协助";
+"home.standby" = "待机";
+"home.local_network" = "本机网络";
+
+/* QR Scanner */
+"qr.title" = "扫描连接二维码";
+"qr.hint" = "将摄像头对准 w2w1: 二维码或 IP 地址";
+"qr.no_camera" = "需要相机权限才能扫描二维码。";
+"qr.cancel" = "取消";
+
+/* Host */
+"host.title" = "共享本机屏幕";
+"host.status_ready" = "共享已就绪 — 等待控制端连接";
+"host.status_idle" = "共享未开启";
+"host.status_streaming" = "正在实时广播屏幕与声音";
+"host.btn_start" = "开启本机共享监听";
+"host.btn_stop" = "停止共享";
+"host.broadcast_picker" = "启动 / 停止 iOS 系统录屏广播";
+"host.offline_code" = "离线连接码";
+"host.btn_copy_code" = "复制连接码";
+"host.copied" = "已复制";
+"host.ios_policy_title" = "iOS 安全只读投屏说明";
+"host.ios_policy_body" = "受 Apple iOS 系统沙盒策略限制，本机可通过 ReplayKit 实时共享高清画面与音频，但非越狱 iOS 不允许第三方 App 注入全局系统触控，因此 iOS 被控端为安全只读投屏模式。";
+"host.auth_title" = "收到远控连接请求";
+"host.auth_sas_prompt" = "请核对以下 4 位安全验证码与控制端一致：";
+"host.auth_accept" = "允许连接";
+"host.auth_reject" = "拒绝";
+"host.connected_controller" = "已连接控制端";
+"host.btn_disconnect_peer" = "断开对方";
+
+/* Viewer */
+"viewer.unconnected_title" = "远程画布";
+"viewer.state_connecting" = "正在连接主机…";
+"viewer.state_awaiting" = "等待对方同意连接";
+"viewer.state_disconnected" = "未连接";
+"viewer.sas_label" = "4 位安全核对码 (SAS)";
+"viewer.btn_disconnect" = "断开";
+"viewer.btn_back_home" = "返回发现页";
+"viewer.mode_direct" = "直触";
+"viewer.mode_touchpad" = "触控板";
+"viewer.mode_fit" = "适应";
+"viewer.mode_fill" = "铺满";
+"viewer.audio_on" = "声音";
+"viewer.audio_muted" = "静音";
+"viewer.gaming_on" = "UDP";
+"viewer.gaming_off" = "电竞";
+"viewer.keyboard" = "键盘";
+"viewer.reset_zoom" = "1×";
+"viewer.pill_hint" = "点击侧边悬浮球可重新展开菜单或断开连接";
+"viewer.text_placeholder" = "输入文本并发送至远程主机…";
+"viewer.right_click" = "右键";
+
+/* Logs */
+"logs.title" = "诊断与日志";
+"logs.copy" = "复制日志";
+"logs.clear" = "清空";
+"logs.empty" = "暂无诊断日志。";
+"logs.filter_all" = "全部";

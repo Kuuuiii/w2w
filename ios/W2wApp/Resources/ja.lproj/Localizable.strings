@@ -1,0 +1,76 @@
+/* Tabs */
+"tab.home" = "検出";
+"tab.host" = "共有";
+"tab.viewer" = "画面";
+"tab.logs" = "ログ";
+
+/* Home */
+"home.title" = "w2w";
+"home.privacy_on" = "プライバシーマスク ON";
+"home.privacy_off" = "プライバシーマスク OFF";
+"home.direct_connect" = "直接接続";
+"home.endpoint_placeholder" = "IP:ポート、[IPv6]:ポート、または w2w1: コード";
+"home.btn_connect" = "接続";
+"home.btn_scan_qr" = "QR読取";
+"home.btn_paste" = "貼付";
+"home.discovered_peers" = "LAN / オーバーレイ端末";
+"home.refresh" = "更新";
+"home.no_peers" = "LAN 内に端末が見つかりません。\n接続先で w2w を起動するか、IP / w2w1: コードで接続してください。";
+"home.host_ready" = "共有待機中";
+"home.standby" = "待機";
+"home.local_network" = "ローカルネットワーク";
+
+/* QR Scanner */
+"qr.title" = "接続 QR をスキャン";
+"qr.hint" = "w2w1: QRコードまたはIPにカメラを向けてください";
+"qr.no_camera" = "QRコードのスキャンにはカメラ権限が必要です。";
+"qr.cancel" = "キャンセル";
+
+/* Host */
+"host.title" = "この画面を共有";
+"host.status_ready" = "ホスト待機中 — コントローラーを待っています";
+"host.status_idle" = "共有停止中";
+"host.status_streaming" = "画面と音声をブロードキャスト中";
+"host.btn_start" = "ホスト待機を開始";
+"host.btn_stop" = "共有を停止";
+"host.broadcast_picker" = "iOS 画面ブロードキャスト開始 / 停止";
+"host.offline_code" = "オフライン接続コード";
+"host.btn_copy_code" = "コードをコピー";
+"host.copied" = "コピーしました";
+"host.ios_policy_title" = "iOS 閲覧専用画面共有ポリシー";
+"host.ios_policy_body" = "Apple iOS のサンドボックス仕様により、ReplayKit を用いたリアルタイム画面・音声配信には対応していますが、システム全体のタッチ注入は許可されていません。iOS ホストは安全な閲覧専用モードで動作します。";
+"host.auth_title" = "接続リクエスト";
+"host.auth_sas_prompt" = "次の 4 桁 SAS コードが接続元と一致することを確認してください：";
+"host.auth_accept" = "許可";
+"host.auth_reject" = "拒否";
+"host.connected_controller" = "接続中のコントローラー";
+"host.btn_disconnect_peer" = "切断";
+
+/* Viewer */
+"viewer.unconnected_title" = "リモートキャンバス";
+"viewer.state_connecting" = "ホストに接続中…";
+"viewer.state_awaiting" = "ホストの承認を待機中";
+"viewer.state_disconnected" = "未接続";
+"viewer.sas_label" = "4桁 認証コード (SAS)";
+"viewer.btn_disconnect" = "切断";
+"viewer.btn_back_home" = "検出へ戻る";
+"viewer.mode_direct" = "タッチ";
+"viewer.mode_touchpad" = "トラックパッド";
+"viewer.mode_fit" = "フィット";
+"viewer.mode_fill" = "フル";
+"viewer.audio_on" = "音声";
+"viewer.audio_muted" = "消音";
+"viewer.gaming_on" = "UDP";
+"viewer.gaming_off" = "ゲーム";
+"viewer.keyboard" = "キー";
+"viewer.reset_zoom" = "1×";
+"viewer.pill_hint" = "フローティングボタンをタップしてメニューを開くか切断できます";
+"viewer.text_placeholder" = "リモートホストに送信するテキストを入力…";
+"viewer.right_click" = "右クリック";
+
+/* Logs */
+"logs.title" = "診断とログ";
+"logs.copy" = "ログをコピー";
+"logs.clear" = "クリア";
+"logs.empty" = "診断ログはまだありません。";
+"logs.filter_all" = "すべて";

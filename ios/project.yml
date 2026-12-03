@@ -1,0 +1,93 @@
+name: W2wIOS
+options:
+  bundleIdPrefix: com.w2w
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+
+packages:
+  W2wCoreKit:
+    path: ./W2wCoreKit
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: "YES"
+    MARKETING_VERSION: "1.3.0"
+    CURRENT_PROJECT_VERSION: "9"
+
+targets:
+  W2wApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: W2wApp
+        excludes:
+          - Info.plist
+          - W2wApp.entitlements
+    info:
+      path: W2wApp/Info.plist
+    entitlements:
+      path: W2wApp/W2wApp.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.w2w.app
+        INFOPLIST_FILE: W2wApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: W2wApp/W2wApp.entitlements
+        SUPPORTS_MACCATALYST: "NO"
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - package: W2wCoreKit
+      - target: W2wBroadcastExtension
+        embed: true
+      - sdk: AVFoundation.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Network.framework
+      - sdk: CryptoKit.framework
+      - sdk: ReplayKit.framework
+      - sdk: GameController.framework
+
+  W2wBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: W2wBroadcastExtension
+        excludes:
+          - Info.plist
+          - W2wBroadcastExtension.entitlements
+    info:
+      path: W2wBroadcastExtension/Info.plist
+    entitlements:
+      path: W2wBroadcastExtension/W2wBroadcastExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.w2w.app.broadcast
+        INFOPLIST_FILE: W2wBroadcastExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: W2wBroadcastExtension/W2wBroadcastExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - package: W2wCoreKit
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: AVFoundation.framework
+
+schemes:
+  W2wApp:
+    build:
+      targets:
+        W2wApp: all
+        W2wBroadcastExtension: all
+    run:
+      config: Debug
+    archive:
+      config: Release
