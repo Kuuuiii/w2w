@@ -11,6 +11,7 @@
       - macOS:          w2w-<Version>-macos-<arch>.tar.gz / .dmg
                         (or w2w-<Version>-macos-source-bundle.tar.gz with w2w.app template when built on non-macOS hosts)
       - Android:        w2w-<Version>-android-universal.apk
+      - iOS / iPadOS:   w2w-<Version>-ios-source-bundle.tar.gz (XcodeGen + SwiftPM W2wCoreKit + ReplayKit kit; or prebuilt .ipa)
       - Metadata:       SHA256SUMS.txt and RELEASE_NOTES.md
 
     Automatically scans every staging and output directory to ensure zero
@@ -209,25 +210,33 @@ try {
     $pythonCmd = Get-Command "python" -ErrorAction SilentlyContinue
     if (-not $pythonCmd) { $pythonCmd = Get-Command "python3" -ErrorAction SilentlyContinue }
     if ($pythonCmd -and (Test-Path $hygieneScript)) {
-        Write-Host "[1/6] Running repository hygiene & privacy scan..." -ForegroundColor Yellow
+        Write-Host "[1/7] Running repository hygiene & privacy scan..." -ForegroundColor Yellow
         & $pythonCmd.Source $hygieneScript --repo-root $RepoRoot
         if ($LASTEXITCODE -ne 0) {
             throw "Repository hygiene check failed. Fix reported issues before packaging."
         }
     } else {
-        Write-Host "[1/6] Python not found; using built-in PowerShell privacy gate." -ForegroundColor Yellow
+        Write-Host "[1/7] Python not found; using built-in PowerShell privacy gate." -ForegroundColor Yellow
     }
 
     New-Item -ItemType Directory -Path $ReleaseOutDir -Force | Out-Null
     New-Item -ItemType Directory -Path $TempRoot -Force | Out-Null
 
     # 2. Windows x86_64 -> w2w-<Version>-windows-x86_64.zip
-    Write-Host "[2/6] Packaging Windows x86_64..." -ForegroundColor Yellow
+    Write-Host "[2/7] Packaging Windows x86_64..." -ForegroundColor Yellow
     $winSearchDirs = @()
     if (-not [string]::IsNullOrWhiteSpace($WindowsBinDir)) { $winSearchDirs += $WindowsBinDir }
+    if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $winSearchDirs += @(
+            (Join-Path $env:CARGO_TARGET_DIR "release"),
+            (Join-Path $env:CARGO_TARGET_DIR "x86_64-pc-windows-msvc\release"),
+            (Join-Path $env:CARGO_TARGET_DIR "x86_64-pc-windows-gnu\release")
+        )
+    }
     $winSearchDirs += @(
         (Join-Path $RepoRoot "target\release"),
         (Join-Path $RepoRoot "target\x86_64-pc-windows-msvc\release"),
+        (Join-Path $RepoRoot "target\x86_64-pc-windows-gnu\release"),
         (Join-Path $RepoRoot "dist\staging\windows")
     )
 
@@ -263,9 +272,15 @@ try {
     }
 
     # 3. Linux x86_64 -> w2w-<Version>-linux-x86_64.tar.gz
-    Write-Host "[3/6] Packaging Linux x86_64..." -ForegroundColor Yellow
+    Write-Host "[3/7] Packaging Linux x86_64..." -ForegroundColor Yellow
     $linuxSearchDirs = @()
     if (-not [string]::IsNullOrWhiteSpace($LinuxBinDir)) { $linuxSearchDirs += $LinuxBinDir }
+    if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $linuxSearchDirs += @(
+            (Join-Path $env:CARGO_TARGET_DIR "x86_64-unknown-linux-gnu\release"),
+            (Join-Path $env:CARGO_TARGET_DIR "x86_64-unknown-linux-musl\release")
+        )
+    }
     $linuxSearchDirs += @(
         (Join-Path $RepoRoot "target\x86_64-unknown-linux-gnu\release"),
         (Join-Path $RepoRoot "target\x86_64-unknown-linux-musl\release"),
@@ -316,7 +331,7 @@ try {
     }
 
     # 4. macOS -> prebuilt archive, compiled .app bundle, or standardized source bundle template
-    Write-Host "[4/6] Packaging macOS bundle..." -ForegroundColor Yellow
+    Write-Host "[4/7] Packaging macOS bundle..." -ForegroundColor Yellow
     $macPrebuilt = @()
     $macStagingDir = Join-Path $RepoRoot "dist\staging\macos"
     if (Test-Path $macStagingDir) {
@@ -448,7 +463,7 @@ macos-14 (arm64) and macos-13 (x86_64).
     }
 
     # 5. Android -> w2w-<Version>-android-universal.apk
-    Write-Host "[5/6] Packaging Android APK..." -ForegroundColor Yellow
+    Write-Host "[5/7] Packaging Android APK..." -ForegroundColor Yellow
     $apkCandidates = @()
     if (-not [string]::IsNullOrWhiteSpace($AndroidApk)) { $apkCandidates += $AndroidApk }
     $apkCandidates += @(
@@ -485,14 +500,96 @@ macos-14 (arm64) and macos-13 (x86_64).
         Write-Host "  [SKIP] Android APK not found under android/app/build/outputs/apk/." -ForegroundColor DarkYellow
     }
 
+    # 6. iOS / iPadOS -> prebuilt .ipa or standardized XcodeGen + SwiftPM source kit
+    Write-Host "[6/7] Packaging iOS / iPadOS bundle..." -ForegroundColor Yellow
+    $iosStagingDir = Join-Path $RepoRoot "dist\staging\ios"
+    $iosPrebuilt = @()
+    if (Test-Path $iosStagingDir) {
+        $iosPrebuilt = @(Get-ChildItem -Path $iosStagingDir -File | Where-Object {
+            $_.Name -like "*.ipa"
+        })
+    }
+    $iosSourceDir = Join-Path $RepoRoot "ios"
+
+    if ($iosPrebuilt.Count -gt 0) {
+        Assert-PrivacyClean -DirectoryPath $iosStagingDir -Label "ios-prebuilt"
+        foreach ($f in $iosPrebuilt) {
+            $dest = Join-Path $ReleaseOutDir $f.Name
+            Copy-Item -Path $f.FullName -Destination $dest -Force
+            $ProducedArtifacts.Add(@{
+                Platform = "iOS / iPadOS"
+                FileName = $f.Name
+                Path     = $dest
+                Note     = "Prebuilt iOS / iPadOS .ipa release package"
+            })
+            Write-Host "  [OK] Collected $($f.Name)" -ForegroundColor Green
+        }
+    } elseif (Test-Path $iosSourceDir) {
+        $iosStage = Join-Path $TempRoot "ios-source-bundle"
+        $iosRootFolder = Join-Path $iosStage ("w2w-" + $Version + "-ios-source-bundle")
+        $iosDestDir = Join-Path $iosRootFolder "ios"
+        New-Item -ItemType Directory -Path $iosDestDir -Force | Out-Null
+
+        $iosExcludeDirs = @(".build", ".swiftpm", "DerivedData", "build", "w2w.xcodeproj")
+        Get-ChildItem -Path $iosSourceDir -Force | Where-Object {
+            $iosExcludeDirs -notcontains $_.Name
+        } | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination (Join-Path $iosDestDir $_.Name) -Recurse -Force
+        }
+        Copy-CommonDocs -DestDir $iosRootFolder
+
+        $iosGuide = @"
+w2w iOS / iPadOS Source Bundle & XcodeGen Kit ($Version)
+========================================================
+
+This archive contains the complete native SwiftUI + VideoToolbox + ReplayKit iOS/iPadOS
+project and zero-dependency SwiftPM protocol core (W2wCoreKit) for 5-platform w2w
+interoperability (Windows, macOS, Linux, Android, iOS).
+
+To build and install on iPhone / iPad using Xcode 16+ on macOS:
+
+  1. Install XcodeGen:
+       brew install xcodegen
+  2. Run SwiftPM unit tests (wire/crypto/FEC/ADPCM/viewport parity):
+       cd ios/W2wCoreKit && swift test
+  3. Generate the Xcode project:
+       cd ios && xcodegen generate
+  4. Open ios/w2w.xcodeproj in Xcode, set your Development Team & App Group
+     (group.com.w2w.app) on both W2wApp and W2wBroadcastExtension, then Run.
+
+Note on iOS Host Mode: ReplayKit screen + audio broadcast is supported; non-jailbroken
+iOS prohibits system-wide third-party touch injection, so iOS Host operates in honest
+view-only mode (full controller mode works against Windows/macOS/Linux/Android hosts).
+"@
+        Write-Utf8NoBomLF -Path (Join-Path $iosRootFolder "BUILD_IOS.txt") -Content $iosGuide
+
+        Assert-PrivacyClean -DirectoryPath $iosStage -Label "ios-source-bundle"
+
+        $iosTarName = "w2w-$Version-ios-source-bundle.tar.gz"
+        $iosTarPath = Join-Path $ReleaseOutDir $iosTarName
+        Create-TarGz -SourceDir $iosStage -ArchivePath $iosTarPath
+
+        $ProducedArtifacts.Add(@{
+            Platform = "iOS / iPadOS (Source Kit)"
+            FileName = $iosTarName
+            Path     = $iosTarPath
+            Note     = "XcodeGen project.yml, SwiftUI/VideoToolbox W2wApp, ReplayKit extension, and W2wCoreKit (build on macOS / Xcode)"
+        })
+        $MissingPlatforms.Add("iOS signed .ipa (requires macOS + Xcode 16+ & Apple Developer signing)")
+        Write-Host "  [OK] Created $iosTarName (source kit; signed .ipa built on macOS / Xcode)" -ForegroundColor Green
+    } else {
+        $MissingPlatforms.Add("iOS / iPadOS (ios/ directory not found)")
+        Write-Host "  [SKIP] iOS directory not found." -ForegroundColor DarkYellow
+    }
+
     # Final output directory privacy check
     Assert-PrivacyClean -DirectoryPath $ReleaseOutDir -Label "dist/$Version"
 
-    # 6. Generate SHA256SUMS.txt and RELEASE_NOTES.md
-    Write-Host "[6/6] Generating SHA256SUMS.txt and RELEASE_NOTES.md..." -ForegroundColor Yellow
+    # 7. Generate SHA256SUMS.txt and RELEASE_NOTES.md
+    Write-Host "[7/7] Generating SHA256SUMS.txt and RELEASE_NOTES.md..." -ForegroundColor Yellow
 
     $artifactFiles = @(Get-ChildItem -Path $ReleaseOutDir -File | Where-Object {
-        $_.Name -like "*.zip" -or $_.Name -like "*.tar.gz" -or $_.Name -like "*.dmg" -or $_.Name -like "*.apk"
+        $_.Name -like "*.zip" -or $_.Name -like "*.tar.gz" -or $_.Name -like "*.dmg" -or $_.Name -like "*.apk" -or $_.Name -like "*.ipa"
     } | Sort-Object Name)
 
     $shaLines = New-Object System.Collections.Generic.List[string]
@@ -531,7 +628,7 @@ $missingBullets
 
 > Release Date (UTC): $releaseDateUtc
 > License: AGPL-3.0-only (GNU Affero General Public License v3.0)
-> Overview: Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, and Android (4x4 host & controller support).
+> Overview: Open-source, free, zero-login, zero-official-relay P2P remote desktop across Windows, macOS, Linux, Android, and iOS/iPadOS (5-platform interoperability).
 
 ---
 
